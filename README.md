@@ -128,6 +128,7 @@ Every metric below is audited from full-scale runs of `python bench/run.py --sui
 | | [CLI & Binaries Reference](./docs/reference/cli.md) | Service binaries, Docker build targets, `bench/run.py`, and `bench/loadgen` flags |
 | | [Metrics & Observability](./docs/reference/metrics.md) | Prometheus metrics catalog, labels, PromQL queries, and Grafana panels |
 | **Benchmarks** | [Benchmark & Chaos Verification](./docs/benchmarks/overview.md) | Methodology (`M0–M8`), 6-dimension KPIs, resolved bottlenecks, and reproduction guide |
+| **Interactive Demo** | [Static Architecture & Benchmark Showcase](./demo/README.md) | Zero-backend bilingual (`ZH / EN`) interactive topology, `M0–M8` audit explorer, and trace waterfall |
 
 ## Contributing & Community
 

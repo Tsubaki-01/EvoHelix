@@ -130,6 +130,7 @@ curl -N -X POST http://localhost:8080/v1/agent \
 | | [CLI & Binaries Reference](./docs/reference/cli.md) | 9 个 Go 服务二进制、Docker 构建参数、`bench/run.py` 与 `bench/loadgen` 命令行参考 |
 | | [Metrics & Observability](./docs/reference/metrics.md) | 全量 Prometheus 指标、标签、PromQL 查询与 Grafana 15 面板说明 |
 | **性能背书 (Benchmarks)** | [Benchmark & Chaos Verification](./docs/benchmarks/overview.md) | `M0–M8` 评测方法论、六维实测结果、4 个已修复瓶颈复盘与复现命令 |
+| **交互式演示 (Showcase)** | [Interactive Architecture & Benchmark Showcase](./demo/README.md) | 零后端中英双语架构推演、16 节点拓扑、`M0–M8` 审计下钻与 W3C 链路瀑布流 |
 
 ## 参与贡献与安全披露
 

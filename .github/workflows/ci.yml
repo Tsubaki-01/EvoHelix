@@ -33,3 +33,23 @@ jobs:
           python-version: "3.11"
       - name: Run Python unit tests
         run: python -m unittest discover -s bench -p "test_*.py" -v
+
+  demo-build:
+    name: Demo Static Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: demo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: demo/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Verify standalone snapshot extract fallback
+        run: npm run extract
+      - name: Build static showcase
+        run: npm run build
