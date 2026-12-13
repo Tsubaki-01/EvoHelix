@@ -1,0 +1,100 @@
+package protocol
+
+import "encoding/json"
+
+type ToolCall struct {
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
+}
+
+type Oracle struct {
+	Pattern   string          `json:"pattern,omitempty"`
+	Schema    json.RawMessage `json:"schema,omitempty"`
+	Rubric    string          `json:"rubric,omitempty"`
+	Expected  string          `json:"expected,omitempty"`
+	Model     string          `json:"model,omitempty"`
+	Threshold *float64        `json:"threshold,omitempty"`
+}
+
+func (o Oracle) JudgeThreshold() float64 {
+	if o.Threshold == nil {
+		return 1.0
+	}
+	return *o.Threshold
+}
+
+type CodeSpec struct {
+	Profile        string            `json:"profile,omitempty"`
+	Files          map[string]string `json:"files"`
+	OverlayFiles   map[string]string `json:"overlay_files,omitempty"`
+	Command        []string          `json:"command"`
+	TimeoutSeconds int               `json:"timeout_seconds"`
+}
+
+type EvalCase struct {
+	ID             string     `json:"case_id"`
+	SourceTraceID  string     `json:"source_trace_id"`
+	Input          string     `json:"input"`
+	InputRef       string     `json:"input_ref,omitempty"`
+	RecordingSetID string     `json:"recording_set_id,omitempty"`
+	Tools          []ToolCall `json:"tools,omitempty"`
+	Oracle         Oracle     `json:"oracle"`
+	Code           *CodeSpec  `json:"code,omitempty"`
+}
+
+type Dataset struct {
+	Cases        []EvalCase `json:"cases"`
+	JudgeVersion string     `json:"judge_version,omitempty"`
+}
+
+type DatasetSummary struct {
+	Version      string   `json:"version"`
+	CaseCount    int      `json:"case_count"`
+	CaseIDs      []string `json:"case_ids"`
+	UsesTools    bool     `json:"uses_tools"`
+	JudgeVersion string   `json:"judge_version,omitempty"`
+}
+
+type JobSummary struct {
+	Completed       int     `json:"completed"`
+	Passed          int     `json:"passed"`
+	ExecutionFailed int     `json:"execution_failed"`
+	PassRate        float64 `json:"pass_rate"`
+}
+
+type EvalResult struct {
+	JobID          string         `json:"job_id,omitempty"`
+	CaseID         string         `json:"case_id"`
+	TrialIdx       int            `json:"trial_idx,omitempty"`
+	AttemptID      int64          `json:"attempt_id"`
+	Passed         bool           `json:"passed"`
+	ToolCallCount  int64          `json:"tool_call_count"`
+	ToolErrorCount int64          `json:"tool_error_count"`
+	LatencyMS      int64          `json:"latency_ms"`
+	TokenUsage     int64          `json:"token_usage"`
+	JudgeRequired  bool           `json:"judge_required"`
+	JudgeScore     *float64       `json:"judge_score,omitempty"`
+	JudgeTokens    int64          `json:"judge_tokens"`
+	CostMicros     int64          `json:"cost_micros,omitempty"`
+	ArtifactsRef   string         `json:"artifacts_ref,omitempty"`
+	ExecutionError string         `json:"execution_error,omitempty"`
+	Sources        map[string]int `json:"sources,omitempty"`
+}
+
+type GateTotals struct {
+	Cases   int64          `json:"cases"`
+	Passed  int64          `json:"passed"`
+	Calls   int64          `json:"calls"`
+	Errors  int64          `json:"errors"`
+	Tokens  int64          `json:"tokens"`
+	P99     int64          `json:"p99"`
+	Sources map[string]int `json:"sources"`
+}
+
+type GateResult struct {
+	Status    string          `json:"status"`
+	Reason    string          `json:"reason"`
+	Baseline  GateTotals      `json:"baseline"`
+	Candidate GateTotals      `json:"candidate"`
+	Checks    map[string]bool `json:"checks"`
+}
