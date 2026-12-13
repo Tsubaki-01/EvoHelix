@@ -33,6 +33,9 @@ func summarizeResults(rows []protocol.EvalResult, expectedIDs []string) (protoco
 		if r.JudgeRequired && r.JudgeScore == nil {
 			return totals, fmt.Errorf("case %s missing judge score", r.CaseID)
 		}
+		if score := r.JudgeScore; score != nil && !(*score >= 0 && *score <= 1) {
+			return totals, fmt.Errorf("case %s invalid judge score", r.CaseID)
+		}
 		if seen[r.CaseID] {
 			return totals, fmt.Errorf("duplicate case %s", r.CaseID)
 		}

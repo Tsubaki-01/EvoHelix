@@ -28,7 +28,7 @@ func TestDatasetSummary(t *testing.T) {
 
 func TestCreatePropagatesDatasetError(t *testing.T) {
 	const body = `{"error":"dataset unavailable"}`
-	for _, code := range []int{http.StatusServiceUnavailable, http.StatusTemporaryRedirect} {
+	for _, code := range []int{http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable, http.StatusTemporaryRedirect} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/elsewhere" {
 				io.WriteString(w, "not a dataset")

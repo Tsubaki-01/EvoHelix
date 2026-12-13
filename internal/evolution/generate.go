@@ -33,7 +33,7 @@ func maskPII(s string) string {
 }
 
 func normalizedIdentity(input string) string {
-	return strings.Join(strings.Fields(maskPII(input)), " ")
+	return strings.ToLower(strings.Join(strings.Fields(maskPII(input)), " "))
 }
 
 // isTrainingSplit deterministically partitions ~20% of unique inputs into

@@ -53,8 +53,10 @@ func (c Controller) store() releaseStore { return releaseStore{db: c.DB} }
 func Instances(csv string) []string {
 	parts := strings.Split(csv, ",")
 	out := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
 	for _, p := range parts {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
+		if trimmed := strings.TrimSpace(p); trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
 			out = append(out, trimmed)
 		}
 	}

@@ -33,7 +33,7 @@ func TestReduceReply(t *testing.T) {
 		got.JudgeScore == nil || *got.JudgeScore != 0 || len(got.History) != 1 || got.History[0].Role != "assistant" {
 		t.Fatalf("state: %s", next)
 	}
-	for _, output := range []string{`{}`, `{"score":2}`, "invalid"} {
+	for _, output := range []string{`{}`, `{"score":-0.1}`, `{"score":2}`, `{"score":NaN}`, "invalid"} {
 		reply.Output = output
 		if _, reason := ReduceReply(task, reply); reason != "invalid judge score" {
 			t.Fatalf("judge %s: %q", output, reason)
@@ -52,5 +52,9 @@ func TestSummarizeDataset(t *testing.T) {
 	want := protocol.DatasetSummary{Version: "v", CaseCount: 2, CaseIDs: []string{"b", "a"}, UsesTools: true, JudgeVersion: "j"}
 	if got := SummarizeDataset("v", d); !reflect.DeepEqual(got, want) {
 		t.Fatalf("summary: %+v", got)
+	}
+	d.Cases[1].Tools = nil
+	if got := SummarizeDataset("v", d); got.UsesTools {
+		t.Fatalf("tool-free summary: %+v", got)
 	}
 }

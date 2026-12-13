@@ -1,0 +1,112 @@
+package internal_test
+
+import (
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const module = "github.com/Tsubaki-01/EvoHelix/"
+
+var allowed = map[string][]string{
+	// Layer 0
+	"protocol": {"model"},
+	"platform": {},
+	"storage":  {"platform"},
+	"bus":      {},
+	"model":    {"platform"},
+
+	// Layer 1
+	"configcenter": {"protocol", "platform"},
+	"collector":    {"bus", "platform", "protocol"},
+	"gateway":      {"protocol", "platform", "model", "collector", "configcenter"},
+	"inference":    {"protocol", "platform", "bus", "model"},
+	"proxy":        {"protocol", "platform", "storage"},
+	"sandbox":      {"protocol", "platform"},
+	"workflow":     {"protocol", "platform"},
+
+	// Layer 2
+	"release": {"protocol", "platform", "configcenter"},
+
+	// Layer 3
+	"eval":      {"protocol", "platform", "storage", "bus", "model", "configcenter", "proxy", "workflow", "sandbox"},
+	"evolution": {"protocol", "platform", "storage", "model", "proxy", "collector", "eval"},
+	"runner":    {}, // Reserved for external agent runner.
+}
+
+var commandDeny = map[string][]string{
+	"cmd/release-controller": {"evolution", "model", "proxy", "sandbox", "eval", "workflow", "gateway", "collector", "inference"},
+	"cmd/evolution-worker":   {"release", "workflow", "configcenter", "gateway", "sandbox", "inference"},
+}
+
+func canImport(from, path string) bool {
+	if from == "internal/evolution" || from == "cmd/evolution-worker" {
+		if strings.HasPrefix(path, "github.com/jackc/pgx") || strings.HasPrefix(path, "go.etcd.io/etcd") {
+			return false
+		}
+	}
+	local, ok := strings.CutPrefix(path, module)
+	if !ok {
+		return true
+	}
+	dep, internal := strings.CutPrefix(local, "internal/")
+	switch {
+	case strings.HasPrefix(from, "internal/"):
+		return internal && slices.Contains(allowed[strings.TrimPrefix(from, "internal/")], dep)
+	case strings.HasPrefix(from, "test/fakes"):
+		return internal && slices.Contains([]string{"protocol", "platform", "model", "runner"}, dep)
+	default:
+		name, _, _ := strings.Cut(dep, "/")
+		return !internal || !slices.Contains(commandDeny[from], name)
+	}
+}
+
+func TestArchitectureLayerBoundaries(t *testing.T) {
+	fset := token.NewFileSet()
+	for _, root := range []string{"internal", "cmd", "test/fakes"} {
+		err := filepath.WalkDir(filepath.Join("..", root), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel := strings.TrimPrefix(filepath.ToSlash(path), "../")
+			if d.IsDir() {
+				if root == "internal" && rel != root {
+					if _, known := allowed[strings.TrimPrefix(rel, "internal/")]; !known {
+						t.Errorf("unclassified internal package %s", rel)
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
+				return nil
+			}
+			from := filepath.ToSlash(filepath.Dir(rel))
+			if from == "internal" {
+				t.Errorf("unclassified production file %s", rel)
+			}
+			f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			if err != nil {
+				return err
+			}
+			for _, spec := range f.Imports {
+				dep, err := strconv.Unquote(spec.Path.Value)
+				if err != nil {
+					return err
+				}
+				if !canImport(from, dep) {
+					t.Errorf("%s:%d: %s must not import %s", rel, fset.Position(spec.Pos()).Line, from, dep)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
