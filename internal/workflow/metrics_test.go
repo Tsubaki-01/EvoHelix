@@ -211,7 +211,7 @@ func TestLeaseReclaimMetrics(t *testing.T) {
 				case strings.HasPrefix(q, "SELECT"):
 					if !selected {
 						selected = true
-						values := []string{"task", "job", "case", "stable", "worker", "1", "0", "0", "{}", "{}", tc.status}
+						values := []string{"task", "job", "case", "stable", "worker", "1", "0", "0", "{}", "{}", "2", "full", "f", tc.status}
 						sendRow(b, values)
 					}
 					b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
@@ -255,8 +255,11 @@ func sendRow(b *pgproto3.Backend, values []string) {
 	row := make([][]byte, len(values))
 	for i, v := range values {
 		fields[i] = pgproto3.FieldDescription{Name: []byte("col"), DataTypeOID: 25, DataTypeSize: -1}
-		if len(values) == 1 || i >= 5 && i <= 7 {
+		if len(values) == 1 || i >= 5 && i <= 7 || i == 10 {
 			fields[i].DataTypeOID = 20
+		}
+		if i == 12 {
+			fields[i].DataTypeOID = 16
 		}
 		if i == 8 || i == 9 {
 			fields[i].DataTypeOID = 3802
@@ -280,7 +283,7 @@ func TestTerminalHooks(t *testing.T) {
 				q := strings.ToUpper(strings.TrimSpace(query))
 				switch {
 				case strings.HasPrefix(q, "SELECT"):
-					sendRow(b, []string{"task", "job", "case", "stable", "worker", "3", "1", "2", "{}", "{}"})
+					sendRow(b, []string{"task", "job", "case", "stable", "worker", "3", "1", "2", "{}", "{}", "2", "full", "t"})
 					q = "SELECT 1"
 				case strings.HasPrefix(q, "UPDATE"):
 					sendRow(b, []string{"31"})
@@ -295,7 +298,7 @@ func TestTerminalHooks(t *testing.T) {
 			called := false
 			hook := func(ctx context.Context, tx pgx.Tx, locked Task, latency int64) error {
 				called = true
-				if locked.ItemKey != "case" || latency != 31 {
+				if locked.ItemKey != "case" || locked.TrialIdx != 2 || !locked.IsSealed || latency != 31 {
 					t.Fatalf("task=%+v latency=%d", locked, latency)
 				}
 				_, err := tx.Exec(ctx, "INSERT INTO results VALUES (1)")

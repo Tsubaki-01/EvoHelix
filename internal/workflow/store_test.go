@@ -19,7 +19,7 @@ func TestLeaseHeartbeats(t *testing.T) {
 		}
 		switch {
 		case strings.HasPrefix(q, "WITH"), strings.HasPrefix(q, "SELECT"):
-			sendRow(b, []string{"task", "job", "case", "stable", "worker", "3", "1", "0", "{}", "{}"})
+			sendRow(b, []string{"task", "job", "case", "stable", "worker", "3", "1", "0", "{}", "{}", "2", "prefix_fork", "t"})
 		case strings.HasPrefix(q, "UPDATE eval_tasks SET lease_expire_at"):
 			for _, part := range []string{
 				"make_interval(secs => '45.5'", "task_id = 'task'", "attempt_id = '3'", "current_step = '1'",
@@ -34,7 +34,7 @@ func TestLeaseHeartbeats(t *testing.T) {
 	})
 	ctx := context.Background()
 	task, err := store.Claim(ctx, "worker")
-	if err != nil || task == nil {
+	if err != nil || task == nil || task.TrialIdx != 2 || task.Mode != protocol.EvalModePrefixFork || !task.IsSealed {
 		t.Fatalf("claim: %v %v", task, err)
 	}
 	if ok, err := store.RenewLease(ctx, *task, 45500*time.Millisecond); !ok || err != nil {
@@ -46,7 +46,7 @@ func TestLeaseHeartbeats(t *testing.T) {
 	resumed, err := store.Resume(ctx, protocol.InferenceReply{}, "worker", func(task Task, _ protocol.InferenceReply) (json.RawMessage, string) {
 		return task.StateJSON, ""
 	})
-	if err != nil || resumed == nil {
+	if err != nil || resumed == nil || resumed.TrialIdx != 2 || resumed.Mode != protocol.EvalModePrefixFork || !resumed.IsSealed {
 		t.Fatalf("resume: %v %v", resumed, err)
 	}
 }

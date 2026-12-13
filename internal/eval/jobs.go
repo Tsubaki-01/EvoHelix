@@ -24,7 +24,9 @@ type Jobs struct {
 	Etcd    *clientv3.Client
 }
 
-func DatasetKey(version string) string { return "datasets/" + version + ".json" }
+func DatasetKey(version string) string { return "datasets/visible/" + version + ".json" }
+
+func SealedDatasetKey(version string) string { return "datasets/sealed/" + version + ".json" }
 
 func SummarizeDataset(version string, d protocol.Dataset) protocol.DatasetSummary {
 	summary := protocol.DatasetSummary{
@@ -50,7 +52,12 @@ func ValidateDataset(d protocol.Dataset) error {
 			return fmt.Errorf("empty or duplicate case_id %q", c.ID)
 		}
 		seen[c.ID] = true
-		if c.Oracle.Rubric != "" && (c.Oracle.JudgeThreshold() < 0 || c.Oracle.JudgeThreshold() > 1) {
+		if len(c.Oracle.RubricItems) > 0 {
+			if _, err := protocol.ScoreRubric(c.Oracle.RubricItems, nil); err != nil {
+				return fmt.Errorf("case %s: %w", c.ID, err)
+			}
+		}
+		if c.Oracle.HasRubric() && (c.Oracle.JudgeThreshold() < 0 || c.Oracle.JudgeThreshold() > 1) {
 			return fmt.Errorf("case %s: judge threshold must be in [0, 1]", c.ID)
 		}
 		if c.Input == "" && c.InputRef == "" {
@@ -59,7 +66,7 @@ func ValidateDataset(d protocol.Dataset) error {
 		if len(c.Tools) > 0 && c.RecordingSetID == "" {
 			return fmt.Errorf("case %s with tools requires recording_set_id", c.ID)
 		}
-		if c.Oracle.Pattern == "" && len(c.Oracle.Schema) == 0 && c.Oracle.Rubric == "" && c.Oracle.Expected == "" && c.Code == nil {
+		if !c.Oracle.HasScoringRule() && c.Code == nil {
 			return fmt.Errorf("case %s requires a scoring oracle or code check", c.ID)
 		}
 	}
@@ -67,69 +74,124 @@ func ValidateDataset(d protocol.Dataset) error {
 }
 
 func (j Jobs) Dataset(ctx context.Context, version string) (protocol.Dataset, error) {
-	raw, err := j.Objects.Get(ctx, DatasetKey(version))
+	return j.dataset(ctx, version, false)
+}
+
+func (j Jobs) dataset(ctx context.Context, version string, sealed bool) (protocol.Dataset, error) {
+	key := DatasetKey(version)
+	if sealed {
+		key = SealedDatasetKey(version)
+	}
+	raw, err := j.Objects.Get(ctx, key)
 	if err != nil {
 		return protocol.Dataset{}, err
 	}
 	var d protocol.Dataset
-	return d, json.Unmarshal(raw, &d)
+	err = json.Unmarshal(raw, &d)
+	return d, err
+}
+
+type SubmitOptions struct {
+	TrialsPerCase int                       `json:"trials_per_case"`
+	Mode          string                    `json:"mode"`
+	EarlyAbort    protocol.EarlyAbortPolicy `json:"early_abort"`
+	IsSealed      bool                      `json:"-"`
 }
 
 func (j Jobs) Submit(ctx context.Context, datasetVersion, configVersion string) (string, error) {
-	d, err := j.Dataset(ctx, datasetVersion)
-	if err != nil {
-		return "", err
-	}
-	if err := ValidateDataset(d); err != nil {
-		return "", err
-	}
-	if _, err := configcenter.Get(ctx, j.Etcd, configVersion); err != nil {
-		return "", err
-	}
-	jobID := uuid.NewString()
-	_, err = j.Store.DB.Exec(ctx,
-		`INSERT INTO eval_jobs (job_id, dataset_version, config_version, case_count) VALUES ($1, $2, $3, $4)`,
-		jobID, datasetVersion, configVersion, len(d.Cases))
-	return jobID, err
+	return j.SubmitWithOptions(ctx, datasetVersion, configVersion, SubmitOptions{})
 }
 
-// ReconcileJobs expands PENDING jobs into eval_tasks and finalizes COMPLETED jobs.
+func (j Jobs) SubmitWithOptions(ctx context.Context, datasetVersion, configVersion string, opts SubmitOptions) (string, error) {
+	ids, err := j.submit(ctx, datasetVersion, opts, configVersion)
+	if err != nil {
+		return "", err
+	}
+	return ids[0], nil
+}
+
+func (j Jobs) submit(ctx context.Context, datasetVersion string, opts SubmitOptions, configs ...string) ([]string, error) {
+	if opts.TrialsPerCase < 0 {
+		return nil, errors.New("trials_per_case must be positive")
+	}
+	if opts.TrialsPerCase == 0 {
+		opts.TrialsPerCase = 1
+	}
+	switch opts.Mode {
+	case "":
+		opts.Mode = protocol.EvalModeFull
+	case protocol.EvalModeFull, protocol.EvalModePrefixFork:
+	default:
+		return nil, fmt.Errorf("invalid mode %q", opts.Mode)
+	}
+	p := opts.EarlyAbort
+	if p.MinCompleted < 0 || p.MinPassRate < 0 || p.MinPassRate > 1 || p.MaxSafetyVetos < 0 {
+		return nil, errors.New("early_abort requires nonnegative counts and a min_pass_rate in [0, 1]")
+	}
+	d, err := j.dataset(ctx, datasetVersion, opts.IsSealed)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateDataset(d); err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(configs))
+	batch := &pgx.Batch{}
+	for i, config := range configs {
+		if _, err := configcenter.Get(ctx, j.Etcd, config); err != nil {
+			return nil, err
+		}
+		ids[i] = uuid.NewString()
+		batch.Queue(`INSERT INTO eval_jobs (job_id, dataset_version, config_version, case_count, trials_per_case, mode, early_abort, is_sealed)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, ids[i], datasetVersion, config, len(d.Cases), opts.TrialsPerCase, opts.Mode, p, opts.IsSealed)
+	}
+	return ids, j.Store.DB.SendBatch(ctx, batch).Close()
+}
+
 func (j Jobs) ReconcileJobs(ctx context.Context) error {
-	rows, err := j.Store.DB.Query(ctx, `SELECT job_id, dataset_version FROM eval_jobs WHERE status = 'PENDING' ORDER BY created_at LIMIT 32`)
+	if err := j.expandPending(ctx); err != nil {
+		return err
+	}
+	if err := j.reapPending(ctx); err != nil {
+		return err
+	}
+	return j.finalizeJobs(ctx)
+}
+
+func (j Jobs) expandPending(ctx context.Context) error {
+	rows, err := j.Store.DB.Query(ctx, `SELECT job_id, dataset_version, trials_per_case, is_sealed FROM eval_jobs
+		WHERE status = 'PENDING' ORDER BY created_at LIMIT 32`)
 	if err != nil {
 		return err
 	}
-	type pendingJob struct{ id, dataset string }
-	var pending []pendingJob
-	for rows.Next() {
-		var p pendingJob
-		if err := rows.Scan(&p.id, &p.dataset); err != nil {
-			rows.Close()
-			return err
-		}
-		pending = append(pending, p)
+	type pendingJob struct {
+		ID, Dataset string
+		Trials      int
+		Sealed      bool
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	pending, err := pgx.CollectRows(rows, pgx.RowToStructByPos[pendingJob])
+	if err != nil {
 		return err
 	}
-
 	for _, job := range pending {
-		d, err := j.Dataset(ctx, job.dataset)
+		d, err := j.dataset(ctx, job.Dataset, job.Sealed)
 		if err != nil {
 			return err
 		}
 		err = pgx.BeginFunc(ctx, j.Store.DB, func(tx pgx.Tx) error {
 			batch := &pgx.Batch{}
 			for _, c := range d.Cases {
-				batch.Queue(
-					`INSERT INTO eval_tasks (task_id, job_id, case_id, case_json) VALUES ($1, $2, $3, $4) ON CONFLICT (job_id, case_id) DO NOTHING`,
-					uuid.NewString(), job.id, c.ID, c)
+				for trial := range job.Trials {
+					batch.Queue(
+						`INSERT INTO eval_tasks (task_id, job_id, case_id, trial_idx, case_json) VALUES ($1, $2, $3, $4, $5)
+						ON CONFLICT (job_id, case_id, trial_idx) DO NOTHING`,
+						uuid.NewString(), job.ID, c.ID, trial, c)
+				}
 			}
 			if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 				return err
 			}
-			_, err := tx.Exec(ctx, `UPDATE eval_jobs SET status = 'RUNNING' WHERE job_id = $1 AND status = 'PENDING'`, job.id)
+			_, err := tx.Exec(ctx, `UPDATE eval_jobs SET status = 'RUNNING' WHERE job_id = $1 AND status = 'PENDING'`, job.ID)
 			return err
 		})
 		if err != nil {
@@ -137,34 +199,136 @@ func (j Jobs) ReconcileJobs(ctx context.Context) error {
 		}
 	}
 
-	_, err = j.Store.DB.Exec(ctx, `
-		WITH totals AS (
-			SELECT r.job_id,
-			       count(*)                                        AS completed,
-			       count(*) FILTER (WHERE r.passed)                AS passed,
-			       count(*) FILTER (WHERE r.execution_error <> '') AS failed
-			FROM eval_results r
-			JOIN eval_jobs j USING (job_id)
-			WHERE j.status = 'RUNNING'
-			GROUP BY r.job_id
-		)
-		UPDATE eval_jobs j
-		SET status  = 'COMPLETED',
-		    summary = jsonb_build_object(
-		        'completed', totals.completed,
-		        'passed', totals.passed,
-		        'execution_failed', totals.failed,
-		        'pass_rate', totals.passed::float8 / j.case_count
-		    )
-		FROM totals
-		WHERE j.job_id = totals.job_id AND j.case_count = totals.completed`)
-	return err
+	return nil
+}
+
+func ShouldEarlyAbort(policy protocol.EarlyAbortPolicy, completed, passed, vetos int) bool {
+	if policy.MaxSafetyVetos > 0 && vetos >= policy.MaxSafetyVetos {
+		return true
+	}
+	return completed > 0 && completed >= policy.MinCompleted && float64(passed)/float64(completed) < policy.MinPassRate
+}
+
+func (j Jobs) reapPending(ctx context.Context) error {
+	rows, err := j.Store.DB.Query(ctx, `
+		SELECT j.job_id, j.early_abort, count(*), count(*) FILTER (WHERE r.passed), count(*) FILTER (WHERE r.safety_veto)
+		FROM eval_jobs j JOIN eval_results r USING (job_id)
+		WHERE j.status = 'RUNNING' AND j.early_abort <> '{}'::jsonb
+		GROUP BY j.job_id, j.early_abort`)
+	if err != nil {
+		return err
+	}
+	type progress struct {
+		ID                       string
+		Policy                   protocol.EarlyAbortPolicy
+		Completed, Passed, Vetos int
+	}
+	jobs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[progress])
+	if err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		if ShouldEarlyAbort(job.Policy, job.Completed, job.Passed, job.Vetos) {
+			if _, err := j.Store.AbortPendingTasks(ctx, job.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (j Jobs) results(ctx context.Context, id string) ([]protocol.EvalResult, error) {
+	rows, err := j.Store.DB.Query(ctx, `SELECT to_jsonb(r) FROM eval_results r WHERE job_id = $1`, id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[protocol.EvalResult])
+}
+
+func (j Jobs) finalizeJobs(ctx context.Context) error {
+	rows, err := j.Store.DB.Query(ctx, `
+		SELECT j.job_id, j.trials_per_case,
+			(SELECT count(*) FROM eval_tasks t WHERE t.job_id = j.job_id AND t.status = 'ABORTED')
+		FROM eval_jobs j
+		WHERE j.status = 'RUNNING' AND NOT EXISTS (
+			SELECT 1 FROM eval_tasks t WHERE t.job_id = j.job_id AND t.status IN ('PENDING', 'RUNNING', 'WAITING_LLM')
+		)`)
+	if err != nil {
+		return err
+	}
+	type finishedJob struct {
+		ID              string
+		Trials, Aborted int
+	}
+	jobs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[finishedJob])
+	if err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		results, err := j.results(ctx, job.ID)
+		if err != nil {
+			return err
+		}
+		stats := protocol.SummarizeJobResults(results, job.Trials)
+		summary := protocol.JobSummary{
+			Completed: int(stats.Trials), Passed: int(stats.PassedTrials), ExecutionFailed: int(stats.ExecutionFailed),
+			TrialsPerCase: job.Trials, PassRate: stats.PassRate, PassAtK: stats.PassAtK, PassPowK: stats.PassPowK,
+			TotalCostMicros: stats.CostMicros, SafetyVetos: int(stats.SafetyVetos), AbortedTasks: job.Aborted,
+		}
+		status := workflow.JobCompleted
+		if job.Aborted > 0 {
+			status = workflow.JobAborted
+		}
+		if _, err := j.Store.DB.Exec(ctx, `UPDATE eval_jobs SET status = $2, summary = $3 WHERE job_id = $1 AND status = 'RUNNING'`, job.ID, status, summary); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var errSealedJob = errors.New("sealed job")
+
+func (j Jobs) visibleTrials(ctx context.Context, id string) (int, error) {
+	var sealed bool
+	var trials int
+	if err := j.Store.DB.QueryRow(ctx, `SELECT is_sealed, trials_per_case FROM eval_jobs WHERE job_id = $1`, id).Scan(&sealed, &trials); err != nil {
+		return 0, err
+	}
+	if sealed {
+		return 0, errSealedJob
+	}
+	return trials, nil
+}
+
+func (j Jobs) compare(ctx context.Context, a, b string) (protocol.RunComparison, error) {
+	baseTrials, baseErr := j.visibleTrials(ctx, a)
+	if baseErr != nil && !errors.Is(baseErr, pgx.ErrNoRows) {
+		return protocol.RunComparison{}, baseErr
+	}
+	candTrials, err := j.visibleTrials(ctx, b)
+	if err != nil {
+		return protocol.RunComparison{}, err
+	}
+	if baseErr != nil {
+		return protocol.RunComparison{}, baseErr
+	}
+	base, err := j.results(ctx, a)
+	if err != nil {
+		return protocol.RunComparison{}, err
+	}
+	cand, err := j.results(ctx, b)
+	if err != nil {
+		return protocol.RunComparison{}, err
+	}
+	return protocol.CompareRuns(a, b, base, cand, baseTrials, candTrials), nil
 }
 
 func writeResult(w http.ResponseWriter, body any, err error) {
 	if err != nil {
 		code := http.StatusBadRequest
-		if errors.Is(err, platform.ErrBodyTooLarge) {
+		if errors.Is(err, errSealedJob) {
+			code = http.StatusForbidden
+		} else if errors.Is(err, platform.ErrBodyTooLarge) {
 			code = http.StatusRequestEntityTooLarge
 		} else if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, storage.ErrNotFound) {
 			code = http.StatusNotFound
@@ -218,6 +382,7 @@ func (j Jobs) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /jobs", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			SubmitOptions
 			Dataset string `json:"dataset_version"`
 			Config  string `json:"config_version"`
 		}
@@ -225,20 +390,24 @@ func (j Jobs) Handler() http.Handler {
 			writeResult(w, nil, err)
 			return
 		}
-		id, err := j.Submit(r.Context(), req.Dataset, req.Config)
+		id, err := j.SubmitWithOptions(r.Context(), req.Dataset, req.Config, req.SubmitOptions)
 		writeResult(w, map[string]string{"job_id": id}, err)
 	})
 	mux.HandleFunc("GET /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := j.visibleTrials(r.Context(), r.PathValue("id")); err != nil {
+			writeResult(w, nil, err)
+			return
+		}
 		var data json.RawMessage
 		err := j.Store.DB.QueryRow(r.Context(), `
 			SELECT to_jsonb(j) || jsonb_build_object(
 				'results', coalesce((
 					SELECT jsonb_agg(
 						to_jsonb(r) || jsonb_strip_nulls(jsonb_build_object('code_result', nullif(t.step_context_json->>'code_output', '')::jsonb))
-						ORDER BY r.case_id
+						ORDER BY r.case_id, r.trial_idx
 					)
 					FROM eval_results r
-					JOIN eval_tasks t USING (job_id, case_id)
+					JOIN eval_tasks t USING (job_id, case_id, trial_idx)
 					WHERE r.job_id = j.job_id
 				), '[]'::jsonb),
 				'progress', coalesce((
@@ -250,5 +419,31 @@ func (j Jobs) Handler() http.Handler {
 			WHERE j.job_id = $1`, r.PathValue("id")).Scan(&data)
 		writeResult(w, data, err)
 	})
-	return mux
+	root := http.NewServeMux()
+	root.Handle("/", mux)
+	root.Handle("/v2/", http.StripPrefix("/v2", mux))
+	root.HandleFunc("POST /v2/jobs/ab-compare", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SubmitOptions
+			Dataset   string `json:"dataset_version"`
+			Baseline  string `json:"baseline_config"`
+			Candidate string `json:"candidate_config"`
+		}
+		if err := platform.DecodeJSON(r, &req); err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		ids, err := j.submit(r.Context(), req.Dataset, req.SubmitOptions, req.Baseline, req.Candidate)
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		writeResult(w, map[string]string{"baseline_job_id": ids[0], "candidate_job_id": ids[1]}, nil)
+	})
+	root.HandleFunc("GET /v2/jobs/compare", func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		result, err := j.compare(r.Context(), query.Get("a"), query.Get("b"))
+		writeResult(w, result, err)
+	})
+	return root
 }

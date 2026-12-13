@@ -12,12 +12,22 @@ type ToolCall struct {
 }
 
 type Oracle struct {
-	Pattern   string          `json:"pattern,omitempty"`
-	Schema    json.RawMessage `json:"schema,omitempty"`
-	Rubric    string          `json:"rubric,omitempty"`
-	Expected  string          `json:"expected,omitempty"`
-	Model     string          `json:"model,omitempty"`
-	Threshold *float64        `json:"threshold,omitempty"`
+	Pattern      string                 `json:"pattern,omitempty"`
+	Schema       json.RawMessage        `json:"schema,omitempty"`
+	Rubric       string                 `json:"rubric,omitempty"`
+	RubricItems  []RubricItem           `json:"rubric_items,omitempty"`
+	WriteIntents []WriteIntentAssertion `json:"write_intents,omitempty"`
+	Expected     string                 `json:"expected,omitempty"`
+	Model        string                 `json:"model,omitempty"`
+	Threshold    *float64               `json:"threshold,omitempty"`
+}
+
+func (o Oracle) HasRubric() bool {
+	return o.Rubric != "" || len(o.RubricItems) > 0
+}
+
+func (o Oracle) HasScoringRule() bool {
+	return o.HasRubric() || o.Expected != "" || o.Pattern != "" || len(o.Schema) > 0 || len(o.WriteIntents) > 0
 }
 
 func (o Oracle) JudgeThreshold() float64 {
@@ -67,25 +77,34 @@ type JobSummary struct {
 	Passed          int     `json:"passed"`
 	ExecutionFailed int     `json:"execution_failed"`
 	PassRate        float64 `json:"pass_rate"`
+	TrialsPerCase   int     `json:"trials_per_case"`
+	PassAtK         float64 `json:"pass_at_k"`
+	PassPowK        float64 `json:"pass_pow_k"`
+	TotalCostMicros int64   `json:"total_cost_micros"`
+	SafetyVetos     int     `json:"safety_vetos"`
+	AbortedTasks    int     `json:"aborted_tasks"`
 }
 
 type EvalResult struct {
-	JobID          string         `json:"job_id,omitempty"`
-	CaseID         string         `json:"case_id"`
-	TrialIdx       int            `json:"trial_idx,omitempty"`
-	AttemptID      int64          `json:"attempt_id"`
-	Passed         bool           `json:"passed"`
-	ToolCallCount  int64          `json:"tool_call_count"`
-	ToolErrorCount int64          `json:"tool_error_count"`
-	LatencyMS      int64          `json:"latency_ms"`
-	TokenUsage     int64          `json:"token_usage"`
-	JudgeRequired  bool           `json:"judge_required"`
-	JudgeScore     *float64       `json:"judge_score,omitempty"`
-	JudgeTokens    int64          `json:"judge_tokens"`
-	CostMicros     int64          `json:"cost_micros,omitempty"`
-	ArtifactsRef   string         `json:"artifacts_ref,omitempty"`
-	ExecutionError string         `json:"execution_error,omitempty"`
-	Sources        map[string]int `json:"sources,omitempty"`
+	JobID          string             `json:"job_id,omitempty"`
+	CaseID         string             `json:"case_id"`
+	TrialIdx       int                `json:"trial_idx,omitempty"`
+	AttemptID      int64              `json:"attempt_id"`
+	Passed         bool               `json:"passed"`
+	ToolCallCount  int64              `json:"tool_call_count"`
+	ToolErrorCount int64              `json:"tool_error_count"`
+	LatencyMS      int64              `json:"latency_ms"`
+	TokenUsage     int64              `json:"token_usage"`
+	JudgeRequired  bool               `json:"judge_required"`
+	JudgeScore     *float64           `json:"judge_score,omitempty"`
+	JudgeTokens    int64              `json:"judge_tokens"`
+	CostMicros     int64              `json:"cost_micros,omitempty"`
+	ArtifactsRef   string             `json:"artifacts_ref,omitempty"`
+	RubricResults  []RubricItemResult `json:"rubric_results,omitempty"`
+	WriteChecks    []WriteCheckResult `json:"write_checks,omitempty"`
+	SafetyVeto     bool               `json:"safety_veto"`
+	ExecutionError string             `json:"execution_error,omitempty"`
+	Sources        map[string]int     `json:"sources,omitempty"`
 }
 
 type GateTotals struct {

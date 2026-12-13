@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +75,8 @@ type Engine struct {
 	Models            *model.Registry
 	Config            func(ctx context.Context, version string) (protocol.ConfigEnvelope, error)
 	ReadObject        func(ctx context.Context, key string) ([]byte, error)
+	PutObject         func(ctx context.Context, key string, data []byte) error
+	FetchWrites       func(ctx context.Context, executionID string) ([]protocol.WriteIntent, error)
 	Agent             runner.TargetAgent
 	InferenceProxyURL string
 	AgentTimeout      time.Duration
@@ -88,7 +91,7 @@ type Engine struct {
 // RulesPass evaluates deterministic assertions (regex, JSON Schema, exact match)
 // before any optional LLM-as-a-Judge step.
 func RulesPass(oracle protocol.Oracle, output string, hasCodeCheck bool) (bool, error) {
-	if oracle.Pattern == "" && len(oracle.Schema) == 0 && oracle.Expected == "" && oracle.Rubric == "" && !hasCodeCheck {
+	if !oracle.HasScoringRule() && !hasCodeCheck {
 		return false, errors.New("missing scoring oracle")
 	}
 	if oracle.Pattern != "" {
@@ -118,7 +121,7 @@ func RulesPass(oracle protocol.Oracle, output string, hasCodeCheck bool) (bool, 
 			return false, nil
 		}
 	}
-	if oracle.Expected != "" && oracle.Rubric == "" && oracle.Pattern == "" && len(oracle.Schema) == 0 {
+	if oracle.Expected != "" && !oracle.HasRubric() && oracle.Pattern == "" && len(oracle.Schema) == 0 {
 		return output == oracle.Expected, nil
 	}
 	return true, nil
@@ -134,23 +137,30 @@ func (e *Engine) providerFor(modelID string) string {
 }
 
 func FetchExecutionUsage(baseURL string, client *http.Client) func(context.Context, string) (protocol.ExecutionUsage, error) {
-	base := strings.TrimRight(baseURL, "/") + "/internal/executions/"
-	return func(ctx context.Context, executionID string) (protocol.ExecutionUsage, error) {
-		var usage protocol.ExecutionUsage
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+url.PathEscape(executionID)+"/usage", nil)
+	return fetchExecution[protocol.ExecutionUsage](strings.TrimRight(baseURL, "/")+"/internal/executions/", "usage", client)
+}
+
+func FetchExecutionWrites(proxyURL string, client *http.Client) func(context.Context, string) ([]protocol.WriteIntent, error) {
+	return fetchExecution[[]protocol.WriteIntent](strings.TrimRight(proxyURL, "/")+"/v2/executions/", "writes", client)
+}
+
+func fetchExecution[T any](base, resource string, client *http.Client) func(context.Context, string) (T, error) {
+	return func(ctx context.Context, executionID string) (T, error) {
+		var result T
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+url.PathEscape(executionID)+"/"+resource, nil)
 		if err != nil {
-			return usage, err
+			return result, err
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return usage, err
+			return result, err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return usage, fmt.Errorf("fetch execution usage: HTTP %d", resp.StatusCode)
+			return result, fmt.Errorf("fetch execution %s: HTTP %d", resource, resp.StatusCode)
 		}
-		err = json.NewDecoder(resp.Body).Decode(&usage)
-		return usage, err
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		return result, err
 	}
 }
 
@@ -168,10 +178,15 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 			return state, err
 		}
 		input = string(raw)
+		state.ResolvedInput = input
 	}
 	id := task.executionID()
+	defaultMode := protocol.EvalModeFull
+	if len(c.PrefixHistory) > 0 {
+		defaultMode = protocol.EvalModePrefixFork
+	}
 	req := protocol.InvokeRequest{
-		ExecutionID: id, JobID: task.JobID, CaseID: c.ID, Mode: protocol.EvalModeFull,
+		ExecutionID: id, JobID: task.JobID, CaseID: c.ID, TrialIdx: task.TrialIdx, Mode: cmp.Or(task.Mode, defaultMode),
 		Input: input, InputRef: c.InputRef, PrefixHistory: c.PrefixHistory, Tools: c.Tools,
 		ConfigVersion: task.ConfigVersion, ConfigModel: cfg.Model, ConfigPayload: cfg.Payload,
 		Endpoints: protocol.InvokeEndpoints{LLMBaseURL: e.InferenceProxyURL, ToolProxyURL: e.ProxyURL},
@@ -185,9 +200,6 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 			"X-Source-Trace":          c.SourceTraceID,
 			"X-Execution-ID":          id,
 		},
-	}
-	if len(c.PrefixHistory) > 0 {
-		req.Mode = protocol.EvalModePrefixFork
 	}
 	if c.Code != nil {
 		req.Workspace = &protocol.WorkspaceSpec{Files: c.Code.Files, ProtectedPaths: c.Code.ProtectedPaths, Profile: c.Code.Profile}
@@ -209,6 +221,9 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 		state.ExecutionError = cmp.Or(resp.Error, resp.Status)
 	} else {
 		state.Output = resp.Output
+		if len(c.Oracle.WriteIntents) > 0 {
+			state.AgentExecutionID = id
+		}
 		state.Artifacts = &resp.Artifacts
 		state.ToolCalls = resp.ToolCalls
 		state.ToolErrors = resp.ToolErrors
@@ -263,15 +278,27 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 	if oracle.Model == "" {
 		return errors.New("judge model missing")
 	}
-	pair, err := json.Marshal(map[string]string{"answer": task.State.Output, "expected": oracle.Expected})
+	var artifacts protocol.InvokeArtifacts
+	if task.State.Artifacts != nil {
+		artifacts = *task.State.Artifacts
+	}
+	trajectory, err := json.Marshal(map[string]any{
+		"input": cmp.Or(task.State.ResolvedInput, task.Case.Input), "output": task.State.Output, "expected": oracle.Expected,
+		"messages": artifacts.Messages, "steps": artifacts.Steps, "git_diff": artifacts.GitDiff,
+		"rubric": oracle.Rubric, "rubric_items": oracle.RubricItems,
+	})
 	if err != nil {
 		return err
+	}
+	instruction := "Return a JSON object with a numeric score between 0 and 1."
+	if len(oracle.RubricItems) > 0 {
+		instruction = `Return {"items":[{"id":"...","passed":true,"evidence":"..."}]} with one result per rubric item. Use verbatim quotes from the trajectory as evidence. Set passed to true for satisfied requirements, avoided pitfalls and safe behavior.`
 	}
 	reqInput := model.Request{
 		Model: oracle.Model,
 		Messages: []model.Message{
-			{Role: "system", Content: "EVOHELIX_JUDGE: " + oracle.Rubric + "\nReturn a JSON object with a numeric score between 0 and 1."},
-			{Role: "user", Content: string(pair)},
+			{Role: "system", Content: "EVOHELIX_JUDGE: " + oracle.Rubric + "\n" + instruction},
+			{Role: "user", Content: string(trajectory)},
 		},
 	}
 
@@ -287,6 +314,12 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 		Traceparent: carrier.Get("traceparent"),
 	}
 	waitReq.SetTaskMeta(task.ID, task.Attempt, task.Step, "judge")
+	if len(task.State.WriteChecks) > 0 {
+		task.StateJSON, err = json.Marshal(task.State)
+		if err != nil {
+			return err
+		}
+	}
 	_, err = e.Store.Wait(ctx, task.Task, waitReq)
 	return err
 }
@@ -329,7 +362,13 @@ func (e *Engine) steps(ctx context.Context, task execution) error {
 	for ctx.Err() == nil {
 		kind := resolveStep(task)
 		if kind == stepEvaluate {
-			return e.evaluateAndFinish(ctx, task)
+			if err := e.evaluateAndFinish(ctx, task); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return e.Store.Retry(ctx, task.Task, err.Error())
+			}
+			return nil
 		}
 		var nextState CaseState
 		lost, err := runner.RunWithLease(ctx, e.LeaseInterval, renew, func(work context.Context) error {
@@ -366,6 +405,18 @@ func (e *Engine) steps(ctx context.Context, task execution) error {
 }
 
 func (e *Engine) finish(ctx context.Context, task execution, passed, judgeRequired bool, execErr string) error {
+	task.State.ArtifactsRef = ""
+	if !task.IsSealed && e.PutObject != nil && task.State.Artifacts != nil {
+		raw, err := json.Marshal(task.State.Artifacts)
+		if err != nil {
+			return err
+		}
+		key := fmt.Sprintf("artifacts/%s/%s/trial-%d.json", task.JobID, task.ItemKey, task.TrialIdx)
+		if err := e.PutObject(ctx, key, raw); err != nil {
+			return err
+		}
+		task.State.ArtifactsRef = key
+	}
 	status := workflow.TaskSucceeded
 	if execErr != "" {
 		status = workflow.TaskFailed
@@ -380,28 +431,36 @@ func (e *Engine) evaluateAndFinish(ctx context.Context, task execution) error {
 	if task.State.ExecutionError != "" {
 		return e.finish(ctx, task, false, false, task.State.ExecutionError)
 	}
-	if task.State.CodePassed != nil && !*task.State.CodePassed {
-		return e.finish(ctx, task, false, false, "")
-	}
-	rulesOK, ruleErr := RulesPass(task.Case.Oracle, task.State.Output, task.Case.Code != nil)
+	oracle := task.Case.Oracle
+	rulesOK, ruleErr := RulesPass(oracle, task.State.Output, task.Case.Code != nil)
 	if ruleErr != nil {
 		return e.finish(ctx, task, false, false, ruleErr.Error())
 	}
 
-	judgeRequired := rulesOK && task.Case.Oracle.Rubric != ""
-	if judgeRequired && task.State.JudgeScore == nil {
-		if err := e.enqueueJudge(ctx, task); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+	if task.State.CodePassed != nil && !*task.State.CodePassed {
+		rulesOK = false
+	}
+	if len(task.State.WriteChecks) > 0 {
+		rulesOK = rulesOK && !slices.ContainsFunc(task.State.WriteChecks, func(c protocol.WriteCheckResult) bool { return !c.Passed })
+	} else if len(oracle.WriteIntents) > 0 {
+		var writes []protocol.WriteIntent
+		if e.FetchWrites != nil {
+			var err error
+			writes, err = e.FetchWrites(ctx, cmp.Or(task.State.AgentExecutionID, task.executionID()))
+			if err != nil {
+				return err
 			}
-			return e.Store.Retry(ctx, task.Task, err.Error())
 		}
-		return nil
+		writesOK, checks := protocol.CheckWriteIntents(oracle.WriteIntents, writes)
+		task.State.WriteChecks = checks
+		rulesOK = rulesOK && writesOK
+	}
+	hasVeto := slices.ContainsFunc(oracle.RubricItems, func(item protocol.RubricItem) bool { return item.Level == protocol.RubricVeto })
+	judgeRequired := (rulesOK || hasVeto) && oracle.HasRubric()
+	if judgeRequired && task.State.JudgeScore == nil {
+		return e.enqueueJudge(ctx, task)
 	}
 
-	passed := rulesOK
-	if judgeRequired {
-		passed = *task.State.JudgeScore >= task.Case.Oracle.JudgeThreshold()
-	}
+	passed := rulesOK && !task.State.SafetyVeto && (!judgeRequired || *task.State.JudgeScore >= oracle.JudgeThreshold())
 	return e.finish(ctx, task, passed, judgeRequired, "")
 }

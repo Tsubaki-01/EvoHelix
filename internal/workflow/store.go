@@ -20,7 +20,9 @@ const (
 		t.task_id, t.job_id, t.case_id,
 		(SELECT config_version FROM eval_jobs j WHERE j.job_id = t.job_id),
 		coalesce(t.worker_id, ''), t.attempt_id, t.current_step, t.retries,
-		t.case_json, t.step_context_json`
+		t.case_json, t.step_context_json, t.trial_idx,
+		(SELECT mode FROM eval_jobs j WHERE j.job_id = t.job_id),
+		(SELECT is_sealed FROM eval_jobs j WHERE j.job_id = t.job_id)`
 
 	// Fencing Token CAS guard: rejects zombie workers whose attempt or lease expired.
 	ownerGuard = `
@@ -60,7 +62,7 @@ func scanTask(row pgx.Row) (*Task, error) {
 	err := row.Scan(
 		&t.ID, &t.JobID, &t.ItemKey, &t.ConfigVersion,
 		&t.WorkerID, &t.Attempt, &t.Step, &t.Retries,
-		&t.SpecJSON, &t.StateJSON,
+		&t.SpecJSON, &t.StateJSON, &t.TrialIdx, &t.Mode, &t.IsSealed,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -149,10 +151,11 @@ func (s Store) Wait(ctx context.Context, task Task, req protocol.InferenceReques
 		    wait_id         = $5,
 		    wait_request    = $6,
 		    wait_deadline   = $7,
+		    step_context_json = $8,
 		    published       = false,
 		    lease_expire_at = least(now() + interval '30 seconds', $7)
 		WHERE ` + ownerGuard
-	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, req.RequestID, req, req.Deadline)
+	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, req.RequestID, req, req.Deadline, task.StateJSON)
 	if err == nil && cmd.RowsAffected() == 0 && s.Metrics != nil {
 		s.Metrics.fencingRejected.WithLabelValues("wait").Inc()
 	}
@@ -378,7 +381,7 @@ func (s Store) recover(ctx context.Context, deadWorker string) error {
 			if err := row.Scan(
 				&task.ID, &task.JobID, &task.ItemKey, &task.ConfigVersion,
 				&task.WorkerID, &task.Attempt, &task.Step, &task.Retries,
-				&task.SpecJSON, &task.StateJSON, &status,
+				&task.SpecJSON, &task.StateJSON, &task.TrialIdx, &task.Mode, &task.IsSealed, &status,
 			); err != nil {
 				return err
 			}

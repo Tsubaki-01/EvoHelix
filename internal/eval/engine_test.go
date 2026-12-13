@@ -3,11 +3,13 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +42,8 @@ func TestRulesPass(t *testing.T) {
 		{"exact match", exact, "yes", false, true, false},
 		{"exact mismatch", exact, "Yes", false, false, false},
 		{"code only", protocol.Oracle{}, "", true, true, false},
+		{"structured judge", protocol.Oracle{RubricItems: []protocol.RubricItem{{ID: "a", Level: "essential"}}, Expected: "reference"}, "paraphrase", false, true, false},
+		{"writes only", protocol.Oracle{WriteIntents: []protocol.WriteIntentAssertion{{Tool: "save"}}}, "", false, true, false},
 		{"no rule", protocol.Oracle{}, "", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,13 +93,16 @@ func TestInvokeAndVerify(t *testing.T) {
 				OverlayFiles: map[string]string{"checks/test": "trusted"}, Profile: "python", Command: []string{"test"}, TimeoutSeconds: 70,
 			}
 			task := execution{
-				Task: workflow.Task{ID: "task-1", Attempt: 2, JobID: "j", ItemKey: "c", ConfigVersion: "v"},
+				Task: workflow.Task{ID: "task-1", Attempt: 2, JobID: "j", ItemKey: "c", ConfigVersion: "v", TrialIdx: 3},
 				Case: protocol.EvalCase{ID: "c", Input: "prompt", SourceTraceID: "trace", RecordingSetID: "set", Tools: []protocol.ToolCall{{Name: "read"}}, Code: code},
 			}
 			if mode == protocol.EvalModePrefixFork {
 				task.Case.PrefixHistory = []model.Message{{Role: "assistant", Content: "before"}}
 				task.Case.InputRef = "obj"
 				task.Case.Budget = &protocol.InvokeBudget{MaxTurns: 4, TimeoutSeconds: 20, MaxCostMicros: 99}
+			} else {
+				task.Mode = mode
+				task.Case.PrefixHistory = []model.Message{{Role: "user", Content: "history"}}
 			}
 			usage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" || r.URL.Path != "/internal/executions/task-1/2/usage" {
@@ -130,7 +137,7 @@ func TestInvokeAndVerify(t *testing.T) {
 					wantInput, budget = "from storage", *task.Case.Budget
 					headers["X-EvoHelix-Max-Cost-Micros"] = "99"
 				}
-				if req.ExecutionID != "task-1/2" || req.Mode != mode || req.Input != wantInput || req.InputRef != task.Case.InputRef ||
+				if req.ExecutionID != "task-1/2" || req.TrialIdx != 3 || req.Mode != mode || req.Input != wantInput || req.InputRef != task.Case.InputRef ||
 					req.JobID != "j" || req.CaseID != "c" || req.ConfigVersion != "v" || req.ConfigModel != "model" || string(req.ConfigPayload) != `{"system":"sys"}` ||
 					req.Endpoints.LLMBaseURL != usage.URL || req.Endpoints.ToolProxyURL != "replay" || req.Budget != budget || !reflect.DeepEqual(req.InjectHeaders, headers) ||
 					!reflect.DeepEqual(req.PrefixHistory, task.Case.PrefixHistory) || !reflect.DeepEqual(req.Tools, task.Case.Tools) ||
@@ -197,12 +204,21 @@ func TestDrainTimeout(t *testing.T) {
 	}
 }
 
-func TestLostLeaseStopsExecution(t *testing.T) {
+func evalStore(t *testing.T, respond func(string, *pgproto3.Backend)) workflow.Store {
+	t.Helper()
 	cfg, err := pgxpool.ParseConfig("postgres://test@127.0.0.1/test?sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	cfg.MaxConns = 1
+	cfg.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
+		for _, v := range []any{json.RawMessage{}, protocol.InferenceRequest{}, protocol.EvalCase{}, protocol.JobSummary{}, protocol.EarlyAbortPolicy{},
+			[]protocol.RubricItemResult{}, []protocol.WriteCheckResult{}, map[string]int{}} {
+			conn.TypeMap().RegisterDefaultPgType(v, "jsonb")
+		}
+		return nil
+	}
 	cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		go func() {
@@ -228,22 +244,45 @@ func TestLostLeaseStopsExecution(t *testing.T) {
 				if !ok {
 					return
 				}
-				if !strings.Contains(q.String, "make_interval") || !strings.Contains(q.String, "'30'") {
-					t.Errorf("unexpected transition: %s", q.String)
-				}
-				b.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 0")})
+				respond(strings.TrimSpace(q.String), b)
 			}
 		}()
 		return client, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	db, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	e := Engine{Store: &workflow.Store{DB: db}, LeaseInterval: 5 * time.Millisecond,
+	t.Cleanup(db.Close)
+	return workflow.Store{DB: db}
+}
+
+func sendEvalRows(b *pgproto3.Backend, types []uint32, rows ...[]string) {
+	fields := make([]pgproto3.FieldDescription, len(types))
+	for i, oid := range types {
+		fields[i] = pgproto3.FieldDescription{Name: []byte("col"), DataTypeOID: oid, DataTypeSize: -1}
+	}
+	b.Send(&pgproto3.RowDescription{Fields: fields})
+	for _, row := range rows {
+		values := make([][]byte, len(row))
+		for i, value := range row {
+			values[i] = []byte(value)
+		}
+		b.Send(&pgproto3.DataRow{Values: values})
+	}
+	b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+}
+
+func TestLostLeaseStopsExecution(t *testing.T) {
+	store := evalStore(t, func(query string, b *pgproto3.Backend) {
+		if !strings.Contains(query, "make_interval") || !strings.Contains(query, "'30'") {
+			t.Errorf("unexpected transition: %s", query)
+		}
+		b.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 0")})
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	e := Engine{Store: &store, LeaseInterval: 5 * time.Millisecond,
 		Config: func(context.Context, string) (protocol.ConfigEnvelope, error) { return protocol.ConfigEnvelope{}, nil },
 		Agent: agentFunc(func(c context.Context, _ protocol.InvokeRequest) (protocol.InvokeResponse, error) {
 			<-c.Done()
@@ -259,5 +298,183 @@ func TestLostLeaseStopsExecution(t *testing.T) {
 		if err := e.steps(ctx, task); err != nil || ctx.Err() != nil {
 			t.Fatalf("step=%d err=%v parent=%v", step, err, ctx.Err())
 		}
+	}
+}
+
+func TestJudgeTrajectoryAfterFailedRules(t *testing.T) {
+	wait := make(chan string, 1)
+	store := evalStore(t, func(query string, b *pgproto3.Backend) {
+		wait <- query
+		b.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 1")})
+	})
+	task := execution{
+		Task: workflow.Task{ID: "task", Attempt: 2, Step: 2},
+		Case: protocol.EvalCase{InputRef: "obj", Oracle: protocol.Oracle{Pattern: "^wrong$", Model: "other-model", Expected: "reference", Rubric: "instructions",
+			WriteIntents: []protocol.WriteIntentAssertion{{Tool: "save"}},
+			RubricItems:  []protocol.RubricItem{{ID: "v", Level: "veto", Description: "avoid errors"}}}},
+		State: CaseState{ResolvedInput: "question", Output: "answer", Artifacts: &protocol.InvokeArtifacts{GitDiff: "patch", Messages: []model.Message{{Role: "user", Content: "history"}}, Steps: []protocol.InvokeStep{{Kind: "tool", Tool: "save"}}}},
+	}
+	e := Engine{Store: &store}
+	if err := e.evaluateAndFinish(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	query := <-wait
+	if !strings.Contains(query, "WAITING_LLM") || !strings.Contains(query, "step_context_json") || !strings.Contains(query, `"write_checks":[{"tool":"save","passed":false`) {
+		t.Fatalf("missing durable checks: %s", query)
+	}
+	_, request, _ := strings.Cut(query, "wait_request")
+	_, request, _ = strings.Cut(request, "'")
+	var req protocol.InferenceRequest
+	if err := json.NewDecoder(strings.NewReader(request)).Decode(&req); err != nil {
+		t.Fatal(err)
+	}
+	if req.ModelID != "other-model" || len(req.Input.Messages) != 2 || !strings.Contains(req.Input.Messages[0].Content, "verbatim") || !strings.Contains(req.Input.Messages[0].Content, "evidence") {
+		t.Fatalf("judge request: %+v", req)
+	}
+	var trajectory map[string]any
+	if err := json.Unmarshal([]byte(req.Input.Messages[1].Content), &trajectory); err != nil {
+		t.Fatal(err)
+	}
+	if trajectory["input"] != "question" || trajectory["output"] != "answer" || trajectory["expected"] != "reference" ||
+		trajectory["git_diff"] != "patch" || trajectory["rubric"] != "instructions" || trajectory["messages"] == nil ||
+		trajectory["steps"] == nil || trajectory["rubric_items"] == nil {
+		t.Fatalf("trajectory: %+v", trajectory)
+	}
+}
+
+func TestResumeUsesStoredWriteChecks(t *testing.T) {
+	task := workflow.Task{ID: "t", Attempt: 3, Step: 2, SpecJSON: json.RawMessage(`{"oracle":{"write_intents":[{"tool":"save"}],"rubric":"grade"}}`),
+		StateJSON: json.RawMessage(`{"artifacts":{},"write_checks":[{"tool":"save","passed":true}]}`)}
+	reply := protocol.InferenceReply{Output: `{"score":1}`}
+	reply.SetTaskMeta("t", 3, 2, "judge")
+	state, reason := ReduceReply(task, reply)
+	if reason != "" {
+		t.Fatal(reason)
+	}
+	task.StateJSON = state
+	x, err := decodeTask(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("upload")
+	e := Engine{
+		FetchWrites: func(context.Context, string) ([]protocol.WriteIntent, error) {
+			t.Fatal("retrieved writes again after judge resume")
+			return nil, nil
+		},
+		PutObject: func(context.Context, string, []byte) error { return stop },
+	}
+	if err := e.evaluateAndFinish(context.Background(), x); !errors.Is(err, stop) {
+		t.Fatalf("finish: %v", err)
+	}
+}
+
+func TestWriteLookupAfterReclaim(t *testing.T) {
+	task := execution{Task: workflow.Task{ID: "task", Attempt: 1}, Case: protocol.EvalCase{
+		Oracle: protocol.Oracle{WriteIntents: []protocol.WriteIntentAssertion{{Tool: "save"}}},
+	}}
+	unavailable := errors.New("proxy unavailable")
+	e := Engine{
+		Config: func(context.Context, string) (protocol.ConfigEnvelope, error) { return protocol.ConfigEnvelope{}, nil },
+		Agent: agentFunc(func(context.Context, protocol.InvokeRequest) (protocol.InvokeResponse, error) {
+			return protocol.InvokeResponse{Status: "ok"}, nil
+		}),
+		FetchWrites: func(_ context.Context, id string) ([]protocol.WriteIntent, error) {
+			if id != "task/1" {
+				t.Errorf("looked up %s instead of the agent execution", id)
+			}
+			return nil, unavailable
+		},
+	}
+	state, err := e.invokeAgent(context.Background(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.State = state
+	task.Attempt = 3
+	if err := e.evaluateAndFinish(context.Background(), task); !errors.Is(err, unavailable) {
+		t.Fatalf("lookup: %v", err)
+	}
+}
+
+func TestEvaluateWritesAndArtifacts(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.EscapedPath() != "/v2/executions/task%2F2/writes" {
+			t.Errorf("request: %s %s", r.Method, r.URL.EscapedPath())
+		}
+		io.WriteString(w, `[{"tool":"save","args":{"id":3}}]`)
+	}))
+	defer proxy.Close()
+	for _, tc := range []struct {
+		name                          string
+		sealed, forbidden, veto, pass bool
+	}{
+		{"visible", false, false, false, true},
+		{"sealed", true, false, false, true},
+		{"forbidden", false, true, false, false},
+		{"zero threshold veto", false, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queries := make(chan string, 1)
+			store := evalStore(t, func(q string, b *pgproto3.Backend) {
+				switch {
+				case strings.HasPrefix(q, "SELECT"):
+					sendEvalRows(b, []uint32{25, 25, 25, 25, 25, 20, 20, 20, 3802, 3802, 20, 25, 16},
+						[]string{"task", "job", "case", "stable", "w", "2", "2", "0", "{}", "{}", "3", "full", strconv.FormatBool(tc.sealed)})
+					return
+				case strings.HasPrefix(q, "UPDATE"):
+					sendEvalRows(b, []uint32{20}, []string{"42"})
+					return
+				case strings.HasPrefix(q, "INSERT"):
+					queries <- q
+				}
+				b.Send(&pgproto3.CommandComplete{CommandTag: []byte(strings.ToUpper(strings.Fields(q)[0]))})
+			})
+			var uploads int
+			const key = "artifacts/job/case/trial-3.json"
+			e := Engine{Store: &store, FetchWrites: FetchExecutionWrites(proxy.URL+"/", proxy.Client()),
+				PutObject: func(_ context.Context, k string, data []byte) error {
+					uploads++
+					if k != key || !strings.Contains(string(data), `"git_diff":"patch"`) {
+						t.Errorf("upload %s: %s", k, data)
+					}
+					return nil
+				}}
+			task := execution{
+				Task:  workflow.Task{ID: "task", JobID: "job", ItemKey: "case", TrialIdx: 3, IsSealed: tc.sealed, Attempt: 2, Step: 2},
+				Case:  protocol.EvalCase{ID: "case", Oracle: protocol.Oracle{WriteIntents: []protocol.WriteIntentAssertion{{Tool: "save", Forbidden: tc.forbidden, ExpectedFields: map[string]any{"id": 3}}}}},
+				State: CaseState{Artifacts: &protocol.InvokeArtifacts{GitDiff: "patch"}},
+			}
+			if tc.sealed {
+				task.State.ArtifactsRef = "stale"
+			}
+			if tc.veto {
+				task.Case.Oracle.RubricItems = []protocol.RubricItem{{ID: "v", Level: "veto"}}
+				task.Case.Oracle.Threshold = new(float64)
+				task.State.JudgeScore = new(float64)
+				task.State.SafetyVeto = true
+				task.State.RubricResults = []protocol.RubricItemResult{{ID: "v", Level: "veto", Evidence: "failed"}}
+			}
+			if err := e.evaluateAndFinish(context.Background(), task); err != nil {
+				t.Fatal(err)
+			}
+			q := <-queries
+			if tc.sealed && (uploads != 0 || strings.Contains(q, key) || strings.Contains(q, "stale")) || !tc.sealed && (uploads != 1 || !strings.Contains(q, key)) {
+				t.Fatalf("uploads=%d, query=%s", uploads, q)
+			}
+			if !strings.Contains(q, `"tool":"save","passed":`+strconv.FormatBool(!tc.forbidden)) ||
+				!strings.Contains(q, "'job' , 'case' , '2' , '"+strconv.FormatBool(tc.pass)[:1]+"'") || !strings.Contains(q, "safety_veto = excluded.safety_veto") {
+				t.Fatalf("result: %s", q)
+			}
+		})
+	}
+}
+
+func TestVisibleUploadFailure(t *testing.T) {
+	failure := errors.New("upload unavailable")
+	e := Engine{PutObject: func(context.Context, string, []byte) error { return failure }}
+	task := execution{Case: protocol.EvalCase{Oracle: protocol.Oracle{Expected: "ok"}}, State: CaseState{Output: "ok", Artifacts: &protocol.InvokeArtifacts{}}}
+	if err := e.evaluateAndFinish(context.Background(), task); !errors.Is(err, failure) {
+		t.Fatalf("upload error: %v", err)
 	}
 }

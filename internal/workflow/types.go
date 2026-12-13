@@ -21,6 +21,9 @@ type Task struct {
 	ID            string
 	JobID         string
 	ItemKey       string
+	TrialIdx      int
+	Mode          string
+	IsSealed      bool
 	ConfigVersion string
 	WorkerID      string
 	Attempt       int64

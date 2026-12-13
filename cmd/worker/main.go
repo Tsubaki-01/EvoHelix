@@ -65,6 +65,7 @@ func main() {
 		log.Fatal(err)
 	}
 	inferenceProxyURL := platform.Env("INFERENCE_PROXY_URL", "http://localhost:8089")
+	proxyURL := platform.Env("REPLAY_PROXY_URL", "http://localhost:8084")
 
 	cache := storage.OpenRedis(storage.RedisConfigFromEnv())
 	defer cache.Close()
@@ -85,11 +86,13 @@ func main() {
 			return configcenter.Get(c, etcd, version)
 		},
 		ReadObject:        objects.Get,
+		PutObject:         objects.Put,
+		FetchWrites:       eval.FetchExecutionWrites(proxyURL, platform.Client(10*time.Second)),
 		Agent:             runner.HTTPRunner{Endpoint: platform.Env("TARGET_AGENT_URL", "http://localhost:8082"), HTTP: platform.Client(0)},
 		InferenceProxyURL: inferenceProxyURL,
 		AgentTimeout:      agentTimeout,
 		FetchUsage:        eval.FetchExecutionUsage(inferenceProxyURL, platform.Client(10*time.Second)),
-		ProxyURL:          platform.Env("REPLAY_PROXY_URL", "http://localhost:8084"),
+		ProxyURL:          proxyURL,
 		ModelTimeout:      timeout,
 	}
 
