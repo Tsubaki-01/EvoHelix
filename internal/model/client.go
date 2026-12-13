@@ -16,16 +16,34 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 )
 
+type ToolFunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type ToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function ToolFunctionCall `json:"function"`
+}
+
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	Name       string     `json:"name,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 }
 
 type Request struct {
-	Model     string    `json:"model"`
-	Messages  []Message `json:"messages"`
-	Stream    bool      `json:"stream,omitempty"`
-	MaxTokens int       `json:"max_tokens,omitempty"`
+	Model         string          `json:"model"`
+	Messages      []Message       `json:"messages"`
+	Stream        bool            `json:"stream,omitempty"`
+	MaxTokens     int             `json:"max_tokens,omitempty"`
+	Tools         json.RawMessage `json:"tools,omitempty"`
+	ToolChoice    json.RawMessage `json:"tool_choice,omitempty"`
+	Temperature   *float64        `json:"temperature,omitempty"`
+	StreamOptions json.RawMessage `json:"stream_options,omitempty"`
 }
 
 type Usage struct {
@@ -35,9 +53,11 @@ type Usage struct {
 }
 
 type Completion struct {
-	Model   string `json:"model"`
-	Content string `json:"content"`
-	Usage   Usage  `json:"usage"`
+	Model        string     `json:"model"`
+	Content      string     `json:"content"`
+	Usage        Usage      `json:"usage"`
+	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
+	FinishReason string     `json:"finish_reason,omitempty"`
 }
 
 const (
@@ -51,6 +71,9 @@ func promptTokens(messages []Message) int {
 	n := 0
 	for _, m := range messages {
 		n += 1 + countTokens(m.Content)
+		for _, call := range m.ToolCalls {
+			n += countTokens(call.Function.Name) + countTokens(call.Function.Arguments)
+		}
 	}
 	return n
 }
@@ -64,7 +87,7 @@ func maxOutput(n int) int {
 
 // ReserveTokens is the admission cost in the Mock and Model Consumer.
 func ReserveTokens(req Request) int {
-	return promptTokens(req.Messages) + maxOutput(req.MaxTokens)
+	return promptTokens(req.Messages) + countTokens(string(req.Tools)) + maxOutput(req.MaxTokens)
 }
 
 type Client struct {
@@ -138,8 +161,11 @@ func (c Client) Complete(ctx context.Context, req Request) (Completion, error) {
 	defer res.Body.Close()
 	var body struct {
 		Model   string
-		Choices []struct{ Message Message }
-		Usage   Usage
+		Choices []struct {
+			Message      Message
+			FinishReason string `json:"finish_reason"`
+		}
+		Usage Usage
 	}
 	if err = json.NewDecoder(res.Body).Decode(&body); err != nil {
 		return Completion{}, err
@@ -147,5 +173,9 @@ func (c Client) Complete(ctx context.Context, req Request) (Completion, error) {
 	if len(body.Choices) == 0 {
 		return Completion{}, fmt.Errorf("model returned no choices")
 	}
-	return Completion{Model: body.Model, Content: body.Choices[0].Message.Content, Usage: body.Usage}, nil
+	choice := body.Choices[0]
+	return Completion{
+		Model: body.Model, Content: choice.Message.Content, Usage: body.Usage,
+		ToolCalls: choice.Message.ToolCalls, FinishReason: choice.FinishReason,
+	}, nil
 }

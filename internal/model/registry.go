@@ -21,7 +21,7 @@ type Limits struct {
 	ChunkDelay time.Duration `json:"chunk_delay,omitempty"`
 }
 
-// Spec declares a routable LLM model, its provider endpoint, and admission quotas.
+// Spec declares a model's provider endpoint, admission quotas, and token prices.
 type Spec struct {
 	ID         string        `json:"id"`
 	Provider   string        `json:"provider"`
@@ -31,6 +31,18 @@ type Spec struct {
 	TPM        int           `json:"tpm"`
 	FirstDelay time.Duration `json:"first_delay,omitempty"`
 	ChunkDelay time.Duration `json:"chunk_delay,omitempty"`
+
+	InputPricePerMillionMicros  int64 `json:"input_price_per_million_micros,omitempty"`
+	OutputPricePerMillionMicros int64 `json:"output_price_per_million_micros,omitempty"`
+}
+
+// CostMicros rounds the combined input and output cost to the nearest micro-dollar.
+func (s Spec) CostMicros(u Usage) int64 {
+	cost := int64(u.PromptTokens)*s.InputPricePerMillionMicros + int64(u.CompletionTokens)*s.OutputPricePerMillionMicros
+	if cost <= 0 {
+		return 0
+	}
+	return (cost + 500_000) / 1_000_000
 }
 
 func (s Spec) Limits() Limits {
@@ -92,11 +104,12 @@ func LoadRegistryFromEnv() (*Registry, error) {
 	}
 
 	defaults := []struct {
-		id     string
-		prefix string
+		id                      string
+		prefix                  string
+		inputPrice, outputPrice int64
 	}{
-		{"gpt4o", "MOCK_GPT4O_"},
-		{"vllm-qwen", "MOCK_VLLM_QWEN_"},
+		{"gpt4o", "MOCK_GPT4O_", 2_500_000, 10_000_000},
+		{"vllm-qwen", "MOCK_VLLM_QWEN_", 200_000, 600_000},
 	}
 
 	specs := make([]Spec, 0, len(defaults))
@@ -109,6 +122,9 @@ func LoadRegistryFromEnv() (*Registry, error) {
 			TPM:        600000,
 			FirstDelay: 20 * time.Millisecond,
 			ChunkDelay: 10 * time.Millisecond,
+
+			InputPricePerMillionMicros:  d.inputPrice,
+			OutputPricePerMillionMicros: d.outputPrice,
 		}
 		if err := applyQuotaOverrides(&spec, d.prefix); err != nil {
 			return nil, err

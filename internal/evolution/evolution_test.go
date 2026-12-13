@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -71,7 +72,7 @@ func TestFewShotStrategy(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []model.Message{{Role: "user", Content: "previous"}, {Role: "user", Content: "call [phone]"}, {Role: "assistant", Content: "fixed"}}
-	if cfg.System != "base" || !slices.Equal(cfg.FewShot, want) {
+	if cfg.System != "base" || !reflect.DeepEqual(cfg.FewShot, want) {
 		t.Fatalf("payload = %+v", cfg)
 	}
 }

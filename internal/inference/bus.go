@@ -1,9 +1,10 @@
 // Package inference implements the Kafka pull-based LLM inference bus with
 // per-model topic isolation, Redis Lua dual token-bucket rate limiting,
-// 9:1 guaranteed-quota fair scheduling, and Pub/Sub online reply wakeup.
+// 9:1 guaranteed-quota fair scheduling, and Pub/Sub synchronous reply wakeup.
 package inference
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,14 +35,13 @@ const (
 	gatewayNotifyPrefix = "inference:notify:gw:"
 )
 
-// replyPartition keeps online replies on partitions [0,1] and eval replies on [2,3]
-// so KEDA wakes Eval Workers exclusively on evaluation reply lag.
-func replyPartition(lane, key string) int32 {
-	offset := int32(2)
-	if lane == protocol.LaneOnline {
-		offset = 0
+// KEDA tracks partitions 2 and 3 for asynchronous worker replies.
+func replyPartition(replyTarget, key string) int32 {
+	part := hashPartition(key, 2)
+	if replyTarget != "" {
+		return part
 	}
-	return offset + int32(crc32.ChecksumIEEE([]byte(key))%2)
+	return 2 + part
 }
 
 func hashPartition(key string, numPartitions int32) int32 {
@@ -53,7 +53,7 @@ type recordWriter interface {
 	Close()
 }
 
-// Bus produces inference requests/replies over Kafka and coordinates online reply wakeup via Redis.
+// Bus produces inference requests/replies over Kafka and wakes synchronous callers via Redis.
 type Bus struct {
 	brokers     []string
 	writer      recordWriter
@@ -114,7 +114,7 @@ func (b *Bus) Close() {
 	b.writer.Close()
 }
 
-// SetGatewayID configures the reply channel before the first Online call.
+// SetGatewayID configures the reply channel before the first SubmitSync call.
 func (b *Bus) SetGatewayID(id string) {
 	b.gatewayID = id
 }
@@ -219,15 +219,12 @@ func (b *Bus) send(ctx context.Context, topic, key string, part int32, value any
 }
 
 func (b *Bus) respond(ctx context.Context, reply protocol.InferenceReply) error {
-	key := reply.TaskID()
-	if reply.Lane == protocol.LaneOnline {
-		key = reply.SessionKey
-	}
-	if key == "" {
-		key = reply.RequestID
+	key := cmp.Or(reply.TaskID(), reply.RequestID)
+	if reply.ReplyTarget != "" {
+		key = cmp.Or(reply.SessionKey, key)
 	}
 	reply.Input = model.Request{}
-	return b.send(ctx, repliesTopic, key, replyPartition(reply.Lane, key), reply)
+	return b.send(ctx, repliesTopic, key, replyPartition(reply.ReplyTarget, key), reply)
 }
 
 // PublishEval sends a single evaluation request to its model topic.
@@ -243,8 +240,15 @@ func (b *Bus) PublishEval(ctx context.Context, req protocol.InferenceRequest) er
 	return b.send(ctx, evalTopicPrefix+req.ModelID, key, hashPartition(key, 4), req)
 }
 
-// Online publishes after the gateway subscription is acknowledged and waits for a cached reply.
 func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request) (model.Completion, error) {
+	return b.SubmitSync(ctx, protocol.LaneOnline, sessionID, input)
+}
+
+// SubmitSync publishes on the requested lane and waits for the cached reply.
+func (b *Bus) SubmitSync(ctx context.Context, lane, sessionKey string, input model.Request) (model.Completion, error) {
+	if lane != protocol.LaneOnline && lane != protocol.LaneEval {
+		return model.Completion{}, fmt.Errorf("unknown inference lane %q", lane)
+	}
 	spec, ok := b.models.Get(input.Model)
 	if !ok {
 		return model.Completion{}, fmt.Errorf("unknown model %q", input.Model)
@@ -266,10 +270,10 @@ func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request)
 	propagation.TraceContext{}.Inject(ctx, carrier)
 	req := protocol.InferenceRequest{
 		Traceparent: carrier.Get("traceparent"),
-		Lane:        protocol.LaneOnline,
+		Lane:        lane,
 		RequestID:   uuid.NewString(),
 		ReplyTarget: b.gatewayID,
-		SessionKey:  sessionID,
+		SessionKey:  sessionKey,
 		ModelID:     input.Model,
 		Provider:    spec.Provider,
 		Input:       input,
@@ -281,9 +285,14 @@ func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request)
 	b.waiters.Store(req.RequestID, ch)
 	defer b.waiters.Delete(req.RequestID)
 
-	pubCtx, span := otel.Tracer("gateway").Start(ctx, "inference.online_publish")
-	span.SetAttributes(attribute.String("request", req.RequestID), attribute.String("model", spec.ID))
-	err := b.send(pubCtx, onlineTopic, sessionID, hashPartition(sessionID, 4), req)
+	topic := onlineTopic
+	if lane == protocol.LaneEval {
+		topic = evalTopicPrefix + spec.ID
+	}
+	key := cmp.Or(sessionKey, req.RequestID)
+	pubCtx, span := otel.Tracer("inference-proxy").Start(ctx, "inference.sync_publish")
+	span.SetAttributes(attribute.String("request", req.RequestID), attribute.String("model", spec.ID), attribute.String("lane", lane))
+	err := b.send(pubCtx, topic, key, hashPartition(key, 4), req)
 	span.SetAttributes(attribute.Bool("confirmed", err == nil))
 	span.End()
 	if err != nil {
@@ -315,11 +324,14 @@ func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request)
 		if reply.Error != "" {
 			return model.Completion{}, errors.New(reply.Error)
 		}
-		return model.Completion{Model: reply.ModelID, Content: reply.Output, Usage: reply.Usage}, nil
+		return model.Completion{
+			Model: reply.ModelID, Content: reply.Output, Usage: reply.Usage,
+			ToolCalls: reply.ToolCalls, FinishReason: reply.FinishReason,
+		}, nil
 	}
 }
 
-func (b *Bus) consumeReplies(ctx context.Context, group, lane string, process func(context.Context, protocol.InferenceReply) error) error {
+func (b *Bus) consumeReplies(ctx context.Context, group string, wantSync bool, process func(context.Context, protocol.InferenceReply) error) error {
 	client, err := bus.Consumer(b.brokers, group, []string{repliesTopic})
 	if err != nil {
 		return err
@@ -333,7 +345,7 @@ func (b *Bus) consumeReplies(ctx context.Context, group, lane string, process fu
 		}
 		records := fetches.Records()
 		if len(records) > 0 {
-			if err := b.consumeReplyBatch(ctx, group, lane, records, process, client.CommitRecords); err != nil {
+			if err := b.consumeReplyBatch(ctx, group, wantSync, records, process, client.CommitRecords); err != nil {
 				return err
 			}
 		}
@@ -342,7 +354,7 @@ func (b *Bus) consumeReplies(ctx context.Context, group, lane string, process fu
 	return ctx.Err()
 }
 
-func (b *Bus) consumeReplyBatch(ctx context.Context, group, lane string, records []*kgo.Record,
+func (b *Bus) consumeReplyBatch(ctx context.Context, group string, wantSync bool, records []*kgo.Record,
 	process func(context.Context, protocol.InferenceReply) error, commit func(context.Context, ...*kgo.Record) error) error {
 	for _, rec := range records {
 		var reply protocol.InferenceReply
@@ -352,7 +364,7 @@ func (b *Bus) consumeReplyBatch(ctx context.Context, group, lane string, records
 			}
 			continue
 		}
-		if reply.Lane != lane {
+		if (reply.ReplyTarget != "") != wantSync {
 			continue
 		}
 		if err := process(bus.Extract(ctx, rec), reply); err != nil {
@@ -362,12 +374,12 @@ func (b *Bus) consumeReplyBatch(ctx context.Context, group, lane string, records
 	return commit(ctx, records...)
 }
 
-// OnlineReplies caches incoming online replies in Redis and publishes wakeup signals.
-func (b *Bus) OnlineReplies(ctx context.Context) error {
-	return b.consumeReplies(ctx, "online-gateways", protocol.LaneOnline, b.cacheOnlineReply)
+// SyncReplies wakes HTTP waiters on both request lanes.
+func (b *Bus) SyncReplies(ctx context.Context) error {
+	return b.consumeReplies(ctx, "inference-sync-replies", true, b.cacheSyncReply)
 }
 
-func (b *Bus) cacheOnlineReply(ctx context.Context, r protocol.InferenceReply) error {
+func (b *Bus) cacheSyncReply(ctx context.Context, r protocol.InferenceReply) error {
 	ttl := time.Until(r.Deadline)
 	if ttl <= 0 {
 		return nil
@@ -380,15 +392,10 @@ func (b *Bus) cacheOnlineReply(ctx context.Context, r protocol.InferenceReply) e
 	if err := b.cache.SetNX(ctx, replyKey, raw, ttl+time.Second).Err(); err != nil {
 		return err
 	}
-	channel := "inference:notify:" + r.RequestID
-	if r.ReplyTarget != "" {
-		channel = gatewayNotifyPrefix + r.ReplyTarget
-	}
-	_ = b.cache.Publish(ctx, channel, r.RequestID).Err()
-	return nil
+	return b.cache.Publish(ctx, gatewayNotifyPrefix+r.ReplyTarget, r.RequestID).Err()
 }
 
 // EvalReplies delivers evaluation replies to workers with manual commit after PG durability.
 func (b *Bus) EvalReplies(ctx context.Context, process func(context.Context, protocol.InferenceReply) error) error {
-	return b.consumeReplies(ctx, "eval-workers", protocol.LaneEval, process)
+	return b.consumeReplies(ctx, "eval-workers", false, process)
 }

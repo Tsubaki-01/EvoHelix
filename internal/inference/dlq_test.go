@@ -53,12 +53,12 @@ func TestPoisonPillDLQ(t *testing.T) {
 	defer reader.client.CloseAllowingRebalance()
 	p := &partitionState{ctx: ctx, permits: make(chan struct{}, 10)}
 	out := make(chan *workItem, 10)
-	const replyGroup = "online-gateways"
+	const replyGroup = "inference-sync-replies"
 	for _, topic := range []string{onlineTopic, repliesTopic} {
 		dlq = nil
 		var records []*kgo.Record
 		for i := 0; i < 20; i++ {
-			value := []byte(fmt.Sprintf(`{"lane":"online","model_id":"test","request_id":"%d"}`, i))
+			value := []byte(fmt.Sprintf(`{"lane":"online","reply_target":"proxy","model_id":"test","request_id":"%d"}`, i))
 			if i%2 == 1 {
 				value = []byte(fmt.Sprintf("{bad-%d", i))
 			}
@@ -92,7 +92,7 @@ func TestPoisonPillDLQ(t *testing.T) {
 			next = reader.client.MarkedOffsets()[topic][2].Offset
 		} else {
 			group = replyGroup
-			err := b.consumeReplyBatch(ctx, group, protocol.LaneOnline, records, func(_ context.Context, reply protocol.InferenceReply) error {
+			err := b.consumeReplyBatch(ctx, group, true, records, func(_ context.Context, reply protocol.InferenceReply) error {
 				delivered = append(delivered, reply.RequestID)
 				return nil
 			}, func(_ context.Context, batch ...*kgo.Record) error {
@@ -152,7 +152,7 @@ func TestPoisonPillDLQ(t *testing.T) {
 		t.Fatalf("failed DLQ publish advanced request offset or lost error: %v", err)
 	}
 	bad.Topic = repliesTopic
-	if err := b.consumeReplyBatch(ctx, replyGroup, protocol.LaneOnline, []*kgo.Record{bad}, nil, func(context.Context, ...*kgo.Record) error {
+	if err := b.consumeReplyBatch(ctx, replyGroup, true, []*kgo.Record{bad}, nil, func(context.Context, ...*kgo.Record) error {
 		t.Fatal("committed reply after failed DLQ publish")
 		return nil
 	}); !errors.Is(err, failure) {

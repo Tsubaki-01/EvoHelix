@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ type muxRedis struct {
 	misses     chan string
 	subs       atomic.Int32
 	mu         sync.Mutex
+	hashes     map[string]map[string]int64
 	channel    string
 	sub        net.Conn
 	closed     chan struct{}
@@ -37,10 +40,11 @@ type muxRedis struct {
 func newMuxRedis(t *testing.T) (*muxRedis, *redis.Client) {
 	t.Helper()
 	s := &muxRedis{
+		hashes:     make(map[string]map[string]int64),
 		misses:     make(chan string, 4096),
 		closed:     make(chan struct{}, 2),
 		subscribed: make(chan string, 2),
-		published:  make(chan [2]string, 1),
+		published:  make(chan [2]string, 2),
 	}
 	cache := redis.NewClient(&redis.Options{Dialer: s.dial, Protocol: 2, DisableIdentity: true, PoolSize: 32})
 	t.Cleanup(func() { cache.Close() })
@@ -76,6 +80,46 @@ func (s *muxRedis) serve(conn net.Conn) {
 		switch strings.ToLower(args[0]) {
 		case "hello":
 			fmt.Fprint(conn, "-ERR unknown command\r\n")
+		case "ping":
+			fmt.Fprint(conn, "+PONG\r\n")
+		case "hincrby":
+			delta, err := strconv.ParseInt(args[3], 10, 64)
+			if err != nil {
+				fmt.Fprint(conn, "-ERR invalid integer\r\n")
+				continue
+			}
+			s.mu.Lock()
+			if s.hashes[args[1]] == nil {
+				s.hashes[args[1]] = make(map[string]int64)
+			}
+			s.hashes[args[1]][args[2]] += delta
+			v := s.hashes[args[1]][args[2]]
+			s.mu.Unlock()
+			fmt.Fprintf(conn, ":%d\r\n", v)
+		case "hget":
+			s.mu.Lock()
+			v, ok := s.hashes[args[1]][args[2]]
+			s.mu.Unlock()
+			if ok {
+				text := strconv.FormatInt(v, 10)
+				fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(text), text)
+			} else {
+				fmt.Fprint(conn, "$-1\r\n")
+			}
+		case "hgetall":
+			var result strings.Builder
+			s.mu.Lock()
+			fields := s.hashes[args[1]]
+			fmt.Fprintf(&result, "*%d\r\n", len(fields)*2)
+			for field, value := range fields {
+				text := strconv.FormatInt(value, 10)
+				fmt.Fprintf(&result, "$%d\r\n%s\r\n$%d\r\n%s\r\n", len(field), field, len(text), text)
+			}
+			s.mu.Unlock()
+			io.WriteString(conn, result.String())
+		case "expire":
+			s.values.Store("ttl:"+args[1], args[2])
+			fmt.Fprint(conn, ":1\r\n")
 		case "subscribe":
 			s.mu.Lock()
 			s.subs.Add(1)
@@ -136,6 +180,128 @@ func onlineCall(ctx context.Context, b *Bus, id string, results chan<- error) {
 	results <- err
 }
 
+func TestReplyRouting(t *testing.T) {
+	ctx := context.Background()
+	var records []*kgo.Record
+	b := testBus(t, nil, func(rec *kgo.Record) error {
+		records = append(records, rec)
+		return nil
+	})
+	for _, tc := range []struct {
+		id, lane, target, session, task, key string
+		offset                               int32
+	}{
+		{"sync-eval", "eval", "proxy", "session", "task", "session", 0},
+		{"sync-online", "online", "proxy", "", "task", "task", 0},
+		{"sync-no-key", "eval", "proxy", "", "", "sync-no-key", 0},
+		{"async-eval", "eval", "", "session", "task", "task", 2},
+		{"async-no-key", "eval", "", "session", "", "async-no-key", 2},
+	} {
+		req := protocol.InferenceRequest{RequestID: tc.id, Lane: tc.lane, ReplyTarget: tc.target, SessionKey: tc.session}
+		req.SetTaskMeta(tc.task, 1, 0, "test")
+		if err := b.respond(ctx, protocol.InferenceReply{InferenceRequest: req}); err != nil {
+			t.Fatal(err)
+		}
+		rec := records[len(records)-1]
+		if rec.Topic != repliesTopic || string(rec.Key) != tc.key || rec.Partition != tc.offset+hashPartition(tc.key, 2) {
+			t.Errorf("%s: topic=%s key=%s partition=%d", tc.id, rec.Topic, rec.Key, rec.Partition)
+		}
+	}
+	for _, tc := range []struct {
+		group string
+		sync  bool
+		want  string
+	}{
+		{"inference-sync-replies", true, "sync-eval,sync-online,sync-no-key"},
+		{"eval-workers", false, "async-eval,async-no-key"},
+	} {
+		var ids []string
+		err := b.consumeReplyBatch(ctx, tc.group, tc.sync, records, func(_ context.Context, r protocol.InferenceReply) error {
+			ids = append(ids, r.RequestID)
+			return nil
+		}, func(context.Context, ...*kgo.Record) error { return nil })
+		if err != nil || strings.Join(ids, ",") != tc.want {
+			t.Errorf("%s received %v, err=%v", tc.group, ids, err)
+		}
+	}
+}
+
+func TestSubmitSyncToolCalls(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input model.Request
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Error(err)
+			return
+		}
+		if input.Temperature == nil || *input.Temperature != 0 || string(input.ToolChoice) != `"auto"` ||
+			string(input.Tools) != `[{"type":"function"}]` || len(input.Messages) != 2 || len(input.Messages[0].ToolCalls) != 1 ||
+			input.Messages[0].ToolCalls[0].ID != "prev" || input.Messages[1].ToolCallID != "prev" || input.Messages[1].Name != "read" {
+			t.Errorf("lost tool input: %+v", input)
+		}
+		io.WriteString(w, `{"model":"test","choices":[{"message":{"content":null,"tool_calls":[{"id":"next","type":"function","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}`)
+	}))
+	defer upstream.Close()
+	for _, tc := range []struct{ lane, session, topic string }{
+		{protocol.LaneEval, "session", "llm.req.eval.test"},
+		{protocol.LaneOnline, "", onlineTopic},
+	} {
+		t.Run(tc.lane, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, cache := newMuxRedis(t)
+			var b *Bus
+			b = testBus(t, cache, func(rec *kgo.Record) error {
+				if rec.Topic == repliesTopic {
+					if rec.Partition < 0 || rec.Partition > 1 {
+						return fmt.Errorf("sync reply partition %d", rec.Partition)
+					}
+					return b.consumeReplyBatch(ctx, "inference-sync-replies", true, []*kgo.Record{rec}, b.cacheSyncReply,
+						func(context.Context, ...*kgo.Record) error { return nil })
+				}
+				var req protocol.InferenceRequest
+				if err := json.Unmarshal(rec.Value, &req); err != nil {
+					return err
+				}
+				key := tc.session
+				if key == "" {
+					key = req.RequestID
+				}
+				if rec.Topic != tc.topic || string(rec.Key) != key || rec.Partition != hashPartition(key, 4) ||
+					req.Lane != tc.lane || req.ReplyTarget != "proxy" || req.Provider != "test" || req.SessionKey != tc.session {
+					return fmt.Errorf("wrong routing: %s/%d %s %+v", rec.Topic, rec.Partition, rec.Key, req)
+				}
+				var ackErr error
+				item := &workItem{request: req, ctx: ctx, ack: func(err error) { ackErr = err }}
+				spec, _ := b.models.Get("test")
+				c := NewConsumer(b, b.models, DefaultSlotConfig())
+				lane := evalLane
+				if tc.lane == protocol.LaneOnline {
+					lane = onlineLane
+				}
+				c.executeItem(ctx, spec, model.Client{BaseURL: upstream.URL}, lane, item, model.ReserveTokens(req.Input), "",
+					time.Now(), false, 0, c.stats["test"], make(chan completedSignal, 1), nil)
+				return ackErr
+			})
+			b.SetGatewayID("proxy")
+			zero := 0.0
+			input := model.Request{Model: "test", Temperature: &zero, ToolChoice: json.RawMessage(`"auto"`), Tools: json.RawMessage(`[{"type":"function"}]`),
+				Messages: []model.Message{
+					{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "prev", Type: "function", Function: model.ToolFunctionCall{Name: "read", Arguments: "{}"}}}},
+					{Role: "tool", ToolCallID: "prev", Name: "read", Content: "ok"},
+				},
+			}
+			if got := model.ReserveTokens(input); got != model.DefaultMaxTokens+11 {
+				t.Fatalf("reserved %d tokens", got)
+			}
+			comp, err := b.SubmitSync(ctx, tc.lane, tc.session, input)
+			if err != nil || comp.Model != "test" || comp.FinishReason != "tool_calls" || comp.Usage.TotalTokens != 11 ||
+				len(comp.ToolCalls) != 1 || comp.ToolCalls[0].ID != "next" || comp.ToolCalls[0].Function != (model.ToolFunctionCall{Name: "read", Arguments: "{}"}) {
+				t.Fatalf("completion=%+v err=%v", comp, err)
+			}
+		})
+	}
+}
+
 func TestOnlinePubSubMultiplexing(t *testing.T) {
 	const n = 2000
 	s, cache := newMuxRedis(t)
@@ -177,7 +343,7 @@ func TestOnlinePubSubMultiplexing(t *testing.T) {
 	start := time.Now()
 	for range n {
 		req := <-requests
-		if err := peer.cacheOnlineReply(ctx, protocol.InferenceReply{InferenceRequest: req, Output: req.SessionKey}); err != nil {
+		if err := peer.cacheSyncReply(ctx, protocol.InferenceReply{InferenceRequest: req, Output: req.SessionKey}); err != nil {
 			t.Fatal(err)
 		}
 		if msg := <-s.published; msg != [2]string{channel, req.RequestID} {
@@ -203,13 +369,6 @@ func TestOnlinePubSubMultiplexing(t *testing.T) {
 	}
 	if s.subs.Load() != 1 || waiterCount() != 0 {
 		t.Fatalf("subscriptions=%d waiters=%d", s.subs.Load(), waiterCount())
-	}
-	legacy := protocol.InferenceRequest{RequestID: "legacy", Deadline: time.Now().Add(time.Minute)}
-	if err := peer.cacheOnlineReply(ctx, protocol.InferenceReply{InferenceRequest: legacy}); err != nil {
-		t.Fatal(err)
-	}
-	if msg := <-s.published; msg != [2]string{"inference:notify:legacy", "legacy"} {
-		t.Fatalf("legacy notification: %v", msg)
 	}
 	b.Close()
 	select {
@@ -261,7 +420,7 @@ func TestOnlineMuxReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	req = <-requests
-	if err := b.cacheOnlineReply(ctx, protocol.InferenceReply{InferenceRequest: req, Output: "restored"}); err != nil {
+	if err := b.cacheSyncReply(ctx, protocol.InferenceReply{InferenceRequest: req, Output: "restored"}); err != nil {
 		t.Fatal(err)
 	}
 	select {

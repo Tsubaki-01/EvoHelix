@@ -1,5 +1,4 @@
-// gateway serves online Agent requests with session-sticky canary routing,
-// memory-safe tail-sampled trace capture, and optional queued inference.
+// gateway serves online Agent requests with session-sticky canary routing and trace capture.
 package main
 
 import (
@@ -16,12 +15,9 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/collector"
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/gateway"
-	"github.com/Tsubaki-01/EvoHelix/internal/inference"
-	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/google/uuid"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 func run() error {
@@ -73,44 +69,6 @@ func run() error {
 			if err := gw.Capture.Close(drainCtx); err != nil {
 				slog.Warn("gateway.collector_close", "error", err)
 			}
-		}()
-	}
-
-	if platform.EnvBool("QUEUE_TRANSPORT_ENABLED", true) {
-		models, err := model.LoadRegistryFromEnv()
-		if err != nil {
-			return err
-		}
-		cache := storage.OpenRedis(storage.RedisConfigFromEnv())
-		defer cache.Close()
-
-		infBus, err := inference.Open(platform.KafkaBrokers(), cache, models)
-		if err != nil {
-			return err
-		}
-		infBus.SetGatewayID(gatewayID)
-		gw.Registry = prometheus.NewRegistry()
-		infBus.RegisterMetrics(gw.Registry)
-		gw.Queue = infBus.Online
-
-		replyCtx, stopReplies := context.WithCancel(ctx)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for replyCtx.Err() == nil {
-				if err := infBus.OnlineReplies(replyCtx); err != nil && replyCtx.Err() == nil {
-					slog.Warn("gateway.online_replies", "error", err)
-					select {
-					case <-replyCtx.Done():
-					case <-time.After(time.Second):
-					}
-				}
-			}
-		}()
-		defer func() {
-			stopReplies()
-			<-done
-			infBus.Close()
 		}()
 	}
 

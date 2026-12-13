@@ -18,7 +18,6 @@ import (
 
 	"github.com/Tsubaki-01/EvoHelix/internal/collector"
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
-	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
@@ -39,12 +38,13 @@ var defaultHTTPClient = func() *http.Client {
 }()
 
 type requestMeta struct {
-	SessionID string          `json:"session_id"`
-	Input     string          `json:"input"`
-	Stream    bool            `json:"stream"`
-	Model     string          `json:"model"`
-	MaxTokens int             `json:"max_tokens"`
-	Messages  []model.Message `json:"messages"`
+	SessionID string `json:"session_id"`
+	Input     string `json:"input"`
+	Stream    bool   `json:"stream"`
+	Model     string `json:"model"`
+	Messages  []struct {
+		Content string `json:"content"`
+	} `json:"messages"`
 }
 
 type Gateway struct {
@@ -54,7 +54,6 @@ type Gateway struct {
 	Metrics     *Metrics
 	Registry    *prometheus.Registry
 	Router      *configcenter.Router
-	Queue       func(ctx context.Context, sessionID string, req model.Request) (model.Completion, error)
 }
 
 // Ready accepts either a live route or the local stable snapshot during etcd outages.
@@ -121,11 +120,6 @@ func (g *Gateway) serveAgent(w http.ResponseWriter, r *http.Request) {
 		platform.WriteError(w, http.StatusBadRequest, "session_id and input or messages required")
 		return
 	}
-	useQueue := r.URL.Query().Get("transport") == "queue"
-	if useQueue && (in.Stream || g.Queue == nil) {
-		platform.WriteError(w, http.StatusBadRequest, "queue transport requires stream=false and configured inference bus")
-		return
-	}
 	route, cfg := g.resolveRoute(w, in)
 	event := collector.Event{
 		TraceID:        platform.TraceID(r.Context()),
@@ -159,21 +153,6 @@ func (g *Gateway) serveAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	if useQueue {
-		messages := in.Messages
-		if len(messages) == 0 {
-			messages = []model.Message{{Role: "user", Content: in.Input}}
-		}
-		completion, err := g.Queue(r.Context(), in.SessionID, model.Request{Model: cfg.Model, Messages: messages, MaxTokens: in.MaxTokens})
-		if err != nil {
-			event.Status, event.ErrorType = "error", "model_error"
-			platform.WriteError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-		platform.WriteJSON(w, http.StatusOK, completion)
-		return
-	}
-
 	upstream, err := g.forward(r, raw, w.Header(), in.SessionID, cfg)
 	if err != nil {
 		event.Status, event.ErrorType = "error", "upstream_error"
@@ -200,7 +179,7 @@ func (g *Gateway) forward(r *http.Request, raw []byte, route http.Header, sessio
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"Content-Type", "X-Replay-Mode", "X-Recording-Set", "X-Case-ID", "X-Execution-ID"} {
+	for _, name := range []string{"Content-Type", "X-Replay-Mode", "X-Recording-Set", "X-Case-ID", "X-Execution-ID", "X-Config-Ref"} {
 		if value := r.Header.Get(name); value != "" {
 			req.Header.Set(name, value)
 		}
@@ -270,8 +249,12 @@ func (g *Gateway) streamUpstream(w http.ResponseWriter, body io.Reader, stream b
 func (g *Gateway) serveFeedback(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		protocol.RouteTag
-		TraceID   string `json:"trace_id"`
-		SessionID string `json:"session_id"`
+		TraceID        string  `json:"trace_id"`
+		SessionID      string  `json:"session_id"`
+		SignalType     string  `json:"signal_type"`
+		SignalValue    float64 `json:"signal_value"`
+		CorrectionText string  `json:"correction_text"`
+		LoopDetected   bool    `json:"loop_detected"`
 	}
 	if err := platform.DecodeJSON(r, &in); err != nil || strings.TrimSpace(in.TraceID) == "" {
 		platform.WriteDecodeError(w, err, "source trace_id required")
@@ -279,17 +262,22 @@ func (g *Gateway) serveFeedback(w http.ResponseWriter, r *http.Request) {
 	}
 	g.Metrics.Feedback(in.RouteTag)
 	if g.Capture != nil {
+		signalType := cmp.Or(in.SignalType, "thumbs_down")
 		g.Capture.Begin(r.Context()).Finish(collector.Event{
-			TraceID:       in.TraceID,
-			OccurredAt:    time.Now().UTC(),
-			EventType:     "feedback",
-			SessionID:     in.SessionID,
-			ErrorType:     "thumbs_down",
-			ConfigVersion: in.Version,
-			ReleaseID:     in.Release,
-			Cohort:        in.Cohort,
-			Stage:         in.Stage,
-			Status:        "feedback",
+			TraceID:        in.TraceID,
+			OccurredAt:     time.Now().UTC(),
+			EventType:      "feedback",
+			SessionID:      in.SessionID,
+			ErrorType:      signalType,
+			SignalType:     signalType,
+			SignalValue:    in.SignalValue,
+			CorrectionText: in.CorrectionText,
+			LoopDetected:   in.LoopDetected,
+			ConfigVersion:  in.Version,
+			ReleaseID:      in.Release,
+			Cohort:         in.Cohort,
+			Stage:          in.Stage,
+			Status:         "feedback",
 		})
 	}
 	w.WriteHeader(http.StatusAccepted)

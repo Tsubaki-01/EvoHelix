@@ -32,9 +32,20 @@ type InferenceRequest struct {
 
 type InferenceReply struct {
 	InferenceRequest
-	Output string      `json:"output"`
-	Usage  model.Usage `json:"usage"`
-	Error  string      `json:"error,omitempty"`
+	Output       string           `json:"output"`
+	ToolCalls    []model.ToolCall `json:"tool_calls,omitempty"`
+	FinishReason string           `json:"finish_reason,omitempty"`
+	Usage        model.Usage      `json:"usage"`
+	Error        string           `json:"error,omitempty"`
+}
+
+type ExecutionUsage struct {
+	ExecutionID      string `json:"execution_id"`
+	PromptTokens     int64  `json:"prompt_tokens"`
+	CompletionTokens int64  `json:"completion_tokens"`
+	TotalTokens      int64  `json:"total_tokens"`
+	CostMicros       int64  `json:"cost_micros"`
+	LLMTurns         int64  `json:"llm_turns"`
 }
 
 func (r InferenceRequest) TaskID() string { return r.Metadata[MetaTaskID] }

@@ -38,6 +38,10 @@ type Event struct {
 	SessionID      string    `json:"session_id"`
 	ToolName       string    `json:"tool_name"`
 	ErrorType      string    `json:"error_type"`
+	SignalType     string    `json:"signal_type"`
+	SignalValue    float64   `json:"signal_value"`
+	CorrectionText string    `json:"correction_text"`
+	LoopDetected   bool      `json:"loop_detected"`
 	LatencyMS      int64     `json:"latency_ms"`
 	TTFTMS         int64     `json:"ttft_ms"`
 	ConfigVersion  string    `json:"config_version"`

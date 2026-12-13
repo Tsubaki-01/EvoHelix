@@ -36,6 +36,12 @@ func insertBatch(ctx context.Context, ck *storage.ClickHouse, records []*kgo.Rec
 			return err
 		}
 		row["tools"] = encodedTools
+		switch string(row["loop_detected"]) {
+		case "true":
+			row["loop_detected"] = json.RawMessage("1")
+		case "false":
+			row["loop_detected"] = json.RawMessage("0")
+		}
 		if len(row["input_ref"]) == 0 || string(row["input_ref"]) == `""` {
 			row["input_ref"] = json.RawMessage("null")
 		}

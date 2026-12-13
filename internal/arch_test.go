@@ -24,7 +24,7 @@ var allowed = map[string][]string{
 	// Layer 1
 	"configcenter": {"protocol", "platform"},
 	"collector":    {"bus", "platform", "protocol"},
-	"gateway":      {"protocol", "platform", "model", "collector", "configcenter"},
+	"gateway":      {"protocol", "platform", "collector", "configcenter"},
 	"inference":    {"protocol", "platform", "bus", "model"},
 	"proxy":        {"protocol", "platform", "storage"},
 	"sandbox":      {"protocol", "platform"},
@@ -40,12 +40,14 @@ var allowed = map[string][]string{
 }
 
 var commandDeny = map[string][]string{
+	"cmd/gateway":            {"inference", "model", "eval", "release", "workflow", "sandbox", "proxy", "runner"},
+	"cmd/inference-proxy":    {"eval", "release", "workflow", "sandbox", "proxy", "gateway", "collector", "configcenter", "runner"},
 	"cmd/release-controller": {"evolution", "model", "proxy", "sandbox", "eval", "workflow", "gateway", "collector", "inference"},
 	"cmd/evolution-worker":   {"release", "workflow", "configcenter", "gateway", "sandbox", "inference"},
 }
 
 func canImport(from, path string) bool {
-	if from == "internal/evolution" || from == "cmd/evolution-worker" {
+	if from == "internal/evolution" || from == "cmd/evolution-worker" || from == "cmd/inference-proxy" {
 		if strings.HasPrefix(path, "github.com/jackc/pgx") || strings.HasPrefix(path, "go.etcd.io/etcd") {
 			return false
 		}

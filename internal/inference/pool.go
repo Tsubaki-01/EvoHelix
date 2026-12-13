@@ -374,6 +374,8 @@ func (c *Consumer) executeItem(
 			reply.Error = err.Error()
 		} else {
 			reply.Output = comp.Content
+			reply.ToolCalls = comp.ToolCalls
+			reply.FinishReason = comp.FinishReason
 			reply.Usage = comp.Usage
 		}
 	}

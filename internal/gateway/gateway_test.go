@@ -13,7 +13,6 @@ import (
 
 	"github.com/Tsubaki-01/EvoHelix/internal/collector"
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
-	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/prometheus/client_golang/prometheus"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -70,16 +69,11 @@ func TestGatewayOversizedBody(t *testing.T) {
 
 func TestAgentRequestBoundary(t *testing.T) {
 	h := (&Gateway{}).Handler()
-	for _, tc := range []struct{ url, body string }{
-		{"/v1/agent", `{"input":"hi"}`},
-		{"/v1/agent", `{"session_id":"s"}`},
-		{"/v1/agent?transport=queue", `{"input":"hi","session_id":"s","stream":true}`},
-		{"/v1/agent?transport=queue", `{"input":"hi","session_id":"s"}`},
-	} {
+	for _, body := range []string{`{"input":"hi"}`, `{"session_id":"s"}`} {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("POST", tc.url, strings.NewReader(tc.body)))
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/agent", strings.NewReader(body)))
 		if w.Code != 400 {
-			t.Fatalf("%s %s: %d", tc.url, tc.body, w.Code)
+			t.Fatalf("%s: %d", body, w.Code)
 		}
 	}
 }
@@ -99,6 +93,9 @@ func TestAgentPassThrough(t *testing.T) {
 		if r.Method != "POST" || r.URL.Path != "/custom" || string(data) != raw || r.Header.Get("X-Session-ID") != "s" || r.Header.Get("X-Config-Model") != "m" || r.Header.Get("X-Replay-Mode") != "record" || r.Header.Get("X-Case-ID") != "c" {
 			t.Errorf("upstream: %s %s %s %v", r.Method, r.URL, data, r.Header)
 		}
+		if r.Header.Get("X-Config-Ref") != "configs/v2" || r.Header.Get("X-Execution-ID") != "task/2" {
+			t.Errorf("missing execution headers: %v", r.Header)
+		}
 		w.Header().Set("X-Tool-Calls", "2")
 		w.Header().Set("X-Tool-Errors", "1")
 		w.Header().Set("X-Error-Tool", "read")
@@ -114,6 +111,8 @@ func TestAgentPassThrough(t *testing.T) {
 	req.Header.Set("X-Session-ID", "s")
 	req.Header.Set("X-Replay-Mode", "record")
 	req.Header.Set("X-Case-ID", "c")
+	req.Header.Set("X-Config-Ref", "configs/v2")
+	req.Header.Set("X-Execution-ID", "task/2")
 	w := httptest.NewRecorder()
 	g.Handler().ServeHTTP(w, req)
 	if w.Code != 429 || w.Body.String() != "busy" || w.Header().Get("X-Config-Version") != "stable" {
@@ -125,19 +124,23 @@ func TestAgentPassThrough(t *testing.T) {
 	}
 }
 
-func TestQueueMessages(t *testing.T) {
-	g := Gateway{Queue: func(_ context.Context, session string, req model.Request) (model.Completion, error) {
-		if session != "s" || req.Model != "gpt4o" || req.MaxTokens != 7 || len(req.Messages) != 1 || req.Messages[0].Content != "hello" {
-			t.Fatalf("session %s: %+v", session, req)
-		}
-		return model.Completion{Content: "done"}, nil
-	}}
-	h := g.Handler()
-	for _, body := range []string{`{"session_id":"s","messages":[{"role":"user","content":"hello"}],"max_tokens":7}`, `{"session_id":"s","input":"hello","max_tokens":7}`} {
+func TestFeedbackSignals(t *testing.T) {
+	rec := &eventRecorder{}
+	h := (&Gateway{Capture: rec}).Handler()
+	for _, tc := range []struct {
+		body, signal, correction string
+		value                    float64
+		loop                     bool
+	}{
+		{`{"trace_id":"t"}`, "thumbs_down", "", 0, false},
+		{`{"trace_id":"t","signal_type":"correction","signal_value":-0.75,"correction_text":"try again","loop_detected":true}`, "correction", "try again", -0.75, true},
+	} {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/agent?transport=queue", strings.NewReader(body)))
-		if w.Code != 200 || !strings.Contains(w.Body.String(), "done") {
-			t.Fatalf("response: %d %s", w.Code, w.Body)
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/feedback", strings.NewReader(tc.body)))
+		e := rec.event
+		if w.Code != http.StatusAccepted || e.TraceID != "t" || e.SignalType != tc.signal || e.ErrorType != tc.signal ||
+			e.SignalValue != tc.value || e.CorrectionText != tc.correction || e.LoopDetected != tc.loop {
+			t.Fatalf("status %d event %+v", w.Code, e)
 		}
 	}
 }

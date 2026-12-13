@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -40,7 +41,7 @@ func TestChatCompletions(t *testing.T) {
 		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got.Choices) != 1 {
 			t.Fatalf("chat: %d %s", w.Code, w.Body)
 		}
-		if got.Choices[0].Message != (model.Message{Role: "assistant", Content: tc.want}) ||
+		if !reflect.DeepEqual(got.Choices[0].Message, model.Message{Role: "assistant", Content: tc.want}) ||
 			got.Usage.PromptTokens != model.ReserveTokens(req)-model.DefaultMaxTokens {
 			t.Fatalf("input %q: %s", tc.input, w.Body)
 		}
