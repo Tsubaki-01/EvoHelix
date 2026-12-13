@@ -13,7 +13,7 @@ def etcd(r, *args):
 
 
 def state(r, release_id):
-    return r.api("canary-controller", "/releases/"+release_id)
+    return r.api("release-controller", "/releases/"+release_id)
 
 
 def create(r, label, primary="avg_agent_tokens", options=None):
@@ -23,8 +23,8 @@ def create(r, label, primary="avg_agent_tokens", options=None):
     parent = json.loads(base64.b64decode(route["kvs"][0]["value"]))["stable_version"] if route.get("kvs") else "stable"
     config = json.loads(etcd(r, "get", "/evohelix/config/versions/"+parent, "-w", "json"))
     parent_model = json.loads(base64.b64decode(config["kvs"][0]["value"]))["model"]
-    r.api("scheduler", "/configs/"+candidate, {"system": "Answer the user.", "model": parent_model}, method="PUT")
-    release = r.api("canary-controller", "/releases", {"dataset_version": version, "parent_version": parent,
+    r.put_config(candidate, model=parent_model)
+    release = r.api("release-controller", "/releases", {"dataset_version": version, "parent_version": parent,
         "config_version": candidate, "primary_metric": primary,
         "options": options or {"observe_seconds": 10, "min_samples": 200, "manual_at": 25, "consecutive": 2,
                                 "error_tolerance": .01, "latency_tolerance": .1}})["release_id"]
@@ -61,11 +61,14 @@ def gate_boundaries(r):
         for name, primary, values, accept in matrix:
             release, _, _ = create(r, name, primary)
             fixture_results(r, release, **values)
-            row = r.wait(lambda: state(r, release) if state(r, release)["gate_result"].get("Status") else None,
-                         "offline gate evaluated")
+            def evaluated():
+                current = state(r, release)
+                return current if current["gate_result"].get("status") else None
+
+            row = r.wait(evaluated, "offline gate evaluated")
             gate = row["gate_result"]
             r.raw.setdefault("gate_boundaries", []).append(row)
-            r.check(name, (gate["Status"] == "READY_FOR_CANARY") == accept, result=gate)
+            r.check(name, (gate["status"] == "READY_FOR_CANARY") == accept, result=gate)
             # Retire only this fixture, so successful boundary rows cannot start a later rollout.
             r.pg(f"UPDATE config_releases SET status='BENCH_FIXTURE_COMPLETE' WHERE release_id={sql(release)};")
     finally:
@@ -161,7 +164,7 @@ def rollout(r):
     try:
         time.sleep(12)
         r.check("manual_gate_hold", state(r, release)["canary_ratio"] == 5)
-        r.api("canary-controller", f"/releases/{release}/promote", {"expected_stage": 5})
+        r.api("release-controller", f"/releases/{release}/promote", {"expected_stage": 5})
         for ratio in (25, 50):
             r.wait(lambda: state(r, release)["canary_ratio"] >= ratio and state(r, release)["started_at"], f"canary {ratio}% converged", timeout=120)
             traffic.ratio = ratio

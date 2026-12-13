@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -105,6 +104,19 @@ func (s releaseStore) listActiveReleases(ctx context.Context) ([]Release, error)
 		out = append(out, rel)
 	}
 	return out, rows.Err()
+}
+
+func (s releaseStore) findReleaseID(ctx context.Context, dataset, parent, candidate string) (string, error) {
+	var id string
+	err := s.db.QueryRow(ctx, `
+        SELECT release_id FROM config_releases
+        WHERE dataset_version = $1 AND parent_version = $2 AND config_version = $3
+        ORDER BY created_at DESC, release_id DESC
+        LIMIT 1`, dataset, parent, candidate).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
 }
 
 func (s releaseStore) getRelease(ctx context.Context, id string) (Release, error) {
@@ -220,7 +232,7 @@ func (s releaseStore) recordDecision(
 
 		nextRatio := nextStage(rel.Ratio)
 		nextStatus := "CANARY"
-		route := configcenter.Route{Release: rel.ID, Stable: rel.Parent, Candidate: rel.Candidate, Ratio: nextRatio}
+		route := protocol.RouteConfig{Release: rel.ID, Stable: rel.Parent, Candidate: rel.Candidate, Ratio: nextRatio}
 		if rollback {
 			nextStatus = "ROLLING_BACK"
 			nextRatio = 0
@@ -267,8 +279,8 @@ func (s releaseStore) recordDecision(
 	})
 }
 
-func (s releaseStore) nextPendingRoute(ctx context.Context) (*configcenter.Route, error) {
-	var route configcenter.Route
+func (s releaseStore) nextPendingRoute(ctx context.Context) (*protocol.RouteConfig, error) {
+	var route protocol.RouteConfig
 	err := s.db.QueryRow(ctx, `SELECT target FROM release_history WHERE revision IS NULL ORDER BY generation LIMIT 1`).Scan(&route)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

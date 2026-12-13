@@ -13,8 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
-	"github.com/Tsubaki-01/EvoHelix/internal/eval"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
@@ -89,12 +87,13 @@ type Report struct {
 }
 
 type Service struct {
-	Jobs            eval.Jobs
+	Scheduler       SchedulerClient
+	Releases        ReleaseClient
+	Objects         *storage.Objects
 	ClickHouse      *storage.ClickHouse
 	Policies        *proxy.PolicyRegistry
 	SlowThresholdMS int64
 	Strategies      map[string]EvolutionStrategy
-	Submit          func(ctx context.Context, dataset, parent, candidate, metric string) (string, error)
 }
 
 func (s Service) policies() *proxy.PolicyRegistry {
@@ -175,7 +174,7 @@ func (s Service) buildCase(ctx context.Context, b badcase, ann Annotation, judge
 	src := b.source
 	input := src.Input
 	if src.State == "object" && src.InputRef != "" {
-		raw, err := s.Jobs.Objects.Get(ctx, src.InputRef)
+		raw, err := s.Objects.Get(ctx, src.InputRef)
 		if errors.Is(err, storage.ErrNotFound) {
 			return protocol.EvalCase{}, "input object missing", nil
 		}
@@ -214,7 +213,7 @@ func (s Service) buildCase(ctx context.Context, b badcase, ann Annotation, judge
 		if src.Set == "" {
 			return evalCase, "missing recording_set_id", nil
 		}
-		caseID, recorded, err := proxy.CallsForTrace(ctx, s.Jobs.Objects, src.Set, src.Trace, ann.CaseID)
+		caseID, recorded, err := proxy.CallsForTrace(ctx, s.Objects, src.Set, src.Trace, ann.CaseID)
 		if errors.Is(err, storage.ErrNotFound) {
 			return evalCase, "no sealed recording for source trace", nil
 		}
@@ -325,7 +324,7 @@ func (s Service) saveJSON(ctx context.Context, key string, v any) error {
 	if err != nil {
 		return err
 	}
-	return s.Jobs.Objects.Put(ctx, key, raw)
+	return s.Objects.Put(ctx, key, raw)
 }
 
 func (s Service) saveImmutableJSON(ctx context.Context, key string, v any) error {
@@ -333,9 +332,9 @@ func (s Service) saveImmutableJSON(ctx context.Context, key string, v any) error
 	if err != nil {
 		return err
 	}
-	err = s.Jobs.Objects.Create(ctx, key, raw)
+	err = s.Objects.Create(ctx, key, raw)
 	if errors.Is(err, storage.ErrExists) {
-		existing, getErr := s.Jobs.Objects.Get(ctx, key)
+		existing, getErr := s.Objects.Get(ctx, key)
 		if getErr != nil {
 			return getErr
 		}
@@ -359,9 +358,6 @@ func (s Service) Generate(ctx context.Context, plan Plan) (Report, error) {
 	if len(dataset.Cases) == 0 || len(examples) == 0 {
 		return report, errors.New("generation requires both annotated regression cases and corrected examples")
 	}
-	if err := eval.ValidateDataset(dataset); err != nil {
-		return report, err
-	}
 	if plan.Parent == "" {
 		return report, errors.New("parent_version required")
 	}
@@ -372,13 +368,13 @@ func (s Service) Generate(ctx context.Context, plan Plan) (Report, error) {
 		plan.Candidate = plan.Parent + "-" + plan.Dataset
 	}
 
-	parentCfg, err := configcenter.Get(ctx, s.Jobs.Etcd, plan.Parent)
+	parentCfg, err := s.Scheduler.GetConfig(ctx, plan.Parent)
 	if err != nil {
 		return report, err
 	}
 	report.Parent, report.Dataset, report.Candidate = plan.Parent, plan.Dataset, plan.Candidate
 
-	if err := s.saveImmutableJSON(ctx, eval.DatasetKey(plan.Dataset), dataset); err != nil {
+	if err := s.Scheduler.PutDataset(ctx, plan.Dataset, dataset); err != nil {
 		return report, err
 	}
 	proposal, err := s.strategy(plan.Strategy).Generate(ctx, parentCfg, examples)
@@ -386,7 +382,7 @@ func (s Service) Generate(ctx context.Context, plan Plan) (Report, error) {
 		return report, err
 	}
 	report.Examples = proposal.Sources
-	if err := configcenter.Put(ctx, s.Jobs.Etcd, plan.Candidate, proposal.Config); err != nil {
+	if err := s.Scheduler.PutConfig(ctx, plan.Candidate, proposal.Config); err != nil {
 		return report, err
 	}
 
@@ -398,14 +394,11 @@ func (s Service) Generate(ctx context.Context, plan Plan) (Report, error) {
 	}
 
 	if plan.Submit {
-		if s.Submit == nil {
-			return report, errors.New("release submitter unavailable")
-		}
 		metric := plan.Metric
 		if metric == "" {
 			metric = "pass_rate"
 		}
-		report.Release, err = s.Submit(ctx, plan.Dataset, plan.Parent, plan.Candidate, metric)
+		report.Release, err = s.Releases.SubmitRelease(ctx, plan.Dataset, plan.Parent, plan.Candidate, metric)
 	}
 	return report, err
 }

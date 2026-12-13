@@ -1,0 +1,72 @@
+// release-controller evaluates paired releases and manages canary routing under etcd leadership.
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
+	"github.com/Tsubaki-01/EvoHelix/internal/release"
+	"github.com/jackc/pgx/v5/pgxpool"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"golang.org/x/sync/errgroup"
+)
+
+func run() error {
+	root, cancel := platform.Signal()
+	defer cancel()
+	db, err := pgxpool.New(root, platform.Env("PG_URL", "postgres://evohelix:evohelix@localhost:15432/evohelix?sslmode=disable"))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	etcd, err := clientv3.New(clientv3.Config{
+		Endpoints:   platform.EnvList("ETCD_ENDPOINTS", []string{"localhost:2379"}),
+		DialTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	defer etcd.Close()
+
+	ctrl := release.Controller{
+		DB:   db,
+		Etcd: etcd,
+		Datasets: release.HTTPDatasetClient{
+			BaseURL: platform.Env("SCHEDULER_URL", "http://localhost:8081"),
+			Client:  platform.Client(30 * time.Second),
+		},
+		Prom: release.Prom{
+			URL:    platform.Env("PROMETHEUS_URL", "http://localhost:9090"),
+			Client: platform.Client(3 * time.Second),
+		},
+		Instances: release.Instances(platform.Env("GATEWAY_INSTANCES", "gateway")),
+	}
+	mux := http.NewServeMux()
+	ctrl.Handle(mux)
+	group, ctx := errgroup.WithContext(root)
+	group.Go(func() error {
+		return platform.RunLeader(ctx, etcd, "/evohelix/release/leader", 6, func(active context.Context) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				platform.RunPeriodic(active, 250*time.Millisecond, "release.tick", ctrl.Tick)
+			}()
+			platform.RunPeriodic(active, time.Second, "release.check_gates", ctrl.CheckGates)
+			<-done
+		})
+	})
+	group.Go(func() error {
+		return platform.ServeContext(ctx, platform.Env("LISTEN_ADDR", ":8088"), mux)
+	})
+	return group.Wait()
+}
+
+func main() {
+	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
+		log.Fatal(err)
+	}
+}

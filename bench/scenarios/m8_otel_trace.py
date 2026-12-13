@@ -37,22 +37,22 @@ def run(r):
     tasks = r.pg_rows(f"SELECT case_json,step_context_json FROM eval_tasks WHERE job_id={sql(job_id)}")
     r.check("eval_source_link", len(tasks) == 1 and tasks[0]["case_json"]["source_trace_id"] == trace)
     candidate = version+"-candidate"
-    r.api("scheduler", "/configs/"+candidate, {"system": "Answer briefly.", "model": "gpt4o"}, method="PUT")
-    release_id = r.api("canary-controller", "/releases", {"dataset_version": version,
+    r.put_config(candidate, system="Answer briefly.")
+    release_id = r.api("release-controller", "/releases", {"dataset_version": version,
         "parent_version": version, "config_version": candidate, "primary_metric": "avg_agent_tokens"})["release_id"]
-    release = r.api("canary-controller", "/releases/"+release_id)
+    release = r.api("release-controller", "/releases/"+release_id)
     baseline_job = r.job(release["baseline_job_id"])
     candidate_job = r.job(release["candidate_job_id"])
-    r.wait(lambda: r.api("canary-controller", "/releases/"+release_id)["gate_result"].get("Status"), "linked release gate")
+    r.wait(lambda: r.api("release-controller", "/releases/"+release_id)["gate_result"].get("status"), "linked release gate")
     link = r.pg_rows(f"SELECT c.release_id,j.dataset_version,t.case_json->>'source_trace_id' AS source_trace_id FROM config_releases c JOIN eval_jobs j ON j.job_id=c.candidate_job_id JOIN eval_tasks t ON t.job_id=j.job_id WHERE c.release_id={sql(release_id)}")
     r.check("release_source_link", len(link) == 1 and link[0]["source_trace_id"] == trace)
     r.raw["trace_chain"].update(job=job, tasks=tasks, release=release, release_link=link,
                                baseline_job=baseline_job, candidate_job=candidate_job)
-    for service in ("gateway", "replay-proxy", "scheduler", "model-consumer", "canary-controller"):
+    for service in ("gateway", "replay-proxy", "scheduler", "model-consumer", "release-controller"):
         r.raw.setdefault("metrics_endpoints", {})[service] = r.api(service, "/metrics")
-    targets = r.prom('up{job=~"gateways|scheduler|replay-proxy|inference|canary"}')
+    targets = r.prom('up{job=~"gateways|scheduler|replay-proxy|inference|release"}')
     r.check("prometheus_core_services_up",
-            {x["metric"]["job"] for x in targets} == {"gateways", "scheduler", "replay-proxy", "inference", "canary"}
+            {x["metric"]["job"] for x in targets} == {"gateways", "scheduler", "replay-proxy", "inference", "release"}
             and all(float(x["value"][1]) == 1 for x in targets), targets=targets)
     health = r.http("http://localhost:3000/api/health")
     dashboards = r.http("http://localhost:3000/api/search?type=dash-db", headers={

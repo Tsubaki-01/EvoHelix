@@ -32,7 +32,7 @@ func (s Service) Handle(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("GET /evolution/leads", func(w http.ResponseWriter, r *http.Request) {
-		raw, err := s.Jobs.Objects.Get(r.Context(), "evolution/leads/latest.json")
+		raw, err := s.Objects.Get(r.Context(), "evolution/leads/latest.json")
 		if errors.Is(err, storage.ErrNotFound) {
 			http.NotFound(w, r)
 			return
@@ -46,7 +46,7 @@ func (s Service) Handle(mux *http.ServeMux) {
 	})
 }
 
-// RunPeriodically scans ClickHouse badcases on interval (intended to run under etcd leadership).
+// RunPeriodically scans ClickHouse badcases at the configured interval.
 func (s Service) RunPeriodically(ctx context.Context, interval time.Duration, planPath string) error {
 	if interval < time.Second {
 		return fmt.Errorf("evolution interval must be at least 1s")
@@ -71,10 +71,7 @@ func (s Service) runOnce(ctx context.Context, interval time.Duration, planPath s
 			if plan.Dataset == "" || plan.Candidate == "" {
 				return errors.New("scheduled releases require fixed dataset_version and candidate_version")
 			}
-			var exists bool
-			err := s.Jobs.Store.DB.QueryRow(ctx,
-				`SELECT EXISTS(SELECT 1 FROM config_releases WHERE dataset_version = $1 AND parent_version = $2 AND config_version = $3)`,
-				plan.Dataset, plan.Parent, plan.Candidate).Scan(&exists)
+			exists, err := s.Releases.HasRelease(ctx, plan.Dataset, plan.Parent, plan.Candidate)
 			if err != nil || exists {
 				return err
 			}

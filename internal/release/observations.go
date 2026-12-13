@@ -40,15 +40,6 @@ type Prom struct {
 
 func (p Prom) query(ctx context.Context, q string, at time.Time) (map[string]float64, error) {
 	u := p.URL + "/api/v1/query?" + url.Values{"query": {q}, "time": {strconv.FormatInt(at.Unix(), 10)}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
-	if err != nil {
-		return nil, err
-	}
-	res, err := p.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
 	var v struct {
 		Status, Error string
 		Data          struct {
@@ -58,7 +49,7 @@ func (p Prom) query(ctx context.Context, q string, at time.Time) (map[string]flo
 			}
 		}
 	}
-	if err = json.NewDecoder(res.Body).Decode(&v); err != nil {
+	if err := getJSON(ctx, p.Client, u, &v); err != nil {
 		return nil, err
 	}
 	if v.Status != "success" {

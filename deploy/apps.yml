@@ -11,7 +11,7 @@ x-env: &runtime
   REPLAY_PROXY_URL: http://replay-proxy:8084
   TOOLS_URL: http://demo-tools:8083
   PROMETHEUS_URL: http://prometheus:9090
-  CONTROLLER_URL: http://canary-controller:8088
+  CONTROLLER_URL: http://release-controller:8088
   GATEWAY_INSTANCES: gateway,gateway-b
 x-dependencies: &dependencies
   postgres-init: {condition: service_completed_successfully}
@@ -100,17 +100,43 @@ services:
       <<: *runtime
     ports: ["8087:8087"]
 
-  canary-controller:
-    image: evohelix/canary-controller:local
+  release-controller:
+    image: evohelix/release-controller:local
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-      args: {COMMAND: canary-controller}
+      args: {COMMAND: release-controller}
     restart: on-failure
-    depends_on: *dependencies
+    depends_on:
+      postgres-init: {condition: service_completed_successfully}
+      etcd: {condition: service_started}
+      prometheus: {condition: service_started}
     environment:
-      <<: *runtime
+      PG_URL: postgres://evohelix:evohelix@postgres:5432/evohelix?sslmode=disable
+      ETCD_ENDPOINTS: etcd:2379
+      PROMETHEUS_URL: http://prometheus:9090
+      SCHEDULER_URL: http://scheduler:8081
+      GATEWAY_INSTANCES: gateway,gateway-b
     ports: ["8088:8088"]
+
+  evolution-worker:
+    image: evohelix/evolution-worker:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: {COMMAND: evolution-worker}
+    restart: on-failure
+    depends_on:
+      clickhouse-init: {condition: service_completed_successfully}
+      minio-init: {condition: service_completed_successfully}
+      mock-llm: {condition: service_started}
+    environment:
+      CK_URL: http://clickhouse:8123
+      MINIO_ADDR: minio:9000
+      MODEL_BASE_URL: http://mock-llm:8080/v1
+      SCHEDULER_URL: http://scheduler:8081
+      RELEASE_CONTROLLER_URL: http://release-controller:8088
+    ports: ["8086:8086"]
 
   mock-agent:
     image: evohelix/testbed:local

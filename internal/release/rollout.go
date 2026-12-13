@@ -11,10 +11,11 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
-	"github.com/Tsubaki-01/EvoHelix/internal/eval"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 // Release tracks the lifecycle of a paired regression gate and stepped canary rollout.
@@ -40,12 +41,14 @@ type Release struct {
 // Controller drives offline regression gates, stepped canary promotion (5/25/50/100%),
 // etcd route synchronization, and fast/slow automatic circuit-breaking rollback.
 type Controller struct {
-	Jobs      eval.Jobs
+	DB        *pgxpool.Pool
+	Etcd      *clientv3.Client
+	Datasets  DatasetClient
 	Prom      Prom
 	Instances []string
 }
 
-func (c Controller) store() releaseStore { return releaseStore{db: c.Jobs.Store.DB} }
+func (c Controller) store() releaseStore { return releaseStore{db: c.DB} }
 
 func Instances(csv string) []string {
 	parts := strings.Split(csv, ",")
@@ -71,11 +74,7 @@ func nextStage(ratio int) int {
 	}
 }
 
-func (c Controller) Submit(ctx context.Context, dataset, parent, candidate, metric string) (string, error) {
-	return c.Create(ctx, dataset, parent, candidate, metric, Defaults())
-}
-
-// Create validates the frozen dataset and config pair, then atomically creates
+// Create reads the dataset summary and checks the config pair before creating
 // baseline & candidate eval jobs alongside a GATE_PENDING release record.
 func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metric string, opts Options) (string, error) {
 	if metric == "" {
@@ -84,30 +83,27 @@ func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metr
 	if !validMetric(metric) || opts.MinSamples <= 0 || opts.ObserveSeconds < 1 || opts.Consecutive < 1 {
 		return "", errors.New("invalid metric, observation window, sample count, or consecutive count")
 	}
-	d, err := c.Jobs.Dataset(ctx, dataset)
+	summary, err := c.Datasets.Summary(ctx, dataset)
 	if err != nil {
 		return "", err
 	}
-	if err := eval.ValidateDataset(d); err != nil {
-		return "", err
-	}
-	parentCfg, err := configcenter.Get(ctx, c.Jobs.Etcd, parent)
+	parentCfg, err := configcenter.Get(ctx, c.Etcd, parent)
 	if err != nil {
 		return "", err
 	}
-	candCfg, err := configcenter.Get(ctx, c.Jobs.Etcd, candidate)
+	candCfg, err := configcenter.Get(ctx, c.Etcd, candidate)
 	if err != nil {
 		return "", err
 	}
 	if parentCfg.Model != candCfg.Model {
 		return "", errors.New("paired regression requires the same model")
 	}
-	return c.store().createReleaseWithJobs(ctx, dataset, parent, candidate, metric, len(d.Cases), opts, c.Instances)
+	return c.store().createReleaseWithJobs(ctx, dataset, parent, candidate, metric, summary.CaseCount, opts, c.Instances)
 }
 
 // CheckGates scores one GATE_PENDING release whose baseline and candidate jobs are COMPLETED.
 func (c Controller) CheckGates(ctx context.Context) error {
-	return pgx.BeginFunc(ctx, c.Jobs.Store.DB, func(tx pgx.Tx) error {
+	return pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
 		rel, err := scanRelease(tx.QueryRow(ctx, `
 			SELECT `+releaseColumns+`
 			FROM config_releases c
@@ -124,11 +120,10 @@ func (c Controller) CheckGates(ctx context.Context) error {
 			return err
 		}
 
-		dataset, err := c.Jobs.Dataset(ctx, rel.Dataset)
+		summary, err := c.Datasets.Summary(ctx, rel.Dataset)
 		if err != nil {
 			return err
 		}
-		summary := eval.SummarizeDataset(rel.Dataset, dataset)
 
 		baseRows, baseSources, err := c.store().loadJobResults(ctx, tx, rel.BaselineJob)
 		if err != nil {
@@ -152,12 +147,12 @@ func (c Controller) CheckGates(ctx context.Context) error {
 	})
 }
 
-func (c Controller) currentRoute(ctx context.Context) (configcenter.Route, error) {
-	resp, err := c.Jobs.Etcd.Get(ctx, configcenter.RouteKey)
+func (c Controller) currentRoute(ctx context.Context) (protocol.RouteConfig, error) {
+	resp, err := c.Etcd.Get(ctx, configcenter.RouteKey)
 	if err != nil {
-		return configcenter.Route{}, err
+		return protocol.RouteConfig{}, err
 	}
-	route := configcenter.Route{Stable: "stable"}
+	route := protocol.RouteConfig{Stable: "stable"}
 	if len(resp.Kvs) > 0 {
 		err = json.Unmarshal(resp.Kvs[0].Value, &route)
 	}
@@ -169,7 +164,7 @@ func (c Controller) syncPendingRoute(ctx context.Context) error {
 	if err != nil || pending == nil {
 		return err
 	}
-	rev, err := configcenter.ApplyRoute(ctx, c.Jobs.Etcd, *pending)
+	rev, err := configcenter.ApplyRoute(ctx, c.Etcd, *pending)
 	if err != nil {
 		return err
 	}
@@ -290,9 +285,19 @@ func (c Controller) Handle(mux *http.ServeMux) {
 		reply(w, map[string]string{"release_id": id}, err)
 	})
 
+	mux.HandleFunc("GET /releases", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		id, err := c.store().findReleaseID(r.Context(), q.Get("dataset_version"), q.Get("parent_version"), q.Get("config_version"))
+		if err != nil {
+			platform.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		platform.WriteJSON(w, http.StatusOK, map[string]any{"exists": id != "", "release_id": id})
+	})
+
 	mux.HandleFunc("GET /releases/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var row json.RawMessage
-		err := c.Jobs.Store.DB.QueryRow(r.Context(), `
+		err := c.DB.QueryRow(r.Context(), `
 			SELECT to_jsonb(c) || jsonb_build_object(
 				'history', coalesce((
 					SELECT jsonb_agg(to_jsonb(h) ORDER BY generation)

@@ -21,8 +21,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICES = {"gateway": 28080, "gateway-b": 28089, "scheduler": 28081,
-            "demo-tools": 28083, "replay-proxy": 28084, "model-consumer": 28087,
-            "canary-controller": 28088, "mock-llm": 18080}
+            "mock-agent": 28082, "demo-tools": 28083, "replay-proxy": 28084,
+            "evolution-worker": 28086, "model-consumer": 28087,
+            "release-controller": 28088, "mock-llm": 18080}
 
 
 def now():
@@ -334,9 +335,13 @@ class Run:
     def check(self, name, condition, **details):
         self.report["checks"][name] = {"passed": bool(condition), **details}
 
+    def put_config(self, version, model="gpt4o", system="Answer the user.", few_shot=None):
+        config = {"model": model, "payload": {"system": system, "few_shot": few_shot or []}}
+        return self.api("scheduler", "/configs/"+version, config, method="PUT")
+
     def dataset(self, label, cases, model="gpt4o", system="Answer the user."):
         version = self.id+"-"+label
-        self.api("scheduler", "/configs/"+version, {"model": model, "system": system}, method="PUT")
+        self.put_config(version, model, system)
         self.api("scheduler", "/datasets/"+version, {"cases": cases}, method="PUT")
         return version
 
