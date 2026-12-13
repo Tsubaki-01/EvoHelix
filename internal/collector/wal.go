@@ -8,22 +8,29 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 )
 
 const (
-	walHeaderBytes   = 12 // 3 * uint32: keyLen, traceparentLen, valueLen
-	maxSegmentBytes  = 1 << 20
+	walHeaderBytes  = 12 // 3 * uint32: keyLen, traceparentLen, valueLen
+	maxSegmentBytes = 1 << 20
 )
+
+var errCorruptSegment = errors.New("corrupt WAL segment")
 
 type WALStats struct {
 	Bytes         int64
 	DroppedHigh   int64
 	DroppedNormal int64
 	Replayed      int64
+	Corrupt       int64
 }
 
 type segmentMeta struct {
@@ -43,6 +50,7 @@ type WAL struct {
 	normalBytes int64
 	sequence    int64
 	stats       WALStats
+	corrupt     atomic.Int64
 	high        list.List
 	normal      list.List
 	replaying   *list.Element
@@ -85,7 +93,11 @@ func OpenWAL(dir string, maxBytes, highReserve int64) (*WAL, error) {
 	}
 
 	// Clean any uncommitted temp file left by a prior crash.
-	if err := os.Remove(filepath.Join(dir, "writing.tmp")); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(filepath.Join(dir, "writing.tmp")); err == nil {
+		if err := syncDir(dir); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	return w, nil
@@ -101,7 +113,21 @@ func (w *WAL) queue(high bool) *list.List {
 func (w *WAL) Stats() WALStats {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.stats
+	stats := w.stats
+	stats.Corrupt = w.corrupt.Load()
+	return stats
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if runtime.GOOS == "windows" && (errors.Is(err, syscall.EINVAL) || errors.Is(err, os.ErrPermission)) {
+		err = nil
+	}
+	return errors.Join(err, d.Close())
 }
 
 func frameSize(r Record) int64 {
@@ -223,7 +249,7 @@ func (w *WAL) writeSegment(records []Record, totalBytes int64, high bool) error 
 	if !high {
 		w.normalBytes += totalBytes
 	}
-	return nil
+	return syncDir(w.dir)
 }
 
 func (w *WAL) remove(q *list.List, elem *list.Element) error {
@@ -231,12 +257,32 @@ func (w *WAL) remove(q *list.List, elem *list.Element) error {
 	if err := os.Remove(filepath.Join(w.dir, meta.name)); err != nil {
 		return err
 	}
+	w.dequeue(q, elem)
+	return syncDir(w.dir)
+}
+
+func (w *WAL) dequeue(q *list.List, elem *list.Element) {
+	meta := elem.Value.(segmentMeta)
 	q.Remove(elem)
 	w.stats.Bytes -= meta.size
 	if q == &w.normal {
 		w.normalBytes -= meta.size
 	}
-	return nil
+}
+
+func (w *WAL) quarantine(q *list.List, elem *list.Element, cause error) error {
+	meta := elem.Value.(segmentMeta)
+	dir := filepath.Join(w.dir, "quarantine")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(filepath.Join(w.dir, meta.name), filepath.Join(dir, meta.name)); err != nil {
+		return err
+	}
+	w.dequeue(q, elem)
+	w.corrupt.Add(1)
+	slog.Warn("collector.wal_quarantined", "segment", meta.name, "error", cause)
+	return errors.Join(syncDir(dir), syncDir(w.dir))
 }
 
 // Replay streams buffered segments back to sink, prioritizing high-priority segments.
@@ -259,10 +305,12 @@ func (w *WAL) Replay(ctx context.Context, sink Sink) error {
 
 		w.mu.Lock()
 		w.replaying = nil
-		if err == nil {
-			if rmErr := w.remove(q, elem); rmErr != nil {
-				err = rmErr
-			} else {
+		switch {
+		case errors.Is(err, errCorruptSegment):
+			err = w.quarantine(q, elem, err)
+		case err == nil:
+			err = w.remove(q, elem)
+			if err == nil {
 				w.stats.Replayed += int64(sent)
 			}
 		}
@@ -303,13 +351,19 @@ func (w *WAL) replaySegment(ctx context.Context, meta segmentMeta, sink Sink) (i
 	}
 
 	var hdr [walHeaderBytes]byte
-	for {
+	for frames := 0; ; frames++ {
 		if err := ctx.Err(); err != nil {
 			return sent, err
 		}
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			if errors.Is(err, io.EOF) {
+				if frames < meta.count {
+					return sent, fmt.Errorf("%w: read %d of %d frames", errCorruptSegment, frames, meta.count)
+				}
 				break
+			}
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return sent, fmt.Errorf("%w: partial frame header", errCorruptSegment)
 			}
 			return sent, err
 		}
@@ -317,12 +371,15 @@ func (w *WAL) replaySegment(ctx context.Context, meta segmentMeta, sink Sink) (i
 		tpLen := binary.BigEndian.Uint32(hdr[4:8])
 		valLen := binary.BigEndian.Uint32(hdr[8:12])
 		total := uint64(keyLen) + uint64(tpLen) + uint64(valLen)
-		if total > maxRecordBytes+64<<10 {
-			return sent, fmt.Errorf("corrupt WAL frame size %d in %s", total, meta.name)
+		if total > maxRecordBytes {
+			return sent, fmt.Errorf("%w: invalid frame size %d", errCorruptSegment, total)
 		}
 
 		buf := make([]byte, total)
 		if _, err := io.ReadFull(br, buf); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return sent, fmt.Errorf("%w: truncated frame payload", errCorruptSegment)
+			}
 			return sent, err
 		}
 		batch = append(batch, Record{
@@ -336,5 +393,6 @@ func (w *WAL) replaySegment(ctx context.Context, meta segmentMeta, sink Sink) (i
 			}
 		}
 	}
-	return sent, flush()
+	err = flush()
+	return sent, err
 }

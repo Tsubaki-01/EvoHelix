@@ -24,7 +24,7 @@ func BenchmarkCollectorOptimized(b *testing.B) {
 	ctx := context.Background()
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
-		c := &Collector{cfg: Options{Budget: 256 << 20, Slow: time.Second}, sink: discardSink{}, normal: lane{ring: newRingBuffer(1)}, notify: make(chan struct{}, 1)}
+		c := &Collector{cfg: Options{Budget: 256 << 20, Slow: time.Second}, sink: discardSink{}, normal: lane{ring: newRingBuffer(1), notify: make(chan struct{}, 1)}}
 		for pb.Next() {
 			span := c.Begin(ctx)
 			span.Field("input", payload)

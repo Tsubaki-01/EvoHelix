@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
@@ -46,15 +48,22 @@ type Router struct {
 	etcd              *clientv3.Client
 	snapshotFile      string
 	snapshot          atomic.Pointer[Snapshot]
+	degraded          atomic.Int32
 	compactedReloads  atomic.Int64
 	snapshotWriteErrs atomic.Int64
 }
 
 func (r *Router) Current() *Snapshot { return r.snapshot.Load() }
 
-// RegisterMetrics exports etcd Watch compaction and snapshot fallback counters.
+func (r *Router) Degraded() bool { return r.degraded.Load() != 0 }
+
+// RegisterMetrics exports route freshness, watch compaction and snapshot write errors.
 func (r *Router) RegisterMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "evohelix_config_degraded_mode",
+			Help: "One while serving a fallback route pending a successful etcd reload.",
+		}, func() float64 { return float64(r.degraded.Load()) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "evohelix_config_watch_compacted_total",
 			Help: "Number of full etcd route reloads triggered by ErrCompacted.",
@@ -91,7 +100,20 @@ func (r *Router) loadLocalSnapshot() error {
 		return err
 	}
 	r.snapshot.Store(&cached)
+	r.degraded.Store(1)
 	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if runtime.GOOS == "windows" && (errors.Is(err, syscall.EINVAL) || errors.Is(err, os.ErrPermission)) {
+		err = nil
+	}
+	return errors.Join(err, d.Close())
 }
 
 func (r *Router) persistStableSnapshot(version string, cfg protocol.ConfigEnvelope) error {
@@ -112,14 +134,20 @@ func (r *Router) persistStableSnapshot(version string, cfg protocol.ConfigEnvelo
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
+	if _, err = tmp.Write(raw); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmp.Name(), r.snapshotFile); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), r.snapshotFile)
+	return syncDir(dir)
 }
 
 func (r *Router) apply(ctx context.Context, route Route, modRev int64) error {
@@ -138,6 +166,7 @@ func (r *Router) apply(ctx context.Context, route Route, modRev int64) error {
 	// Update in-memory routing immediately so local disk failures never block rollbacks.
 	prev := r.Current()
 	r.snapshot.Store(&snap)
+	r.degraded.Store(0)
 	slog.Info("gateway.route.applied", "generation", route.Generation, "revision", modRev, "ratio", route.Ratio, "stable", route.Stable)
 
 	if prev == nil || prev.Stable != route.Stable {
@@ -162,7 +191,10 @@ func (r *Router) reload(ctx context.Context) (int64, error) {
 		}
 		modRev = resp.Kvs[0].ModRevision
 	}
-	return resp.Header.Revision, r.apply(ctx, route, modRev)
+	if err := r.apply(ctx, route, modRev); err != nil {
+		return 0, err
+	}
+	return resp.Header.Revision, nil
 }
 
 func (r *Router) watchLoop(ctx context.Context, rev int64) {
@@ -171,6 +203,7 @@ func (r *Router) watchLoop(ctx context.Context, rev int64) {
 			var err error
 			rev, err = r.reload(ctx)
 			if err != nil {
+				r.degraded.Store(1)
 				select {
 				case <-ctx.Done():
 					return
@@ -206,6 +239,9 @@ func (r *Router) watchLoop(ctx context.Context, rev int64) {
 			}
 		}
 		cancel()
+		if ctx.Err() == nil {
+			r.degraded.Store(1)
+		}
 		rev = 0 // Force a full state reload before re-opening the watch.
 	}
 }

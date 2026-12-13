@@ -2,11 +2,13 @@ package collector
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
 )
 
 // Options configures memory budget, slow-request classification, and ring sizing.
@@ -17,12 +19,13 @@ type Options struct {
 }
 
 type lane struct {
-	ring        *ringBuffer
-	enqueued    atomic.Int64
-	queueDrops  atomic.Int64
-	budgetDrops atomic.Int64
-	writeErrors atomic.Int64
-	rejected    atomic.Int64
+	ring         *ringBuffer
+	notify       chan struct{}
+	enqueued     atomic.Int64
+	queueDrops   atomic.Int64
+	budgetDrops  atomic.Int64
+	writeErrors  atomic.Int64
+	invalidDrops atomic.Int64
 }
 
 // Collector manages dual lock-free ring buffers (high/normal), byte-level memory
@@ -34,7 +37,7 @@ type Collector struct {
 	wal        *WAL
 	high       lane
 	normal     lane
-	notify     chan struct{}
+	wg         sync.WaitGroup
 	used       atomic.Int64
 	peak       atomic.Int64
 	sampledOut atomic.Int64
@@ -60,9 +63,8 @@ func New(sink Sink, wal *WAL, objects ObjectWriter, cfg Options) *Collector {
 		objects: objects,
 		sink:    sink,
 		wal:     wal,
-		high:    lane{ring: newRingBuffer(uint64(cfg.QueueSize))},
-		normal:  lane{ring: newRingBuffer(uint64(cfg.QueueSize))},
-		notify:  make(chan struct{}, 1),
+		high:    lane{ring: newRingBuffer(uint64(cfg.QueueSize)), notify: make(chan struct{}, 1)},
+		normal:  lane{ring: newRingBuffer(uint64(cfg.QueueSize)), notify: make(chan struct{}, 1)},
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 		cancel:  cancel,
@@ -110,7 +112,7 @@ func (c *Collector) submit(x *Capture) {
 	if l.ring.Offer(x) {
 		l.enqueued.Add(1)
 		select {
-		case c.notify <- struct{}{}:
+		case l.notify <- struct{}{}:
 		default:
 		}
 		return
@@ -133,17 +135,18 @@ func (c *Collector) Close(ctx context.Context) error {
 }
 
 func (c *Collector) run(ctx context.Context) {
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		c.drainLoop(ctx)
-	}()
+	for _, l := range []*lane{&c.high, &c.normal} {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			c.drainLoop(ctx, l)
+		}()
+	}
 
 	if c.wal != nil {
-		wg.Add(1)
+		c.wg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer c.wg.Done()
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {
@@ -159,7 +162,7 @@ func (c *Collector) run(ctx context.Context) {
 		}()
 	}
 
-	wg.Wait()
+	c.wg.Wait()
 	c.cancel()
 	close(c.done)
 }
@@ -168,7 +171,7 @@ func (l *lane) pop() *Capture {
 	return l.ring.Pop()
 }
 
-func (c *Collector) drainLoop(ctx context.Context) {
+func (c *Collector) drainLoop(ctx context.Context, l *lane) {
 	linger := time.NewTicker(20 * time.Millisecond)
 	defer linger.Stop()
 
@@ -177,17 +180,12 @@ func (c *Collector) drainLoop(ctx context.Context) {
 		select {
 		case <-c.stop:
 			stopping = true
-		case <-c.notify:
+		case <-l.notify:
 		case <-linger.C:
 		}
 
 		for {
-			l := &c.high
 			first := l.pop()
-			if first == nil {
-				l = &c.normal
-				first = l.pop()
-			}
 			if first == nil {
 				break
 			}
@@ -209,20 +207,58 @@ func (c *Collector) drainLoop(ctx context.Context) {
 	}
 }
 
+func (x *Capture) needsOffload() bool {
+	for _, f := range x.fields {
+		if !f.truncated && f.length > inlineLimit {
+			return true
+		}
+	}
+	return false
+}
+
+func (x *Capture) materialize(ctx context.Context) (Record, error) {
+	defer x.release()
+	if x.collector.objects != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	return x.materializeAndEncode(ctx)
+}
+
 func (c *Collector) flushBatch(ctx context.Context, batch []*Capture, l *lane) {
 	records := make([]Record, 0, len(batch))
-	for _, x := range batch {
-		uploadCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		rec, err := x.materializeAndEncode(uploadCtx)
-		cancel()
-		x.release()
+	collect := func(rec Record, err error) {
 		switch {
 		case err == nil:
 			records = append(records, rec)
 		case err == errBudget:
 			l.budgetDrops.Add(1)
 		default:
-			l.rejected.Add(1)
+			l.invalidDrops.Add(1)
+		}
+	}
+	if len(batch) > 1 && c.objects != nil && slices.ContainsFunc(batch, (*Capture).needsOffload) {
+		type materialized struct {
+			rec Record
+			err error
+		}
+		slots := make([]materialized, len(batch))
+		var g errgroup.Group
+		g.SetLimit(8)
+		for i, x := range batch {
+			g.Go(func() error {
+				slots[i].rec, slots[i].err = x.materialize(ctx)
+				return nil // Each capture has its own outcome, independent of its neighbors.
+			})
+		}
+		_ = g.Wait()
+		for _, slot := range slots {
+			collect(slot.rec, slot.err)
+		}
+	} else {
+		for _, x := range batch {
+			collect(x.materialize(ctx))
 		}
 	}
 	if len(records) == 0 {
@@ -244,7 +280,7 @@ func (c *Collector) flushBatch(ctx context.Context, batch []*Capture, l *lane) {
 			continue
 		}
 		if permanentRecordError(err) {
-			l.rejected.Add(1)
+			l.invalidDrops.Add(1)
 		} else {
 			failed = append(failed, records[i])
 		}
@@ -281,7 +317,7 @@ func (c *Collector) RegisterMetrics(reg prometheus.Registerer) {
 			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_dropped_total", Help: "Traces dropped by collector.", ConstLabels: prometheus.Labels{"priority": p, "reason": "queues_full"}}, func() float64 { return float64(l.queueDrops.Load()) }),
 			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_dropped_total", Help: "Traces dropped by collector.", ConstLabels: prometheus.Labels{"priority": p, "reason": "budget"}}, func() float64 { return float64(l.budgetDrops.Load()) }),
 			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_dropped_total", Help: "Traces dropped by collector.", ConstLabels: prometheus.Labels{"priority": p, "reason": "storage_error"}}, func() float64 { return float64(l.writeErrors.Load()) }),
-			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_dropped_total", Help: "Traces dropped by collector.", ConstLabels: prometheus.Labels{"priority": p, "reason": "invalid_record"}}, func() float64 { return float64(l.rejected.Load()) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_dropped_total", Help: "Traces dropped by collector.", ConstLabels: prometheus.Labels{"priority": p, "reason": "invalid_record"}}, func() float64 { return float64(l.invalidDrops.Load()) }),
 		)
 	}
 
@@ -289,6 +325,7 @@ func (c *Collector) RegisterMetrics(reg prometheus.Registerer) {
 		w := c.wal
 		reg.MustRegister(
 			prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "evohelix_collector_wal_bytes", Help: "Bytes currently buffered in local WAL segments."}, func() float64 { return float64(w.Stats().Bytes) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_wal_corrupt_total", Help: "Corrupt WAL segments moved to quarantine."}, func() float64 { return float64(w.corrupt.Load()) }),
 			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_replayed_total", Help: "Records replayed from local WAL to Kafka."}, func() float64 { return float64(w.Stats().Replayed) }),
 			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_wal_dropped_total", Help: "Records dropped or evicted at WAL capacity.", ConstLabels: prometheus.Labels{"priority": "high"}}, func() float64 { return float64(w.Stats().DroppedHigh) }),
 			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "evohelix_collector_wal_dropped_total", Help: "Records dropped or evicted at WAL capacity.", ConstLabels: prometheus.Labels{"priority": "normal"}}, func() float64 { return float64(w.Stats().DroppedNormal) }),
