@@ -1,12 +1,15 @@
-package scheduler
+package workflow
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -69,8 +72,8 @@ func metricStore(t *testing.T, reply func(string, *pgproto3.Backend)) Store {
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 	cfg.MaxConns = 1
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		conn.TypeMap().RegisterDefaultPgType(State{}, "jsonb")
-		conn.TypeMap().RegisterDefaultPgType(Request{}, "jsonb")
+		conn.TypeMap().RegisterDefaultPgType(json.RawMessage{}, "jsonb")
+		conn.TypeMap().RegisterDefaultPgType(protocol.InferenceRequest{}, "jsonb")
 		return nil
 	}
 	db, err := pgxpool.NewWithConfig(context.Background(), cfg)
@@ -129,21 +132,21 @@ func TestFencingMetrics(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	store.Metrics.RegisterMetrics(reg)
 	ctx := context.Background()
-	task := Task{ID: "task", Worker: "worker"}
+	task := Task{ID: "task", WorkerID: "worker"}
 	for _, op := range []string{"advance", "wait", "finish", "retry", "resume"} {
 		switch op {
 		case "advance":
-			ok, err := store.Advance(ctx, task, State{})
+			ok, err := store.Advance(ctx, task, json.RawMessage(`{}`))
 			if ok || err != nil {
 				t.Fatalf("%v %v", ok, err)
 			}
 		case "wait":
-			ok, err := store.Wait(ctx, task, Request{})
+			ok, err := store.Wait(ctx, task, protocol.InferenceRequest{})
 			if ok || err != nil {
 				t.Fatalf("%v %v", ok, err)
 			}
 		case "finish":
-			ok, err := store.Finish(ctx, task, false, false, "")
+			ok, err := store.Finish(ctx, task, TaskSucceeded, nil)
 			if ok || err != nil {
 				t.Fatalf("%v %v", ok, err)
 			}
@@ -152,7 +155,7 @@ func TestFencingMetrics(t *testing.T) {
 				t.Fatal(err)
 			}
 		case "resume":
-			task, err := store.Resume(ctx, Reply{}, "worker")
+			task, err := store.Resume(ctx, protocol.InferenceReply{}, "worker", nil)
 			if task != nil || err != nil {
 				t.Fatalf("%v %v", task, err)
 			}
@@ -162,17 +165,17 @@ func TestFencingMetrics(t *testing.T) {
 	// A copied Store retains the same collectors; errors and successful CAS do not increment.
 	copied := store
 	outcome.Store("success")
-	if ok, err := copied.Advance(ctx, task, State{}); !ok || err != nil {
+	if ok, err := copied.Advance(ctx, task, json.RawMessage(`{}`)); !ok || err != nil {
 		t.Fatalf("%v %v", ok, err)
 	}
 	outcome.Store("error")
-	if _, err := copied.Advance(ctx, task, State{}); err == nil {
+	if _, err := copied.Advance(ctx, task, json.RawMessage(`{}`)); err == nil {
 		t.Fatal("expected error")
 	}
 	assertCounter(t, reg, "evohelix_scheduler_fencing_rejected_total", "op", "advance", 1)
 	outcome.Store("zero")
 	copied.Metrics = nil
-	if _, err := copied.Advance(ctx, task, State{}); err != nil {
+	if _, err := copied.Advance(ctx, task, json.RawMessage(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -197,20 +200,7 @@ func TestLeaseReclaimMetrics(t *testing.T) {
 					if !selected {
 						selected = true
 						values := []string{"task", "job", "case", "stable", "worker", "1", "0", "0", "{}", "{}", tc.status}
-						fields := make([]pgproto3.FieldDescription, len(values))
-						row := make([][]byte, len(values))
-						for i, v := range values {
-							fields[i] = pgproto3.FieldDescription{Name: []byte("col"), DataTypeOID: 25, DataTypeSize: -1}
-							if i >= 5 && i <= 7 {
-								fields[i].DataTypeOID = 20
-							}
-							if i == 8 || i == 9 {
-								fields[i].DataTypeOID = 3802
-							}
-							row[i] = []byte(v)
-						}
-						b.Send(&pgproto3.RowDescription{Fields: fields})
-						b.Send(&pgproto3.DataRow{Values: row})
+						sendRow(b, values)
 					}
 					b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
 				case strings.HasPrefix(q, "UPDATE"):
@@ -243,6 +233,81 @@ func TestLeaseReclaimMetrics(t *testing.T) {
 						t.Fatalf("unexpected reclaim: %v", f)
 					}
 				}
+			}
+		})
+	}
+}
+
+func sendRow(b *pgproto3.Backend, values []string) {
+	fields := make([]pgproto3.FieldDescription, len(values))
+	row := make([][]byte, len(values))
+	for i, v := range values {
+		fields[i] = pgproto3.FieldDescription{Name: []byte("col"), DataTypeOID: 25, DataTypeSize: -1}
+		if len(values) == 1 || i >= 5 && i <= 7 {
+			fields[i].DataTypeOID = 20
+		}
+		if i == 8 || i == 9 {
+			fields[i].DataTypeOID = 3802
+		}
+		row[i] = []byte(v)
+	}
+	b.Send(&pgproto3.RowDescription{Fields: fields})
+	b.Send(&pgproto3.DataRow{Values: row})
+}
+
+func TestTerminalHooks(t *testing.T) {
+	for _, tc := range []struct {
+		name, terminal string
+		exhausted      bool
+	}{
+		{"finish", "COMMIT", false}, {"retry exhausted", "ROLLBACK", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := make(chan string, 1)
+			store := metricStore(t, func(query string, b *pgproto3.Backend) {
+				q := strings.ToUpper(strings.TrimSpace(query))
+				switch {
+				case strings.HasPrefix(q, "SELECT"):
+					sendRow(b, []string{"task", "job", "case", "stable", "worker", "3", "1", "2", "{}", "{}"})
+					q = "SELECT 1"
+				case strings.HasPrefix(q, "UPDATE"):
+					sendRow(b, []string{"31"})
+					q = "UPDATE 1"
+				case q == "COMMIT" || q == "ROLLBACK":
+					end <- q
+				}
+				b.Send(&pgproto3.CommandComplete{CommandTag: []byte(q)})
+			})
+			ctx := context.Background()
+			task := Task{ID: "task", WorkerID: "worker", Attempt: 3, Step: 1}
+			called := false
+			hook := func(ctx context.Context, tx pgx.Tx, locked Task, latency int64) error {
+				called = true
+				if locked.ItemKey != "case" || latency != 31 {
+					t.Fatalf("task=%+v latency=%d", locked, latency)
+				}
+				_, err := tx.Exec(ctx, "INSERT INTO results VALUES (1)")
+				return err
+			}
+			if tc.exhausted {
+				writeErr := errors.New("result failed")
+				store.OnTerminalFail = func(ctx context.Context, tx pgx.Tx, locked Task, latency int64, reason string) error {
+					if reason != "timeout" {
+						t.Fatalf("reason=%s", reason)
+					}
+					if err := hook(ctx, tx, locked, latency); err != nil {
+						return err
+					}
+					return writeErr
+				}
+				if err := store.Retry(ctx, task, "timeout"); !errors.Is(err, writeErr) {
+					t.Fatalf("retry: %v", err)
+				}
+			} else if ok, err := store.Finish(ctx, task, TaskSucceeded, hook); !ok || err != nil {
+				t.Fatalf("finish: %v %v", ok, err)
+			}
+			if !called || len(end) != 1 || <-end != tc.terminal {
+				t.Fatalf("expected hook then %s", tc.terminal)
 			}
 		})
 	}

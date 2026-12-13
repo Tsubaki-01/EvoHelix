@@ -11,13 +11,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/eval"
 	"github.com/Tsubaki-01/EvoHelix/internal/evolution"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
 	"github.com/Tsubaki-01/EvoHelix/internal/release"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 )
 
 func run() error {
@@ -55,8 +56,8 @@ func run() error {
 		return err
 	}
 
-	jobs := scheduler.Jobs{
-		Store:   scheduler.Store{DB: db},
+	jobs := eval.Jobs{
+		Store:   workflow.Store{DB: db},
 		Objects: objects,
 		Etcd:    etcd,
 	}

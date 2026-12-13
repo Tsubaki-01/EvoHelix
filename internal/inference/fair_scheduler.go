@@ -1,11 +1,13 @@
 package inference
 
+import "github.com/Tsubaki-01/EvoHelix/internal/protocol"
+
 const (
 	onlineLane = 0
 	evalLane   = 1
 )
 
-var laneNames = [2]string{"online", "eval"}
+var laneNames = [2]string{protocol.LaneOnline, protocol.LaneEval}
 
 // SlotConfig configures guaranteed-quota weighted fair scheduling for one model pool.
 type SlotConfig struct {

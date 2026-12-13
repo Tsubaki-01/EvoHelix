@@ -1,15 +1,12 @@
 package gateway
 
 import (
-	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/collector"
-	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -20,15 +17,27 @@ func TestTTFTOnlyStreamingFirstChunk(t *testing.T) {
 		body   string
 		count  uint64
 	}{
-		{"stream", true, strings.Repeat("x", 64<<10), 1}, {"nonstream", false, "response", 0}, {"empty", true, "", 0},
+		{"stream", true, strings.Repeat("x", 64<<10), 1},
+		{"sse-header", false, "data: hello\n\n", 1},
+		{"nonstream", false, "response", 0},
+		{"empty", true, "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(tc.body)) }))
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.name == "sse-header" {
+					w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
 			defer upstream.Close()
 			reg := prometheus.NewRegistry()
-			a := Agent{Model: model.Client{BaseURL: upstream.URL}, Metrics: NewMetrics(reg)}
-			route := Route{Release: "r", Stage: 10, Version: "v", Cohort: "canary"}
-			a.streamUpstream(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil).WithContext(context.Background()), model.Request{Stream: tc.stream}, route, time.Now(), &collector.Event{})
+			g := Gateway{UpstreamURL: upstream.URL, Registry: reg}
+			body := fmt.Sprintf(`{"input":"hello","session_id":"s","stream":%t}`, tc.stream)
+			w := httptest.NewRecorder()
+			g.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/agent", strings.NewReader(body)))
+			if w.Code != 200 || w.Body.String() != tc.body {
+				t.Fatalf("response = %d %q", w.Code, w.Body)
+			}
 			families, err := reg.Gather()
 			if err != nil {
 				t.Fatal(err)
@@ -42,7 +51,7 @@ func TestTTFTOnlyStreamingFirstChunk(t *testing.T) {
 						for _, l := range m.Label {
 							labels[l.GetName()] = l.GetValue()
 						}
-						if labels["release"] != "r" || labels["stage"] != "10" || labels["version"] != "v" || labels["cohort"] != "canary" {
+						if labels["release"] != "" || labels["stage"] != "0" || labels["version"] != "stable" || labels["cohort"] != "control" {
 							t.Fatalf("labels=%v", labels)
 						}
 					}

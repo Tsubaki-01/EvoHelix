@@ -1,6 +1,6 @@
-// Package engine executes the durable step-based evaluation state machine
+// Package eval executes the durable step-based evaluation state machine
 // and manages worker lease heartbeats and graceful shutdown.
-package engine
+package eval
 
 import (
 	"context"
@@ -9,13 +9,15 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
+	"github.com/jackc/pgx/v5"
 	"github.com/santhosh-tekuri/jsonschema/v5"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -23,15 +25,19 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Store is the persistence contract required by the step execution engine.
-type Store interface {
-	Claim(ctx context.Context, workerID string) (*scheduler.Task, error)
-	Advance(ctx context.Context, task scheduler.Task, state scheduler.State) (bool, error)
-	Wait(ctx context.Context, task scheduler.Task, req scheduler.Request) (bool, error)
-	Resume(ctx context.Context, reply scheduler.Reply, workerID string) (*scheduler.Task, error)
-	Finish(ctx context.Context, task scheduler.Task, passed, judgeRequired bool, execErr string) (bool, error)
-	Retry(ctx context.Context, task scheduler.Task, reason string) error
-	Release(ctx context.Context, workerID string) error
+type execution struct {
+	workflow.Task
+	Case  protocol.EvalCase
+	State CaseState
+}
+
+func decodeTask(task workflow.Task) (execution, error) {
+	x := execution{Task: task}
+	if err := json.Unmarshal(task.SpecJSON, &x.Case); err != nil {
+		return x, err
+	}
+	err := json.Unmarshal(task.StateJSON, &x.State)
+	return x, err
 }
 
 type stepKind int
@@ -50,7 +56,7 @@ const (
 //   - len(Tools) + 1        -> post-tool synthesis LLM call
 //   - len(Tools) + 2        -> optional K8s code sandbox assertion
 //   - thereafter            -> deterministic rules + optional LLM-as-a-Judge
-func resolveStep(task scheduler.Task) (kind stepKind, toolIndex int) {
+func resolveStep(task execution) (kind stepKind, toolIndex int) {
 	toolCount := len(task.Case.Tools)
 	switch {
 	case task.Step == 0:
@@ -68,19 +74,19 @@ func resolveStep(task scheduler.Task) (kind stepKind, toolIndex int) {
 
 // Engine executes individual durable steps for an evaluation task.
 type Engine struct {
-	Store           Store
-	Models          *model.Registry
-	Config          func(ctx context.Context, version string) (configcenter.Config, error)
-	ReadObject      func(ctx context.Context, key string) ([]byte, error)
-	Tools           *proxy.ToolClient
-	ProxyURL        string
-	ModelTimeout    time.Duration
-	RunCode         func(ctx context.Context, task scheduler.Task) (passed bool, output string, err error)
+	Store        *workflow.Store
+	Models       *model.Registry
+	Config       func(ctx context.Context, version string) (protocol.ConfigEnvelope, error)
+	ReadObject   func(ctx context.Context, key string) ([]byte, error)
+	Tools        *proxy.ToolClient
+	ProxyURL     string
+	ModelTimeout time.Duration
+	RunCode      func(ctx context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error)
 }
 
 // RulesPass evaluates deterministic assertions (regex, JSON Schema, exact match)
 // before any optional LLM-as-a-Judge step.
-func RulesPass(oracle scheduler.Oracle, output string, hasCodeCheck bool) (bool, error) {
+func RulesPass(oracle protocol.Oracle, output string, hasCodeCheck bool) (bool, error) {
 	if oracle.Pattern == "" && len(oracle.Schema) == 0 && oracle.Expected == "" && oracle.Rubric == "" && !hasCodeCheck {
 		return false, errors.New("missing scoring oracle")
 	}
@@ -126,7 +132,7 @@ func (e *Engine) providerFor(modelID string) string {
 	return "mock"
 }
 
-func (e *Engine) runToolStep(ctx context.Context, task scheduler.Task, call scheduler.ToolCall) (scheduler.State, error) {
+func (e *Engine) runToolStep(ctx context.Context, task execution, call protocol.ToolCall) (CaseState, error) {
 	st := task.State
 	if st.Occurrences == nil {
 		st.Occurrences = make(map[string]int)
@@ -162,7 +168,7 @@ func (e *Engine) runToolStep(ctx context.Context, task scheduler.Task, call sche
 	return st, nil
 }
 
-func (e *Engine) enqueueModelWait(ctx context.Context, task scheduler.Task, judge bool) error {
+func (e *Engine) enqueueModelWait(ctx context.Context, task execution, judge bool) error {
 	var reqInput model.Request
 	kind := "agent"
 	if judge {
@@ -187,6 +193,10 @@ func (e *Engine) enqueueModelWait(ctx context.Context, task scheduler.Task, judg
 		if err != nil {
 			return err
 		}
+		payload, err := protocol.DecodeAgentConfig(cfg)
+		if err != nil {
+			return err
+		}
 		input := task.Case.Input
 		if task.Case.InputRef != "" {
 			raw, err := e.ReadObject(ctx, task.Case.InputRef)
@@ -196,32 +206,35 @@ func (e *Engine) enqueueModelWait(ctx context.Context, task scheduler.Task, judg
 			input = string(raw)
 		}
 		reqInput = model.Request{
-			Model:    cfg.Model,
-			Messages: configcenter.BuildMessages(cfg, input, task.State.History),
+			Model:     cfg.Model,
+			Messages:  protocol.BuildMessages(payload, input, task.State.History),
+			MaxTokens: payload.MaxTokens,
 		}
 	}
 
 	carrier := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(ctx, carrier)
-	waitReq := scheduler.Request{
-		ID:          fmt.Sprintf("%s/%d/%d", task.ID, task.Attempt, task.Step),
-		Lane:        "eval",
-		Kind:        kind,
-		TaskID:      task.ID,
-		Attempt:     task.Attempt,
-		Step:        task.Step,
+	waitReq := protocol.InferenceRequest{
+		RequestID:   fmt.Sprintf("%s/%d/%d", task.ID, task.Attempt, task.Step),
+		Lane:        protocol.LaneEval,
 		Provider:    e.providerFor(reqInput.Model),
 		ModelID:     reqInput.Model,
 		Input:       reqInput,
 		Deadline:    time.Now().Add(e.ModelTimeout),
 		Traceparent: carrier.Get("traceparent"),
 	}
-	_, err := e.Store.Wait(ctx, task, waitReq)
+	waitReq.SetTaskMeta(task.ID, task.Attempt, task.Step, kind)
+	_, err := e.Store.Wait(ctx, task.Task, waitReq)
 	return err
 }
 
 // Run drives one claimed or resumed task until its next durable model wait or terminal state.
-func (e *Engine) Run(ctx context.Context, task scheduler.Task) {
+func (e *Engine) Run(ctx context.Context, raw workflow.Task) {
+	task, err := decodeTask(raw)
+	if err != nil {
+		slog.ErrorContext(ctx, "eval.decode_failed", "task_id", raw.ID, "error", err)
+		return
+	}
 	ctx, span := otel.Tracer("evohelix/worker").Start(ctx, "eval.case", trace.WithAttributes(
 		attribute.String("job.id", task.JobID),
 		attribute.String("case.id", task.Case.ID),
@@ -233,7 +246,7 @@ func (e *Engine) Run(ctx context.Context, task scheduler.Task) {
 		"trace_id", span.SpanContext().TraceID().String(),
 		"source_trace_id", task.Case.SourceTraceID,
 		"job_id", task.JobID,
-		"case_id", task.CaseID,
+		"case_id", task.ItemKey,
 		"config_version", task.ConfigVersion,
 		"step", task.Step,
 	)
@@ -242,10 +255,10 @@ func (e *Engine) Run(ctx context.Context, task scheduler.Task) {
 	}
 }
 
-func (e *Engine) steps(ctx context.Context, task scheduler.Task) error {
+func (e *Engine) steps(ctx context.Context, task execution) error {
 	for ctx.Err() == nil {
 		kind, toolIdx := resolveStep(task)
-		var nextState scheduler.State
+		var nextState CaseState
 		var err error
 
 		switch kind {
@@ -260,12 +273,28 @@ func (e *Engine) steps(ctx context.Context, task scheduler.Task) error {
 				err = errors.New("sandbox executor not configured")
 				break
 			}
-			var passed bool
-			var output string
-			passed, output, err = e.RunCode(ctx, task)
-			nextState = task.State
-			nextState.CodePassed = &passed
-			nextState.CodeOutput = output
+			code := task.Case.Code
+			spec := protocol.SandboxExecSpec{
+				ExecutionID: task.ID,
+				Profile:     code.Profile,
+				LeaseTags: map[string]string{
+					"evohelix.io/attempt": strconv.FormatInt(task.Attempt, 10),
+					"evohelix.io/step":    strconv.Itoa(task.Step),
+				},
+				Files:          code.Files,
+				OverlayFiles:   code.OverlayFiles,
+				Command:        code.Command,
+				TimeoutSeconds: code.TimeoutSeconds,
+			}
+			var result protocol.SandboxExecResult
+			result, err = e.RunCode(ctx, spec)
+			if err == nil {
+				var raw []byte
+				raw, err = json.Marshal(result)
+				nextState = task.State
+				nextState.CodePassed = &result.Passed
+				nextState.CodeOutput = string(raw)
+			}
 		case stepEvaluate:
 			return e.evaluateAndFinish(ctx, task)
 		}
@@ -274,27 +303,41 @@ func (e *Engine) steps(ctx context.Context, task scheduler.Task) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return e.Store.Retry(ctx, task, err.Error())
+			return e.Store.Retry(ctx, task.Task, err.Error())
 		}
-		ok, err := e.Store.Advance(ctx, task, nextState)
+		encoded, err := json.Marshal(nextState)
+		if err != nil {
+			return err
+		}
+		ok, err := e.Store.Advance(ctx, task.Task, encoded)
 		if err != nil || !ok {
 			return err
 		}
 		task.Step++
 		task.State = nextState
+		task.StateJSON = encoded
 	}
 	return ctx.Err()
 }
 
-func (e *Engine) evaluateAndFinish(ctx context.Context, task scheduler.Task) error {
+func (e *Engine) finish(ctx context.Context, task execution, passed, judgeRequired bool, execErr string) error {
+	status := workflow.TaskSucceeded
+	if execErr != "" {
+		status = workflow.TaskFailed
+	}
+	_, err := e.Store.Finish(ctx, task.Task, status, func(ctx context.Context, tx pgx.Tx, locked workflow.Task, latencyMS int64) error {
+		return UpsertResult(ctx, tx, task.State.result(locked, latencyMS, passed, judgeRequired, execErr))
+	})
+	return err
+}
+
+func (e *Engine) evaluateAndFinish(ctx context.Context, task execution) error {
 	if task.State.CodePassed != nil && !*task.State.CodePassed {
-		_, err := e.Store.Finish(ctx, task, false, false, "")
-		return err
+		return e.finish(ctx, task, false, false, "")
 	}
 	rulesOK, ruleErr := RulesPass(task.Case.Oracle, task.State.Output, task.Case.Code != nil)
 	if ruleErr != nil {
-		_, err := e.Store.Finish(ctx, task, false, false, ruleErr.Error())
-		return err
+		return e.finish(ctx, task, false, false, ruleErr.Error())
 	}
 
 	judgeRequired := rulesOK && task.Case.Oracle.Rubric != ""
@@ -303,7 +346,7 @@ func (e *Engine) evaluateAndFinish(ctx context.Context, task scheduler.Task) err
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return e.Store.Retry(ctx, task, err.Error())
+			return e.Store.Retry(ctx, task.Task, err.Error())
 		}
 		return nil
 	}
@@ -312,6 +355,5 @@ func (e *Engine) evaluateAndFinish(ctx context.Context, task scheduler.Task) err
 	if judgeRequired {
 		passed = *task.State.JudgeScore >= task.Case.Oracle.JudgeThreshold()
 	}
-	_, err := e.Store.Finish(ctx, task, passed, judgeRequired, "")
-	return err
+	return e.finish(ctx, task, passed, judgeRequired, "")
 }

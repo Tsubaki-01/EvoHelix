@@ -3,11 +3,10 @@ package evolution
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
 
 // Example is a redacted, corrected badcase pair used to synthesize a candidate config.
@@ -19,23 +18,26 @@ type Example struct {
 
 // Proposal carries a generated candidate configuration and its provenance trace IDs.
 type Proposal struct {
-	Config  configcenter.Config
+	Config  protocol.ConfigEnvelope
 	Sources []string
 }
 
 // EvolutionStrategy decouples candidate prompt/memory generation from the
 // downstream offline regression gate and canary rollout control plane.
 type EvolutionStrategy interface {
-	Generate(ctx context.Context, base configcenter.Config, examples []Example) (Proposal, error)
+	Generate(ctx context.Context, base protocol.ConfigEnvelope, examples []Example) (Proposal, error)
 }
 
 // FewShotStrategy appends redacted badcase corrections as few-shot demonstrations.
 type FewShotStrategy struct{}
 
-func (FewShotStrategy) Generate(_ context.Context, base configcenter.Config, examples []Example) (Proposal, error) {
-	cfg := base
+func (FewShotStrategy) Generate(_ context.Context, base protocol.ConfigEnvelope, examples []Example) (Proposal, error) {
+	cfg, err := protocol.DecodeAgentConfig(base)
+	if err != nil {
+		return Proposal{}, err
+	}
 	cfg.System = maskPII(cfg.System)
-	cfg.FewShot = slices.Clone(base.FewShot)
+
 	for i := range cfg.FewShot {
 		cfg.FewShot[i].Content = maskPII(cfg.FewShot[i].Content)
 	}
@@ -47,7 +49,8 @@ func (FewShotStrategy) Generate(_ context.Context, base configcenter.Config, exa
 		)
 		sources = append(sources, ex.Trace)
 	}
-	return Proposal{Config: cfg, Sources: sources}, nil
+	env, err := protocol.EncodeAgentConfig(base.Model, cfg, base.Meta)
+	return Proposal{Config: env, Sources: sources}, err
 }
 
 // LLMPromptDiffStrategy uses a single LLM call to synthesize an improved system prompt
@@ -57,10 +60,14 @@ type LLMPromptDiffStrategy struct {
 	Model  string
 }
 
-func (s LLMPromptDiffStrategy) Generate(ctx context.Context, base configcenter.Config, examples []Example) (Proposal, error) {
+func (s LLMPromptDiffStrategy) Generate(ctx context.Context, base protocol.ConfigEnvelope, examples []Example) (Proposal, error) {
+	cfg, err := protocol.DecodeAgentConfig(base)
+	if err != nil {
+		return Proposal{}, err
+	}
 	var summary strings.Builder
 	summary.WriteString("Current system prompt:\n")
-	summary.WriteString(maskPII(base.System))
+	summary.WriteString(maskPII(cfg.System))
 	summary.WriteString("\n\nRedacted failure corrections:\n")
 
 	sources := make([]string, 0, len(examples))
@@ -84,8 +91,7 @@ func (s LLMPromptDiffStrategy) Generate(ctx context.Context, base configcenter.C
 		return Proposal{}, fmt.Errorf("llm prompt evolution: %w", err)
 	}
 
-	cfg := base
-	cfg.FewShot = slices.Clone(base.FewShot)
 	cfg.System = maskPII(strings.TrimSpace(comp.Content))
-	return Proposal{Config: cfg, Sources: sources}, nil
+	env, err := protocol.EncodeAgentConfig(base.Model, cfg, base.Meta)
+	return Proposal{Config: env, Sources: sources}, err
 }

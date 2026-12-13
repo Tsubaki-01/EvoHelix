@@ -1,4 +1,4 @@
-package engine
+package eval
 
 import (
 	"context"
@@ -8,13 +8,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
+	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 	"github.com/google/uuid"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 // ReplyConsumer delivers model replies from Kafka and commits offsets only when accept returns nil.
-type ReplyConsumer func(ctx context.Context, accept func(context.Context, scheduler.Reply) error) error
+type ReplyConsumer func(ctx context.Context, accept func(context.Context, protocol.InferenceReply) error) error
 
 // Worker pulls PENDING tasks, consumes Kafka model replies, maintains a 6s etcd
 // node lease, and drains in-flight steps cleanly on SIGTERM.
@@ -30,7 +31,7 @@ type Worker struct {
 	work   context.Context
 }
 
-func (w *Worker) dispatch(task *scheduler.Task) {
+func (w *Worker) dispatch(task *workflow.Task) {
 	w.active.Add(1)
 	go func() {
 		defer w.active.Done()
@@ -54,11 +55,11 @@ func (w *Worker) acquireSlot(ctx context.Context) error {
 
 // HandleReply acquires a local execution slot before resuming PG ownership so
 // backpressure propagates cleanly to Kafka manual offset commits.
-func (w *Worker) HandleReply(ctx context.Context, reply scheduler.Reply) error {
+func (w *Worker) HandleReply(ctx context.Context, reply protocol.InferenceReply) error {
 	if err := w.acquireSlot(ctx); err != nil {
 		return err
 	}
-	task, err := w.Engine.Store.Resume(ctx, reply, w.ID)
+	task, err := w.Engine.Store.Resume(ctx, reply, w.ID, ReduceReply)
 	if err != nil || task == nil {
 		<-w.slots
 		return err
@@ -158,7 +159,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	key := scheduler.WorkerKeyPrefix + w.ID
+	key := workflow.WorkerKeyPrefix + w.ID
 	registered, err := w.Registry.Put(ctx, key, w.ID, clientv3.WithLease(grant.ID))
 	if err != nil {
 		return err

@@ -7,33 +7,27 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-type Config struct {
-	System  string          `json:"system"`
-	FewShot []model.Message `json:"few_shot,omitempty"`
-	Model   string          `json:"model"`
-}
-
 const VersionsPrefix = "/evohelix/config/versions/"
 
-func Get(ctx context.Context, c *clientv3.Client, version string) (Config, error) {
+func Get(ctx context.Context, c *clientv3.Client, version string) (protocol.ConfigEnvelope, error) {
 	res, err := c.Get(ctx, VersionsPrefix+version)
 	if err != nil {
-		return Config{}, err
+		return protocol.ConfigEnvelope{}, err
 	}
 	if len(res.Kvs) == 0 {
-		return Config{}, fmt.Errorf("unknown configuration %q", version)
+		return protocol.ConfigEnvelope{}, fmt.Errorf("unknown configuration %q", version)
 	}
-	var cfg Config
+	var cfg protocol.ConfigEnvelope
 	return cfg, json.Unmarshal(res.Kvs[0].Value, &cfg)
 }
 
-func Put(ctx context.Context, c *clientv3.Client, version string, cfg Config) error {
-	if version == "" || cfg.Model == "" {
-		return errors.New("version and model required")
+func Put(ctx context.Context, c *clientv3.Client, version string, cfg protocol.ConfigEnvelope) error {
+	if version == "" || len(cfg.Payload) == 0 || !json.Valid(cfg.Payload) {
+		return errors.New("version and valid JSON payload required")
 	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
@@ -52,14 +46,4 @@ func Put(ctx context.Context, c *clientv3.Client, version string, cfg Config) er
 		return errors.New("version already exists with different configuration")
 	}
 	return nil
-}
-
-func BuildMessages(cfg Config, input string, history []model.Message) []model.Message {
-	msgs := make([]model.Message, 0, 2+len(cfg.FewShot)+len(history))
-	if cfg.System != "" {
-		msgs = append(msgs, model.Message{Role: "system", Content: cfg.System})
-	}
-	msgs = append(msgs, cfg.FewShot...)
-	msgs = append(msgs, history...)
-	return append(msgs, model.Message{Role: "user", Content: input})
 }

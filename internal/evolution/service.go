@@ -72,7 +72,7 @@ func (s Service) runOnce(ctx context.Context, interval time.Duration, planPath s
 				return errors.New("scheduled releases require fixed dataset_version and candidate_version")
 			}
 			var exists bool
-			err := s.Jobs.DB.QueryRow(ctx,
+			err := s.Jobs.Store.DB.QueryRow(ctx,
 				`SELECT EXISTS(SELECT 1 FROM config_releases WHERE dataset_version = $1 AND parent_version = $2 AND config_version = $3)`,
 				plan.Dataset, plan.Parent, plan.Candidate).Scan(&exists)
 			if err != nil || exists {

@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
-	"github.com/Tsubaki-01/EvoHelix/internal/gateway"
+	"github.com/Tsubaki-01/EvoHelix/internal/eval"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -40,12 +40,12 @@ type Release struct {
 // Controller drives offline regression gates, stepped canary promotion (5/25/50/100%),
 // etcd route synchronization, and fast/slow automatic circuit-breaking rollback.
 type Controller struct {
-	Jobs      scheduler.Jobs
+	Jobs      eval.Jobs
 	Prom      Prom
 	Instances []string
 }
 
-func (c Controller) store() releaseStore { return releaseStore{db: c.Jobs.DB} }
+func (c Controller) store() releaseStore { return releaseStore{db: c.Jobs.Store.DB} }
 
 func Instances(csv string) []string {
 	parts := strings.Split(csv, ",")
@@ -88,7 +88,7 @@ func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metr
 	if err != nil {
 		return "", err
 	}
-	if err := scheduler.ValidateDataset(d); err != nil {
+	if err := eval.ValidateDataset(d); err != nil {
 		return "", err
 	}
 	parentCfg, err := configcenter.Get(ctx, c.Jobs.Etcd, parent)
@@ -107,7 +107,7 @@ func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metr
 
 // CheckGates scores one GATE_PENDING release whose baseline and candidate jobs are COMPLETED.
 func (c Controller) CheckGates(ctx context.Context) error {
-	return pgx.BeginFunc(ctx, c.Jobs.DB, func(tx pgx.Tx) error {
+	return pgx.BeginFunc(ctx, c.Jobs.Store.DB, func(tx pgx.Tx) error {
 		rel, err := scanRelease(tx.QueryRow(ctx, `
 			SELECT `+releaseColumns+`
 			FROM config_releases c
@@ -128,12 +128,7 @@ func (c Controller) CheckGates(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		caseIDs := make([]string, 0, len(dataset.Cases))
-		usesTools := false
-		for _, tc := range dataset.Cases {
-			caseIDs = append(caseIDs, tc.ID)
-			usesTools = usesTools || len(tc.Tools) > 0
-		}
+		summary := eval.SummarizeDataset(rel.Dataset, dataset)
 
 		baseRows, baseSources, err := c.store().loadJobResults(ctx, tx, rel.BaselineJob)
 		if err != nil {
@@ -144,7 +139,7 @@ func (c Controller) CheckGates(ctx context.Context) error {
 			return err
 		}
 
-		gate := EvaluateGate(rel.Primary, baseRows, candRows, caseIDs, usesTools)
+		gate := EvaluateGate(rel.Primary, baseRows, candRows, summary.CaseIDs, summary.UsesTools)
 		gate.Baseline.Sources = baseSources
 		gate.Candidate.Sources = candSources
 
@@ -297,7 +292,7 @@ func (c Controller) Handle(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /releases/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var row json.RawMessage
-		err := c.Jobs.DB.QueryRow(r.Context(), `
+		err := c.Jobs.Store.DB.QueryRow(r.Context(), `
 			SELECT to_jsonb(c) || jsonb_build_object(
 				'history', coalesce((
 					SELECT jsonb_agg(to_jsonb(h) ORDER BY generation)
@@ -326,7 +321,7 @@ func (c Controller) Handle(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("POST /gateway-seconds", func(w http.ResponseWriter, r *http.Request) {
-		var report gateway.Report
+		var report protocol.GatewayReport
 		err := platform.DecodeJSON(r, &report)
 		if err == nil {
 			err = c.store().ingestGatewayReport(r.Context(), report)

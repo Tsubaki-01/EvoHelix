@@ -9,14 +9,15 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
-	"github.com/Tsubaki-01/EvoHelix/internal/engine"
+	"github.com/Tsubaki-01/EvoHelix/internal/eval"
 	"github.com/Tsubaki-01/EvoHelix/internal/inference"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
 	"github.com/Tsubaki-01/EvoHelix/internal/sandbox"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -69,13 +70,13 @@ func main() {
 	}
 	defer infBus.Close()
 
-	store := &scheduler.Store{DB: db, Metrics: scheduler.NewStoreMetrics()}
+	store := &workflow.Store{DB: db, Metrics: workflow.NewStoreMetrics(), OnTerminalFail: eval.TerminalFailHook}
 	reg := prometheus.NewRegistry()
 	store.Metrics.RegisterMetrics(reg)
-	runner := &engine.Engine{
+	runner := &eval.Engine{
 		Store:  store,
 		Models: models,
-		Config: func(c context.Context, version string) (configcenter.Config, error) {
+		Config: func(c context.Context, version string) (protocol.ConfigEnvelope, error) {
 			return configcenter.Get(c, etcd, version)
 		},
 		ReadObject:   objects.Get,
@@ -110,7 +111,7 @@ func main() {
 		}()
 	}
 
-	worker := engine.Worker{
+	worker := eval.Worker{
 		Engine:   runner,
 		Registry: etcd,
 		Slots:    slots,

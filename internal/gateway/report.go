@@ -10,19 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/google/uuid"
 )
 
-// Report carries one gateway instance's active route revision and completed 1-second buckets.
-type Report struct {
-	Instance    string   `json:"instance"`
-	Incarnation string   `json:"incarnation"`
-	Revision    int64    `json:"revision"`
-	Rows        []Second `json:"rows"`
-}
-
 // ReportLoop sends completed 1-second buckets to canary-controller for fast-path circuit breaking.
-func (a *Agent) ReportLoop(ctx context.Context, controllerURL, instanceID string) {
+func (g *Gateway) ReportLoop(ctx context.Context, controllerURL, instanceID string) {
 	client := &http.Client{Timeout: 900 * time.Millisecond}
 	endpoint := strings.TrimRight(controllerURL, "/") + "/gateway-seconds"
 	incarnation := uuid.NewString()
@@ -40,8 +33,8 @@ func (a *Agent) ReportLoop(ctx context.Context, controllerURL, instanceID string
 			if sec == lastReported {
 				continue
 			}
-			snap := a.Router.Current()
-			rows := a.Metrics.Seconds(sec)
+			snap := g.Router.Current()
+			rows := g.Metrics.Seconds(sec)
 			hasCandidate := false
 			for _, row := range rows {
 				if row.Release == snap.Release && row.Stage == snap.Ratio && row.Cohort == "candidate" {
@@ -50,13 +43,13 @@ func (a *Agent) ReportLoop(ctx context.Context, controllerURL, instanceID string
 				}
 			}
 			if snap.Ratio > 0 && !hasCandidate {
-				rows = append(rows, Second{
-					Route: Route{Release: snap.Release, Version: snap.Candidate, Cohort: "candidate", Stage: snap.Ratio},
-					Unix:  sec,
+				rows = append(rows, protocol.GatewaySecond{
+					RouteTag: protocol.RouteTag{Release: snap.Release, Version: snap.Candidate, Cohort: "candidate", Stage: snap.Ratio},
+					Unix:     sec,
 				})
 			}
 
-			body, err := json.Marshal(Report{
+			body, err := json.Marshal(protocol.GatewayReport{
 				Instance:    instanceID,
 				Incarnation: incarnation,
 				Revision:    snap.Revision,

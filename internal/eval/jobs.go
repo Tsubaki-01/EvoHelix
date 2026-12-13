@@ -1,4 +1,4 @@
-package scheduler
+package eval
 
 import (
 	"context"
@@ -9,7 +9,9 @@ import (
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -17,14 +19,28 @@ import (
 
 // Jobs manages immutable datasets, versioned configs, and evaluation job submission.
 type Jobs struct {
-	Store
+	Store   workflow.Store
 	Objects *storage.Objects
 	Etcd    *clientv3.Client
 }
 
 func DatasetKey(version string) string { return "datasets/" + version + ".json" }
 
-func ValidateDataset(d Dataset) error {
+func SummarizeDataset(version string, d protocol.Dataset) protocol.DatasetSummary {
+	summary := protocol.DatasetSummary{
+		Version:      version,
+		CaseCount:    len(d.Cases),
+		CaseIDs:      make([]string, len(d.Cases)),
+		JudgeVersion: d.JudgeVersion,
+	}
+	for i, c := range d.Cases {
+		summary.CaseIDs[i] = c.ID
+		summary.UsesTools = summary.UsesTools || len(c.Tools) > 0
+	}
+	return summary
+}
+
+func ValidateDataset(d protocol.Dataset) error {
 	if len(d.Cases) == 0 {
 		return errors.New("dataset has no cases")
 	}
@@ -50,12 +66,12 @@ func ValidateDataset(d Dataset) error {
 	return nil
 }
 
-func (j Jobs) Dataset(ctx context.Context, version string) (Dataset, error) {
+func (j Jobs) Dataset(ctx context.Context, version string) (protocol.Dataset, error) {
 	raw, err := j.Objects.Get(ctx, DatasetKey(version))
 	if err != nil {
-		return Dataset{}, err
+		return protocol.Dataset{}, err
 	}
-	var d Dataset
+	var d protocol.Dataset
 	return d, json.Unmarshal(raw, &d)
 }
 
@@ -71,7 +87,7 @@ func (j Jobs) Submit(ctx context.Context, datasetVersion, configVersion string) 
 		return "", err
 	}
 	jobID := uuid.NewString()
-	_, err = j.DB.Exec(ctx,
+	_, err = j.Store.DB.Exec(ctx,
 		`INSERT INTO eval_jobs (job_id, dataset_version, config_version, case_count) VALUES ($1, $2, $3, $4)`,
 		jobID, datasetVersion, configVersion, len(d.Cases))
 	return jobID, err
@@ -79,7 +95,7 @@ func (j Jobs) Submit(ctx context.Context, datasetVersion, configVersion string) 
 
 // ReconcileJobs expands PENDING jobs into eval_tasks and finalizes COMPLETED jobs.
 func (j Jobs) ReconcileJobs(ctx context.Context) error {
-	rows, err := j.DB.Query(ctx, `SELECT job_id, dataset_version FROM eval_jobs WHERE status = 'PENDING' ORDER BY created_at LIMIT 32`)
+	rows, err := j.Store.DB.Query(ctx, `SELECT job_id, dataset_version FROM eval_jobs WHERE status = 'PENDING' ORDER BY created_at LIMIT 32`)
 	if err != nil {
 		return err
 	}
@@ -103,7 +119,7 @@ func (j Jobs) ReconcileJobs(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		err = pgx.BeginFunc(ctx, j.DB, func(tx pgx.Tx) error {
+		err = pgx.BeginFunc(ctx, j.Store.DB, func(tx pgx.Tx) error {
 			batch := &pgx.Batch{}
 			for _, c := range d.Cases {
 				batch.Queue(
@@ -121,7 +137,7 @@ func (j Jobs) ReconcileJobs(ctx context.Context) error {
 		}
 	}
 
-	_, err = j.DB.Exec(ctx, `
+	_, err = j.Store.DB.Exec(ctx, `
 		WITH totals AS (
 			SELECT r.job_id,
 			       count(*)                                        AS completed,
@@ -162,7 +178,7 @@ func writeResult(w http.ResponseWriter, body any, err error) {
 func (j Jobs) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /datasets/{version}", func(w http.ResponseWriter, r *http.Request) {
-		var d Dataset
+		var d protocol.Dataset
 		err := platform.DecodeJSON(r, &d)
 		if err == nil {
 			err = ValidateDataset(d)
@@ -177,8 +193,21 @@ func (j Jobs) Handler() http.Handler {
 		}
 		writeResult(w, d, err)
 	})
+	mux.HandleFunc("GET /datasets/{version}", func(w http.ResponseWriter, r *http.Request) {
+		d, err := j.Dataset(r.Context(), r.PathValue("version"))
+		writeResult(w, d, err)
+	})
+	mux.HandleFunc("GET /datasets/{version}/summary", func(w http.ResponseWriter, r *http.Request) {
+		version := r.PathValue("version")
+		d, err := j.Dataset(r.Context(), version)
+		writeResult(w, SummarizeDataset(version, d), err)
+	})
+	mux.HandleFunc("GET /configs/{version}", func(w http.ResponseWriter, r *http.Request) {
+		cfg, err := configcenter.Get(r.Context(), j.Etcd, r.PathValue("version"))
+		writeResult(w, cfg, err)
+	})
 	mux.HandleFunc("PUT /configs/{version}", func(w http.ResponseWriter, r *http.Request) {
-		var cfg configcenter.Config
+		var cfg protocol.ConfigEnvelope
 		err := platform.DecodeJSON(r, &cfg)
 		if err == nil {
 			err = configcenter.Put(r.Context(), j.Etcd, r.PathValue("version"), cfg)
@@ -199,7 +228,7 @@ func (j Jobs) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var data json.RawMessage
-		err := j.DB.QueryRow(r.Context(), `
+		err := j.Store.DB.QueryRow(r.Context(), `
 			SELECT to_jsonb(j) || jsonb_build_object(
 				'results', coalesce((
 					SELECT jsonb_agg(

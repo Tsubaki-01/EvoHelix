@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -12,26 +13,10 @@ const secondRingSize = 64
 
 var latencyBuckets = []float64{1, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000}
 
-// Route identifies the release cohort attached to a request or metric series.
-type Route struct {
-	Release string `json:"release_id"`
-	Version string `json:"config_version"`
-	Cohort  string `json:"cohort"`
-	Stage   int    `json:"stage"`
-}
-
-// Second is a 1-second full-traffic aggregate sent to canary-controller's fast path.
-type Second struct {
-	Route
-	Unix      int64 `json:"unix"`
-	Completed int64 `json:"completed"`
-	Failed    int64 `json:"failed"`
-}
-
 type secondSlot struct {
 	mu   sync.Mutex
 	unix int64
-	rows map[Route]*Second
+	rows map[protocol.RouteTag]*protocol.GatewaySecond
 }
 
 // Metrics tracks full pre-sampling traffic via lock-free Prometheus counters/histograms
@@ -120,7 +105,7 @@ func registerRuntimeMetrics(reg prometheus.Registerer) {
 	)
 }
 
-func (m *Metrics) Observe(route Route, unixSec, latencyMS int64, failed bool, calls, toolErrors int) {
+func (m *Metrics) Observe(route protocol.RouteTag, unixSec, latencyMS int64, failed bool, calls, toolErrors int) {
 	if m == nil {
 		return
 	}
@@ -145,14 +130,14 @@ func (m *Metrics) Observe(route Route, unixSec, latencyMS int64, failed bool, ca
 	if slot.unix != unixSec {
 		slot.unix = unixSec
 		if slot.rows == nil {
-			slot.rows = make(map[Route]*Second, 4)
+			slot.rows = make(map[protocol.RouteTag]*protocol.GatewaySecond, 4)
 		} else {
 			clear(slot.rows)
 		}
 	}
 	row := slot.rows[route]
 	if row == nil {
-		row = &Second{Route: route, Unix: unixSec}
+		row = &protocol.GatewaySecond{RouteTag: route, Unix: unixSec}
 		slot.rows[route] = row
 	}
 	row.Completed++
@@ -162,14 +147,14 @@ func (m *Metrics) Observe(route Route, unixSec, latencyMS int64, failed bool, ca
 	slot.mu.Unlock()
 }
 
-func (m *Metrics) ObserveTTFT(route Route, ttftMS int64) {
+func (m *Metrics) ObserveTTFT(route protocol.RouteTag, ttftMS int64) {
 	if m == nil {
 		return
 	}
 	m.ttftMS.WithLabelValues(route.Release, strconv.Itoa(route.Stage), route.Version, route.Cohort).Observe(float64(ttftMS))
 }
 
-func (m *Metrics) Feedback(route Route) {
+func (m *Metrics) Feedback(route protocol.RouteTag) {
 	if m == nil {
 		return
 	}
@@ -177,7 +162,7 @@ func (m *Metrics) Feedback(route Route) {
 }
 
 // Seconds returns a snapshot of completed counts for the requested Unix second.
-func (m *Metrics) Seconds(unixSec int64) []Second {
+func (m *Metrics) Seconds(unixSec int64) []protocol.GatewaySecond {
 	if m == nil {
 		return nil
 	}
@@ -187,7 +172,7 @@ func (m *Metrics) Seconds(unixSec int64) []Second {
 	if slot.unix != unixSec || len(slot.rows) == 0 {
 		return nil
 	}
-	out := make([]Second, 0, len(slot.rows))
+	out := make([]protocol.GatewaySecond, 0, len(slot.rows))
 	for _, row := range slot.rows {
 		out = append(out, *row)
 	}

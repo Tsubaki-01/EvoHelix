@@ -6,39 +6,11 @@ import (
 	"fmt"
 	"math"
 	"sort"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
 
 const DefaultMetric = "pass_rate"
-
-type Result struct {
-	ID            string
-	Passed        bool
-	JudgeRequired bool
-	JudgeScore    *float64
-	Error         string
-	Tokens        int64
-	Calls         int64
-	Errors        int64
-	Latency       int64
-}
-
-type Totals struct {
-	Cases   int64
-	Passed  int64
-	Calls   int64
-	Errors  int64
-	Tokens  int64
-	P99     int64
-	Sources map[string]int
-}
-
-type GateResult struct {
-	Status    string
-	Reason    string
-	Baseline  Totals
-	Candidate Totals
-	Checks    map[string]bool
-}
 
 func validMetric(metric string) bool {
 	switch metric {
@@ -49,30 +21,30 @@ func validMetric(metric string) bool {
 	}
 }
 
-func summarizeResults(rows []Result, expectedIDs []string) (Totals, error) {
-	var totals Totals
+func summarizeResults(rows []protocol.EvalResult, expectedIDs []string) (protocol.GateTotals, error) {
+	var totals protocol.GateTotals
 	seen := make(map[string]bool, len(rows))
 	latencies := make([]int64, 0, len(rows))
 
 	for _, r := range rows {
-		if r.Error != "" {
-			return totals, fmt.Errorf("case %s execution error: %s", r.ID, r.Error)
+		if r.ExecutionError != "" {
+			return totals, fmt.Errorf("case %s execution error: %s", r.CaseID, r.ExecutionError)
 		}
 		if r.JudgeRequired && r.JudgeScore == nil {
-			return totals, fmt.Errorf("case %s missing judge score", r.ID)
+			return totals, fmt.Errorf("case %s missing judge score", r.CaseID)
 		}
-		if seen[r.ID] {
-			return totals, fmt.Errorf("duplicate case %s", r.ID)
+		if seen[r.CaseID] {
+			return totals, fmt.Errorf("duplicate case %s", r.CaseID)
 		}
-		seen[r.ID] = true
+		seen[r.CaseID] = true
 		totals.Cases++
 		if r.Passed {
 			totals.Passed++
 		}
-		totals.Calls += r.Calls
-		totals.Errors += r.Errors
-		totals.Tokens += r.Tokens
-		latencies = append(latencies, r.Latency)
+		totals.Calls += r.ToolCallCount
+		totals.Errors += r.ToolErrorCount
+		totals.Tokens += r.TokenUsage
+		latencies = append(latencies, r.LatencyMS)
 	}
 
 	if len(rows) != len(expectedIDs) || len(rows) == 0 {
@@ -91,8 +63,8 @@ func summarizeResults(rows []Result, expectedIDs []string) (Totals, error) {
 
 // EvaluateGate checks the selected primary metric for strict improvement while
 // holding all remaining applicable metrics within release safety bounds.
-func EvaluateGate(primary string, baseline, candidate []Result, expectedIDs []string, usesTools bool) GateResult {
-	res := GateResult{Status: "GATE_PENDING", Checks: make(map[string]bool)}
+func EvaluateGate(primary string, baseline, candidate []protocol.EvalResult, expectedIDs []string, usesTools bool) protocol.GateResult {
+	res := protocol.GateResult{Status: "GATE_PENDING", Checks: make(map[string]bool)}
 	var err error
 	res.Baseline, err = summarizeResults(baseline, expectedIDs)
 	if err == nil {

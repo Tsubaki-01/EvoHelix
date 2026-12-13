@@ -12,7 +12,7 @@ import (
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -21,7 +21,7 @@ import (
 )
 
 type workItem struct {
-	request scheduler.Request
+	request protocol.InferenceRequest
 	queued  time.Time
 	ctx     context.Context
 	ack     func(error)
@@ -252,7 +252,7 @@ nextGrant:
 	return ctx.Err()
 }
 
-func validateRequest(req scheduler.Request, limits model.Limits, cost int) string {
+func validateRequest(req protocol.InferenceRequest, limits model.Limits, cost int) string {
 	switch {
 	case !req.Deadline.After(time.Now()):
 		return "model request deadline exceeded"
@@ -318,7 +318,7 @@ func (c *Consumer) executeItem(
 	retryCh chan<- retrySignal,
 ) {
 	callCtx, span := otel.Tracer("model-consumer").Start(item.ctx, "inference.attempt", trace.WithAttributes(
-		attribute.String("request", item.request.ID),
+		attribute.String("request", item.request.RequestID),
 		attribute.String("model", spec.ID),
 		attribute.String("lane", laneNames[lane]),
 		attribute.Int("reserved", cost),
@@ -331,7 +331,7 @@ func (c *Consumer) executeItem(
 	))
 	defer span.End()
 
-	reply := scheduler.Reply{Request: item.request, Error: rejectReason}
+	reply := protocol.InferenceReply{InferenceRequest: item.request, Error: rejectReason}
 	if rejectReason == "" {
 		reqCtx, cancel := context.WithDeadline(callCtx, item.request.Deadline)
 		comp, err := client.Complete(reqCtx, item.request.Input)

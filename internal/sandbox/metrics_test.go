@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,16 +50,15 @@ func TestAcquireMetrics(t *testing.T) {
 			pool := NewPool(client, cfg, client.CoreV1().RESTClient(), Config{Mode: mode, Namespace: "test"})
 			reg := prometheus.NewRegistry()
 			pool.RegisterMetrics(reg)
-			task := scheduler.Task{ID: "task"}
-			task.Case.Code = &scheduler.Code{Command: []string{"true"}, TimeoutSeconds: 2}
+			spec := protocol.SandboxExecSpec{ExecutionID: "task", Command: []string{"true"}, TimeoutSeconds: 2}
 			if mode == "warm" {
-				_, waited, conflicts, err := pool.acquireWarmPod(context.Background(), task, time.Now().Add(time.Second))
+				_, waited, conflicts, err := pool.acquireWarmPod(context.Background(), spec, time.Now().Add(time.Second))
 				if err != nil || !waited || conflicts != 1 {
 					t.Fatalf("waited=%v conflicts=%d err=%v", waited, conflicts, err)
 				}
 			}
 			// Exec fails after acquisition: the histogram must already have been recorded.
-			if _, _, err := pool.Run(context.Background(), task); err == nil {
+			if _, err := pool.Run(context.Background(), spec); err == nil {
 				t.Fatal("expected exec error")
 			}
 			if execCalls.Load() == 0 {
@@ -101,5 +100,14 @@ func TestAcquireMetrics(t *testing.T) {
 				t.Fatalf("missing metrics: %v %v %v", foundAcquire, foundConflicts, foundPods)
 			}
 		})
+	}
+}
+
+func TestLeaseTags(t *testing.T) {
+	pod := &v1.Pod{}
+	until := time.Unix(123, 456)
+	annotateLease(pod, protocol.SandboxExecSpec{ExecutionID: "job/1", LeaseTags: map[string]string{"custom": "x"}}, until)
+	if pod.Annotations[leaseTaskKey] != "job/1" || pod.Annotations[leaseUntilKey] != until.UTC().Format(time.RFC3339Nano) || pod.Annotations["custom"] != "x" {
+		t.Fatalf("annotations = %v", pod.Annotations)
 	}
 }

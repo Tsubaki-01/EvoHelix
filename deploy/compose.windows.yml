@@ -3,6 +3,8 @@ services:
     ports: !override ["28080:8080"]
   scheduler:
     ports: !override ["28081:8081"]
+  mock-agent:
+    ports: !override ["28082:8082"]
   demo-tools:
     ports: !override ["28083:8083"]
   replay-proxy:

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -47,7 +47,7 @@ func TestQueueWaitAdmissionMetrics(t *testing.T) {
 		if tc.expired {
 			deadline = time.Now().Add(-time.Second)
 		}
-		queues[tc.lane] <- &workItem{request: scheduler.Request{Input: model.Request{Model: "test", MaxTokens: tc.tokens}, Deadline: deadline}, queued: time.Now().Add(-100 * time.Millisecond), ctx: ctx, ack: func(error) { cancel() }}
+		queues[tc.lane] <- &workItem{request: protocol.InferenceRequest{Input: model.Request{Model: "test", MaxTokens: tc.tokens}, Deadline: deadline}, queued: time.Now().Add(-100 * time.Millisecond), ctx: ctx, ack: func(error) { cancel() }}
 		_ = c.scheduleModel(ctx, spec, queues, cancel)
 		cancel()
 	}

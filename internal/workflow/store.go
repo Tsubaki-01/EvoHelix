@@ -1,13 +1,12 @@
-package scheduler
+package workflow
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
@@ -28,10 +27,15 @@ const (
 		AND worker_id = $4 AND status = 'RUNNING' AND lease_expire_at > clock_timestamp()`
 )
 
+type ReplyReducer func(task Task, reply protocol.InferenceReply) (nextState json.RawMessage, failReason string)
+type FinishHook func(ctx context.Context, tx pgx.Tx, task Task, latencyMS int64) error
+type TerminalFailHook func(ctx context.Context, tx pgx.Tx, task Task, latencyMS int64, reason string) error
+
 // Store executes strong-consistency task transitions in PostgreSQL.
 type Store struct {
-	DB      *pgxpool.Pool
-	Metrics *StoreMetrics
+	DB             *pgxpool.Pool
+	Metrics        *StoreMetrics
+	OnTerminalFail TerminalFailHook
 }
 
 type StoreMetrics struct {
@@ -53,9 +57,9 @@ func (m *StoreMetrics) RegisterMetrics(reg prometheus.Registerer) {
 func scanTask(row pgx.Row) (*Task, error) {
 	var t Task
 	err := row.Scan(
-		&t.ID, &t.JobID, &t.CaseID, &t.ConfigVersion,
-		&t.Worker, &t.Attempt, &t.Step, &t.Retries,
-		&t.Case, &t.State,
+		&t.ID, &t.JobID, &t.ItemKey, &t.ConfigVersion,
+		&t.WorkerID, &t.Attempt, &t.Step, &t.Retries,
+		&t.SpecJSON, &t.StateJSON,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -90,7 +94,7 @@ func (s Store) Claim(ctx context.Context, workerID string) (*Task, error) {
 }
 
 // Advance commits a completed step and renews the 30-second task lease via Fencing Token CAS.
-func (s Store) Advance(ctx context.Context, task Task, state State) (bool, error) {
+func (s Store) Advance(ctx context.Context, task Task, state json.RawMessage) (bool, error) {
 	const query = `
 		UPDATE eval_tasks
 		SET current_step      = current_step + 1,
@@ -98,7 +102,7 @@ func (s Store) Advance(ctx context.Context, task Task, state State) (bool, error
 		    step_context_json = $5,
 		    lease_expire_at   = now() + interval '30 seconds'
 		WHERE ` + ownerGuard
-	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.Worker, state)
+	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, state)
 	if err == nil && cmd.RowsAffected() == 0 && s.Metrics != nil {
 		s.Metrics.fencingRejected.WithLabelValues("advance").Inc()
 	}
@@ -107,7 +111,7 @@ func (s Store) Advance(ctx context.Context, task Task, state State) (bool, error
 
 // Wait transitions a RUNNING task to WAITING_LLM and persists the outbox request
 // atomically in PostgreSQL so a crash before Kafka publication cannot drop the call.
-func (s Store) Wait(ctx context.Context, task Task, req Request) (bool, error) {
+func (s Store) Wait(ctx context.Context, task Task, req protocol.InferenceRequest) (bool, error) {
 	const query = `
 		UPDATE eval_tasks
 		SET status          = 'WAITING_LLM',
@@ -118,7 +122,7 @@ func (s Store) Wait(ctx context.Context, task Task, req Request) (bool, error) {
 		    published       = false,
 		    lease_expire_at = least(now() + interval '30 seconds', $7)
 		WHERE ` + ownerGuard
-	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.Worker, req.ID, req, req.Deadline)
+	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, req.RequestID, req, req.Deadline)
 	if err == nil && cmd.RowsAffected() == 0 && s.Metrics != nil {
 		s.Metrics.fencingRejected.WithLabelValues("wait").Inc()
 	}
@@ -126,7 +130,7 @@ func (s Store) Wait(ctx context.Context, task Task, req Request) (bool, error) {
 }
 
 // PendingOutbox fetches unpublished WAITING_LLM requests whose deadlines have not passed.
-func (s Store) PendingOutbox(ctx context.Context, limit int) ([]Request, error) {
+func (s Store) PendingOutbox(ctx context.Context, limit int) ([]protocol.InferenceRequest, error) {
 	rows, err := s.DB.Query(ctx, `
 		SELECT wait_request
 		FROM eval_tasks
@@ -138,9 +142,9 @@ func (s Store) PendingOutbox(ctx context.Context, limit int) ([]Request, error) 
 	}
 	defer rows.Close()
 
-	var out []Request
+	var out []protocol.InferenceRequest
 	for rows.Next() {
-		var req Request
+		var req protocol.InferenceRequest
 		if err := rows.Scan(&req); err != nil {
 			return nil, err
 		}
@@ -150,19 +154,19 @@ func (s Store) PendingOutbox(ctx context.Context, limit int) ([]Request, error) 
 }
 
 // MarkPublished acknowledges that req has been durably produced to Kafka.
-func (s Store) MarkPublished(ctx context.Context, req Request) error {
+func (s Store) MarkPublished(ctx context.Context, req protocol.InferenceRequest) error {
 	_, err := s.DB.Exec(ctx, `
 		UPDATE eval_tasks
 		SET published = true
 		WHERE task_id = $1 AND attempt_id = $2 AND current_step = $3
 		  AND wait_id = $4 AND status = 'WAITING_LLM'`,
-		req.TaskID, req.Attempt, req.Step, req.ID)
+		req.TaskID(), req.AttemptID(), req.Step(), req.RequestID)
 	return err
 }
 
 // Resume matches a reply against (task_id, attempt_id, current_step, wait_id)
 // under a row lock and hands execution to workerID. Stale/duplicate replies return (nil, nil).
-func (s Store) Resume(ctx context.Context, reply Reply, workerID string) (*Task, error) {
+func (s Store) Resume(ctx context.Context, reply protocol.InferenceReply, workerID string, reduce ReplyReducer) (*Task, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -174,7 +178,7 @@ func (s Store) Resume(ctx context.Context, reply Reply, workerID string) (*Task,
 		FROM eval_tasks t
 		WHERE task_id = $1 AND attempt_id = $2 AND current_step = $3
 		  AND wait_id = $4 AND status = 'WAITING_LLM' AND wait_deadline > clock_timestamp()
-		FOR UPDATE`, reply.TaskID, reply.Attempt, reply.Step, reply.ID))
+		FOR UPDATE`, reply.TaskID(), reply.AttemptID(), reply.Step(), reply.RequestID))
 	if err != nil || task == nil {
 		if err == nil && s.Metrics != nil {
 			s.Metrics.fencingRejected.WithLabelValues("resume").Inc()
@@ -182,33 +186,16 @@ func (s Store) Resume(ctx context.Context, reply Reply, workerID string) (*Task,
 		return nil, err
 	}
 
-	failReason := reply.Error
-	if failReason == "" {
-		if reply.Kind == "judge" {
-			var parsed struct {
-				Score *float64 `json:"score"`
-			}
-			if json.Unmarshal([]byte(reply.Output), &parsed) != nil || parsed.Score == nil || math.IsNaN(*parsed.Score) || *parsed.Score < 0 || *parsed.Score > 1 {
-				failReason = "invalid judge score"
-			} else {
-				task.State.JudgeScore = parsed.Score
-				task.State.JudgeTokens += reply.Usage.TotalTokens
-			}
-		} else {
-			task.State.Output = reply.Output
-			task.State.AgentTokens += reply.Usage.TotalTokens
-			task.State.History = append(task.State.History, model.Message{Role: "assistant", Content: reply.Output})
-		}
-	}
-
+	nextState, failReason := reduce(*task, reply)
 	if failReason != "" {
-		if err := retryLocked(ctx, tx, *task, failReason); err != nil {
+		if err := s.retryLocked(ctx, tx, *task, failReason); err != nil {
 			return nil, err
 		}
 		return nil, tx.Commit(ctx)
 	}
 
-	task.Worker = workerID
+	task.StateJSON = nextState
+	task.WorkerID = workerID
 	task.Step++
 	task.Retries = 0
 	_, err = tx.Exec(ctx, `
@@ -223,7 +210,7 @@ func (s Store) Resume(ctx context.Context, reply Reply, workerID string) (*Task,
 		    wait_request      = NULL,
 		    wait_deadline     = NULL,
 		    published         = false
-		WHERE task_id = $1`, task.ID, workerID, task.Step, task.State)
+		WHERE task_id = $1`, task.ID, workerID, task.Step, task.StateJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -233,49 +220,22 @@ func (s Store) Resume(ctx context.Context, reply Reply, workerID string) (*Task,
 	return task, nil
 }
 
-func finishLocked(ctx context.Context, tx pgx.Tx, task Task, passed, judgeRequired bool, execErr string) error {
-	status := TaskSucceeded
-	if execErr != "" {
-		status = TaskFailed
-		passed = false
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE eval_tasks
-		SET status = $2, worker_id = NULL, wait_request = NULL, wait_id = NULL, wait_deadline = NULL, lease_expire_at = NULL
-		WHERE task_id = $1`, task.ID, status); err != nil {
+func finishLocked(ctx context.Context, tx pgx.Tx, task Task, status string, onFinish FinishHook) error {
+	var latencyMS int64
+	err := tx.QueryRow(ctx, `
+        UPDATE eval_tasks
+        SET status = $2, worker_id = NULL, wait_request = NULL, wait_id = NULL, wait_deadline = NULL, lease_expire_at = NULL
+        WHERE task_id = $1
+        RETURNING greatest(0, (extract(epoch FROM clock_timestamp() - first_started) * 1000)::bigint)`,
+		task.ID, status).Scan(&latencyMS)
+	if err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO eval_results (
-			job_id, case_id, attempt_id, passed,
-			tool_call_count, tool_error_count, latency_ms, token_usage,
-			judge_required, judge_score, judge_tokens, execution_error, sources
-		)
-		SELECT job_id, case_id, attempt_id, $2,
-		       $3, $4, greatest(0, (extract(epoch FROM clock_timestamp() - first_started) * 1000)::bigint), $5,
-		       $6, $7, $8, $9, coalesce($10::jsonb, '{}'::jsonb)
-		FROM eval_tasks
-		WHERE task_id = $1
-		ON CONFLICT (job_id, case_id) DO UPDATE
-		SET attempt_id       = excluded.attempt_id,
-		    passed           = excluded.passed,
-		    tool_call_count  = excluded.tool_call_count,
-		    tool_error_count = excluded.tool_error_count,
-		    latency_ms       = excluded.latency_ms,
-		    token_usage      = excluded.token_usage,
-		    judge_required   = excluded.judge_required,
-		    judge_score      = excluded.judge_score,
-		    judge_tokens     = excluded.judge_tokens,
-		    execution_error  = excluded.execution_error,
-		    sources          = excluded.sources`,
-		task.ID, passed,
-		task.State.ToolCalls, task.State.ToolErrors, task.State.AgentTokens,
-		judgeRequired, task.State.JudgeScore, task.State.JudgeTokens, execErr, task.State.Sources)
-	return err
+	return onFinish(ctx, tx, task, latencyMS)
 }
 
-// Finish atomically marks a task terminal and upserts its unique eval_results row via CAS.
-func (s Store) Finish(ctx context.Context, task Task, passed, judgeRequired bool, execErr string) (bool, error) {
+// Finish commits the terminal transition and its result under the same owner lock.
+func (s Store) Finish(ctx context.Context, task Task, status string, onFinish FinishHook) (bool, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -283,23 +243,25 @@ func (s Store) Finish(ctx context.Context, task Task, passed, judgeRequired bool
 	defer tx.Rollback(ctx)
 
 	locked, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM eval_tasks t WHERE `+ownerGuard+` FOR UPDATE`,
-		task.ID, task.Attempt, task.Step, task.Worker))
+		task.ID, task.Attempt, task.Step, task.WorkerID))
 	if err != nil || locked == nil {
 		if err == nil && s.Metrics != nil {
 			s.Metrics.fencingRejected.WithLabelValues("finish").Inc()
 		}
 		return false, err
 	}
-	if err := finishLocked(ctx, tx, *locked, passed, judgeRequired, execErr); err != nil {
+	if err := finishLocked(ctx, tx, *locked, status, onFinish); err != nil {
 		return false, err
 	}
 	err = tx.Commit(ctx)
 	return err == nil, err
 }
 
-func retryLocked(ctx context.Context, tx pgx.Tx, task Task, reason string) error {
+func (s Store) retryLocked(ctx context.Context, tx pgx.Tx, task Task, reason string) error {
 	if task.Retries >= maxStepRetries {
-		return finishLocked(ctx, tx, task, false, task.Case.Oracle.Rubric != "", reason)
+		return finishLocked(ctx, tx, task, TaskFailed, func(ctx context.Context, tx pgx.Tx, task Task, latencyMS int64) error {
+			return s.OnTerminalFail(ctx, tx, task, latencyMS, reason)
+		})
 	}
 	_, err := tx.Exec(ctx, `
 		UPDATE eval_tasks
@@ -316,7 +278,7 @@ func retryLocked(ctx context.Context, tx pgx.Tx, task Task, reason string) error
 	return err
 }
 
-// Retry reschedules a task owned by task.Worker or transitions it to FAILED after max retries.
+// Retry reschedules a task owned by task.WorkerID or transitions it to FAILED after max retries.
 func (s Store) Retry(ctx context.Context, task Task, reason string) error {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -325,14 +287,14 @@ func (s Store) Retry(ctx context.Context, task Task, reason string) error {
 	defer tx.Rollback(ctx)
 
 	locked, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM eval_tasks t WHERE `+ownerGuard+` FOR UPDATE`,
-		task.ID, task.Attempt, task.Step, task.Worker))
+		task.ID, task.Attempt, task.Step, task.WorkerID))
 	if err != nil || locked == nil {
 		if err == nil && s.Metrics != nil {
 			s.Metrics.fencingRejected.WithLabelValues("retry").Inc()
 		}
 		return err
 	}
-	if err := retryLocked(ctx, tx, *locked, reason); err != nil {
+	if err := s.retryLocked(ctx, tx, *locked, reason); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -383,9 +345,9 @@ func (s Store) recover(ctx context.Context, deadWorker string) error {
 			var task Task
 			var status string
 			if err := row.Scan(
-				&task.ID, &task.JobID, &task.CaseID, &task.ConfigVersion,
-				&task.Worker, &task.Attempt, &task.Step, &task.Retries,
-				&task.Case, &task.State, &status,
+				&task.ID, &task.JobID, &task.ItemKey, &task.ConfigVersion,
+				&task.WorkerID, &task.Attempt, &task.Step, &task.Retries,
+				&task.SpecJSON, &task.StateJSON, &status,
 			); err != nil {
 				return err
 			}
@@ -402,7 +364,7 @@ func (s Store) recover(ctx context.Context, deadWorker string) error {
 				}
 				reason = "model reply deadline exceeded"
 			}
-			if err := retryLocked(ctx, tx, task, reason); err != nil {
+			if err := s.retryLocked(ctx, tx, task, reason); err != nil {
 				return err
 			}
 			if err := tx.Commit(ctx); err != nil {

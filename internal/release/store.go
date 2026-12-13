@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
-	"github.com/Tsubaki-01/EvoHelix/internal/gateway"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -59,7 +59,7 @@ func (s releaseStore) createReleaseWithJobs(ctx context.Context, dataset, parent
 	return releaseID, err
 }
 
-func (s releaseStore) loadJobResults(ctx context.Context, tx pgx.Tx, jobID string) ([]Result, map[string]int, error) {
+func (s releaseStore) loadJobResults(ctx context.Context, tx pgx.Tx, jobID string) ([]protocol.EvalResult, map[string]int, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT case_id, passed, execution_error, token_usage, tool_call_count, tool_error_count,
 		       latency_ms, sources, judge_required, judge_score
@@ -70,15 +70,14 @@ func (s releaseStore) loadJobResults(ctx context.Context, tx pgx.Tx, jobID strin
 	}
 	defer rows.Close()
 
-	var out []Result
+	var out []protocol.EvalResult
 	sources := make(map[string]int)
 	for rows.Next() {
-		var r Result
-		var rowSources map[string]int
-		if err := rows.Scan(&r.ID, &r.Passed, &r.Error, &r.Tokens, &r.Calls, &r.Errors, &r.Latency, &rowSources, &r.JudgeRequired, &r.JudgeScore); err != nil {
+		var r protocol.EvalResult
+		if err := rows.Scan(&r.CaseID, &r.Passed, &r.ExecutionError, &r.TokenUsage, &r.ToolCallCount, &r.ToolErrorCount, &r.LatencyMS, &r.Sources, &r.JudgeRequired, &r.JudgeScore); err != nil {
 			return nil, nil, err
 		}
-		for k, v := range rowSources {
+		for k, v := range r.Sources {
 			sources[k] += v
 		}
 		out = append(out, r)
@@ -328,7 +327,7 @@ func (s releaseStore) stageSampleCount(ctx context.Context, releaseID string, st
 	return total, err
 }
 
-func (s releaseStore) ingestGatewayReport(ctx context.Context, report gateway.Report) error {
+func (s releaseStore) ingestGatewayReport(ctx context.Context, report protocol.GatewayReport) error {
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		for _, row := range report.Rows {
 			if row.Cohort != "candidate" || row.Release == "" {

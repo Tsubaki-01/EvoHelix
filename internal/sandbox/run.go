@@ -11,25 +11,12 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 )
-
-type execResult struct {
-	CASConflicts int    `json:"cas_conflicts"`
-	ExitCode     int    `json:"exit_code"`
-	Output       string `json:"output"`
-	TimedOut     bool   `json:"timed_out"`
-	StartedMS    int64  `json:"started_unix_ms"`
-	DurationMS   int64  `json:"duration_ms"`
-	UID          string `json:"pod_uid"`
-	StartupMS    int64  `json:"startup_ms"`
-	Waited       bool   `json:"pool_wait"`
-	Mode         string `json:"mode"`
-}
 
 func (p *Pool) waitPodReady(ctx context.Context, pod *v1.Pod) error {
 	for !isPodReady(pod) {
@@ -54,7 +41,7 @@ func (p *Pool) waitPodReady(ctx context.Context, pod *v1.Pod) error {
 	return nil
 }
 
-func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, code *scheduler.Code, until time.Time) (execResult, error) {
+func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.SandboxExecSpec, until time.Time) (protocol.SandboxExecResult, error) {
 	req := p.restAPI.Post().
 		Resource("pods").
 		Name(pod.Name).
@@ -71,28 +58,29 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, code *scheduler.Code,
 	// Prefer modern WebSocket executor with automatic fallback to SPDY on older clusters.
 	wsExec, err := remotecommand.NewWebSocketExecutor(p.restCfg, http.MethodGet, req.URL().String())
 	if err != nil {
-		return execResult{}, err
+		return protocol.SandboxExecResult{}, err
 	}
 	spdyExec, err := remotecommand.NewSPDYExecutor(p.restCfg, http.MethodPost, req.URL())
 	if err != nil {
-		return execResult{}, err
+		return protocol.SandboxExecResult{}, err
 	}
 	executor, err := remotecommand.NewFallbackExecutor(wsExec, spdyExec, func(err error) bool { return err != nil })
 	if err != nil {
-		return execResult{}, err
+		return protocol.SandboxExecResult{}, err
 	}
 
 	seconds := time.Until(until).Seconds() - 0.25
 	if seconds <= 0 {
-		return execResult{}, context.DeadlineExceeded
+		return protocol.SandboxExecResult{}, context.DeadlineExceeded
 	}
 	payload, err := json.Marshal(struct {
-		Files   map[string]string `json:"files"`
-		Command []string          `json:"command"`
-		Seconds float64           `json:"seconds"`
-	}{code.Files, code.Command, seconds})
+		Files        map[string]string `json:"files"`
+		OverlayFiles map[string]string `json:"overlay_files"`
+		Command      []string          `json:"command"`
+		Seconds      float64           `json:"seconds"`
+	}{spec.Files, spec.OverlayFiles, spec.Command, seconds})
 	if err != nil {
-		return execResult{}, err
+		return protocol.SandboxExecResult{}, err
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -102,20 +90,23 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, code *scheduler.Code,
 		Stderr: &stderr,
 	})
 	if err != nil {
-		return execResult{}, fmt.Errorf("exec %s: %w: %s", pod.Name, err, stderr.String())
+		return protocol.SandboxExecResult{}, fmt.Errorf("exec %s: %w: %s", pod.Name, err, stderr.String())
 	}
-	var res execResult
-	return res, json.Unmarshal(stdout.Bytes(), &res)
+	var res protocol.SandboxExecResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		return res, err
+	}
+	res.Passed = !res.TimedOut && res.ExitCode == 0
+	return res, nil
 }
 
 // Run leases a single-use sandbox Pod, runs the code assertion, and destroys the Pod on exit.
-func (p *Pool) Run(ctx context.Context, task scheduler.Task) (bool, string, error) {
-	code := task.Case.Code
-	if code == nil || len(code.Command) == 0 {
-		return false, "", errors.New("code case requires an executable command")
+func (p *Pool) Run(ctx context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error) {
+	if len(spec.Command) == 0 {
+		return protocol.SandboxExecResult{}, errors.New("sandbox requires an executable command")
 	}
 	start := time.Now()
-	timeoutSec := code.TimeoutSeconds
+	timeoutSec := spec.TimeoutSeconds
 	if timeoutSec <= 0 {
 		timeoutSec = 10
 	}
@@ -128,14 +119,14 @@ func (p *Pool) Run(ctx context.Context, task scheduler.Task) (bool, string, erro
 	var conflicts int
 	var err error
 	if p.cfg.Mode == "cold" {
-		spec := p.buildPodSpec()
-		annotateLease(spec, task, until.Add(time.Second))
-		pod, err = p.pods.Create(stepCtx, spec, metav1.CreateOptions{})
+		cold := p.buildPodSpec()
+		annotateLease(cold, spec, until.Add(time.Second))
+		pod, err = p.pods.Create(stepCtx, cold, metav1.CreateOptions{})
 	} else {
-		pod, waited, conflicts, err = p.acquireWarmPod(stepCtx, task, until.Add(time.Second))
+		pod, waited, conflicts, err = p.acquireWarmPod(stepCtx, spec, until.Add(time.Second))
 	}
 	if err != nil {
-		return false, "", fmt.Errorf("acquire sandbox: %w", err)
+		return protocol.SandboxExecResult{}, fmt.Errorf("acquire sandbox: %w", err)
 	}
 	defer func() {
 		releaseCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -145,17 +136,17 @@ func (p *Pool) Run(ctx context.Context, task scheduler.Task) (bool, string, erro
 		}
 	}()
 
-	slog.InfoContext(ctx, "sandbox.leased", "task_id", task.ID, "attempt", task.Attempt, "pod_uid", pod.UID, "mode", p.cfg.Mode)
+	slog.InfoContext(ctx, "sandbox.leased", "task_id", spec.ExecutionID, "pod_uid", pod.UID, "mode", p.cfg.Mode)
 	if p.cfg.Mode == "cold" {
 		if err := p.waitPodReady(stepCtx, pod); err != nil {
-			return false, "", err
+			return protocol.SandboxExecResult{}, err
 		}
 	}
 
 	p.acquireMS.WithLabelValues(p.cfg.Mode, strconv.FormatBool(waited)).Observe(float64(time.Since(start).Milliseconds()))
-	res, err := p.execInPod(stepCtx, pod, code, until)
+	res, err := p.execInPod(stepCtx, pod, spec, until)
 	if err != nil {
-		return false, "", err
+		return protocol.SandboxExecResult{}, err
 	}
 	res.UID = string(pod.UID)
 	res.Mode = p.cfg.Mode
@@ -163,16 +154,12 @@ func (p *Pool) Run(ctx context.Context, task scheduler.Task) (bool, string, erro
 	res.CASConflicts = conflicts
 	res.StartupMS = res.StartedMS - start.UnixMilli()
 
-	raw, err := json.Marshal(res)
-	if err != nil {
-		return false, "", err
-	}
 	slog.InfoContext(ctx, "sandbox.result",
-		"task_id", task.ID, "pod_uid", pod.UID, "exit_code", res.ExitCode,
+		"task_id", spec.ExecutionID, "pod_uid", pod.UID, "exit_code", res.ExitCode,
 		"startup_ms", res.StartupMS, "duration_ms", res.DurationMS, "timed_out", res.TimedOut,
 	)
 	if res.TimedOut {
-		return false, string(raw), fmt.Errorf("sandbox step timed out: %s", raw)
+		return res, errors.New("sandbox step timed out")
 	}
-	return res.ExitCode == 0, string(raw), nil
+	return res, nil
 }

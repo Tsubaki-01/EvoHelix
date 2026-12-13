@@ -112,6 +112,22 @@ services:
       <<: *runtime
     ports: ["8088:8088"]
 
+  mock-agent:
+    image: evohelix/testbed:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: {COMMAND: testbed}
+    command: ["mock-agent"]
+    restart: on-failure
+    depends_on:
+      <<: *dependencies
+      demo-tools: {condition: service_started}
+      replay-proxy: {condition: service_started}
+    environment:
+      <<: *runtime
+    ports: ["8082:8082"]
+
   gateway:
     image: evohelix/gateway:local
     build:
@@ -119,9 +135,12 @@ services:
       dockerfile: deploy/Dockerfile
       args: {COMMAND: gateway}
     restart: on-failure
-    depends_on: *dependencies
+    depends_on:
+      <<: *dependencies
+      mock-agent: {condition: service_started}
     environment:
       <<: *runtime
+      UPSTREAM_URL: http://mock-agent:8082/v1/agent
       ROUTING_ENABLED: "1"
       GATEWAY_ID: gateway
       WAL_DIR: /var/evohelix/wal
@@ -136,9 +155,12 @@ services:
       dockerfile: deploy/Dockerfile
       args: {COMMAND: gateway}
     restart: on-failure
-    depends_on: *dependencies
+    depends_on:
+      <<: *dependencies
+      mock-agent: {condition: service_started}
     environment:
       <<: *runtime
+      UPSTREAM_URL: http://mock-agent:8082/v1/agent
       ROUTING_ENABLED: "1"
       GATEWAY_ID: gateway-b
       WAL_DIR: /var/evohelix/wal

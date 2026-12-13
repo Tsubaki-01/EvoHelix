@@ -14,8 +14,9 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
+	"github.com/Tsubaki-01/EvoHelix/internal/eval"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 )
 
@@ -44,10 +45,10 @@ func isTrainingSplit(input string) bool {
 }
 
 type Annotation struct {
-	CaseID        string               `json:"case_id,omitempty"`
-	Tools         []scheduler.ToolCall `json:"tools,omitempty"`
-	Oracle        scheduler.Oracle     `json:"oracle"`
-	ExampleAnswer string               `json:"example_answer,omitempty"`
+	CaseID        string              `json:"case_id,omitempty"`
+	Tools         []protocol.ToolCall `json:"tools,omitempty"`
+	Oracle        protocol.Oracle     `json:"oracle"`
+	ExampleAnswer string              `json:"example_answer,omitempty"`
 }
 
 type Plan struct {
@@ -88,7 +89,7 @@ type Report struct {
 }
 
 type Service struct {
-	Jobs            scheduler.Jobs
+	Jobs            eval.Jobs
 	ClickHouse      *storage.ClickHouse
 	Policies        *proxy.PolicyRegistry
 	SlowThresholdMS int64
@@ -115,11 +116,11 @@ func (s Service) strategy(name string) EvolutionStrategy {
 	return FewShotStrategy{}
 }
 
-func (s Service) orderToolCalls(b badcase, ann Annotation, recorded []proxy.RecordedCall) ([]scheduler.ToolCall, error) {
+func (s Service) orderToolCalls(b badcase, ann Annotation, recorded []proxy.RecordedCall) ([]protocol.ToolCall, error) {
 	expected := ann.Tools
 	if expected == nil {
 		for _, t := range b.tools {
-			expected = append(expected, scheduler.ToolCall{Name: t.Name})
+			expected = append(expected, protocol.ToolCall{Name: t.Name})
 		}
 	}
 	if len(expected) != len(recorded) {
@@ -128,7 +129,7 @@ func (s Service) orderToolCalls(b badcase, ann Annotation, recorded []proxy.Reco
 
 	policies := s.policies()
 	seq := make(map[string]int)
-	out := make([]scheduler.ToolCall, 0, len(expected))
+	out := make([]protocol.ToolCall, 0, len(expected))
 	for _, want := range expected {
 		var targetKey string
 		if len(want.Args) > 0 {
@@ -165,28 +166,28 @@ func (s Service) orderToolCalls(b badcase, ann Annotation, recorded []proxy.Reco
 			return nil, errors.New("tool arguments contain unredacted sensitive data")
 		}
 		seq[chosenKey]++
-		out = append(out, scheduler.ToolCall{Name: chosen.Tool, Args: chosen.Args})
+		out = append(out, protocol.ToolCall{Name: chosen.Tool, Args: chosen.Args})
 	}
 	return out, nil
 }
 
-func (s Service) buildCase(ctx context.Context, b badcase, ann Annotation, judgeVersion string) (scheduler.Case, string, error) {
+func (s Service) buildCase(ctx context.Context, b badcase, ann Annotation, judgeVersion string) (protocol.EvalCase, string, error) {
 	src := b.source
 	input := src.Input
 	if src.State == "object" && src.InputRef != "" {
 		raw, err := s.Jobs.Objects.Get(ctx, src.InputRef)
 		if errors.Is(err, storage.ErrNotFound) {
-			return scheduler.Case{}, "input object missing", nil
+			return protocol.EvalCase{}, "input object missing", nil
 		}
 		if err != nil {
-			return scheduler.Case{}, "", err
+			return protocol.EvalCase{}, "", err
 		}
 		input = string(raw)
 	} else if src.State != "inline" || input == "" {
-		return scheduler.Case{}, "incomplete source input", nil
+		return protocol.EvalCase{}, "incomplete source input", nil
 	}
 
-	evalCase := scheduler.Case{
+	evalCase := protocol.EvalCase{
 		ID:             src.Trace,
 		SourceTraceID:  src.Trace,
 		Input:          maskPII(input),
@@ -232,13 +233,13 @@ func (s Service) buildCase(ctx context.Context, b badcase, ann Annotation, judge
 	return evalCase, "", nil
 }
 
-func (s Service) collect(ctx context.Context, plan Plan) (scheduler.Dataset, []Example, Report, error) {
+func (s Service) collect(ctx context.Context, plan Plan) (protocol.Dataset, []Example, Report, error) {
 	window := plan.WindowSeconds
 	if window == 0 {
 		window = 3600
 	}
 	rows, err := scanBadcases(ctx, s.ClickHouse, window, s.SlowThresholdMS)
-	dataset := scheduler.Dataset{JudgeVersion: plan.Judge}
+	dataset := protocol.Dataset{JudgeVersion: plan.Judge}
 	report := Report{Leads: []Lead{}}
 	if err != nil {
 		return dataset, nil, report, err
@@ -358,7 +359,7 @@ func (s Service) Generate(ctx context.Context, plan Plan) (Report, error) {
 	if len(dataset.Cases) == 0 || len(examples) == 0 {
 		return report, errors.New("generation requires both annotated regression cases and corrected examples")
 	}
-	if err := scheduler.ValidateDataset(dataset); err != nil {
+	if err := eval.ValidateDataset(dataset); err != nil {
 		return report, err
 	}
 	if plan.Parent == "" {
@@ -377,7 +378,7 @@ func (s Service) Generate(ctx context.Context, plan Plan) (Report, error) {
 	}
 	report.Parent, report.Dataset, report.Candidate = plan.Parent, plan.Dataset, plan.Candidate
 
-	if err := s.saveImmutableJSON(ctx, scheduler.DatasetKey(plan.Dataset), dataset); err != nil {
+	if err := s.saveImmutableJSON(ctx, eval.DatasetKey(plan.Dataset), dataset); err != nil {
 		return report, err
 	}
 	proposal, err := s.strategy(plan.Strategy).Generate(ctx, parentCfg, examples)

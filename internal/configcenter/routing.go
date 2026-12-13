@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -20,25 +21,19 @@ import (
 const RouteKey = "/evohelix/config/route"
 
 // Route is the etcd-replicated canary routing pointer.
-type Route struct {
-	Generation int64  `json:"generation"`
-	Release    string `json:"release_id"`
-	Stable     string `json:"stable_version"`
-	Candidate  string `json:"candidate_version,omitempty"`
-	Ratio      int    `json:"canary_ratio"`
-}
+type Route = protocol.RouteConfig
 
 // Snapshot holds an immutable in-memory route and its resolved configs.
 type Snapshot struct {
 	Route
-	StableConfig    Config `json:"stable_config"`
-	CandidateConfig Config `json:"candidate_config,omitempty"`
-	Revision        int64  `json:"revision"`
+	StableConfig    protocol.ConfigEnvelope `json:"stable_config"`
+	CandidateConfig protocol.ConfigEnvelope `json:"candidate_config,omitempty"`
+	Revision        int64                   `json:"revision"`
 }
 
 // Choose deterministically hashes sessionID via CRC32 into [0, 99] so multi-turn
 // conversations remain pinned to one prompt/model version throughout a rollout.
-func (s Snapshot) Choose(sessionID string) (version, cohort string, cfg Config) {
+func (s Snapshot) Choose(sessionID string) (version, cohort string, cfg protocol.ConfigEnvelope) {
 	if s.Ratio > 0 && s.Candidate != "" && int(crc32.ChecksumIEEE([]byte(sessionID))%100) < s.Ratio {
 		return s.Candidate, "candidate", s.CandidateConfig
 	}
@@ -99,7 +94,7 @@ func (r *Router) loadLocalSnapshot() error {
 	return nil
 }
 
-func (r *Router) persistStableSnapshot(version string, cfg Config) error {
+func (r *Router) persistStableSnapshot(version string, cfg protocol.ConfigEnvelope) error {
 	if r.snapshotFile == "" {
 		return nil
 	}

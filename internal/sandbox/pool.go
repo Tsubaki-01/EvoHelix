@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
+	"maps"
 	"sync/atomic"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -295,18 +295,17 @@ func (p *Pool) RegisterMetrics(reg prometheus.Registerer) {
 	}
 }
 
-func annotateLease(pod *v1.Pod, task scheduler.Task, until time.Time) {
+func annotateLease(pod *v1.Pod, spec protocol.SandboxExecSpec, until time.Time) {
 	if pod.Annotations == nil {
-		pod.Annotations = make(map[string]string, 4)
+		pod.Annotations = make(map[string]string, 2+len(spec.LeaseTags))
 	}
-	pod.Annotations[leaseTaskKey] = task.ID
+	maps.Copy(pod.Annotations, spec.LeaseTags)
+	pod.Annotations[leaseTaskKey] = spec.ExecutionID
 	pod.Annotations[leaseUntilKey] = until.UTC().Format(time.RFC3339Nano)
-	pod.Annotations["evohelix.io/attempt"] = strconv.FormatInt(task.Attempt, 10)
-	pod.Annotations["evohelix.io/step"] = strconv.Itoa(task.Step)
 }
 
 // acquireWarmPod claims one ready pod via resourceVersion optimistic-concurrency CAS.
-func (p *Pool) acquireWarmPod(ctx context.Context, task scheduler.Task, until time.Time) (*v1.Pod, bool, int, error) {
+func (p *Pool) acquireWarmPod(ctx context.Context, spec protocol.SandboxExecSpec, until time.Time) (*v1.Pod, bool, int, error) {
 	waited := false
 	conflicts := 0
 	for {
@@ -319,7 +318,7 @@ func (p *Pool) acquireWarmPod(ctx context.Context, task scheduler.Task, until ti
 				continue
 			}
 			candidate := cached.DeepCopy()
-			annotateLease(candidate, task, until)
+			annotateLease(candidate, spec, until)
 			won, err := p.pods.Update(ctx, candidate, metav1.UpdateOptions{})
 			if apierrors.IsConflict(err) {
 				p.casConflicts.Add(1)

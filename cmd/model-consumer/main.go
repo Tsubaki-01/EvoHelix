@@ -31,21 +31,17 @@ func main() {
 	}
 	defer bus.Close()
 
-	totalSlots, err := platform.EnvInt("MODEL_TOTAL_SLOTS", 100)
+	slots := inference.DefaultSlotConfig()
+	slots.TotalSlots, err = platform.EnvInt("MODEL_TOTAL_SLOTS", slots.TotalSlots)
 	if err != nil {
 		log.Fatal(err)
 	}
-	onlineMax, err := platform.EnvInt("MODEL_ONLINE_MAX_SLOTS", 90)
+	slots.OnlineMaxSlots, err = platform.EnvInt("MODEL_ONLINE_MAX_SLOTS", slots.OnlineMaxSlots)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	consumer := inference.NewConsumer(bus, models, inference.SlotConfig{
-		TotalSlots:     totalSlots,
-		OnlineMaxSlots: onlineMax,
-		OnlineWeight:   9,
-		EvalWeight:     1,
-	})
+	consumer := inference.NewConsumer(bus, models, slots)
 	promReg := prometheus.NewRegistry()
 	consumer.RegisterMetrics(promReg)
 

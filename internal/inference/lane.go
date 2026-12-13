@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/bus"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -159,7 +159,7 @@ func (r *laneReader) run(ctx context.Context, out chan<- *workItem) error {
 }
 
 func (r *laneReader) enqueue(ctx context.Context, stop context.CancelCauseFunc, p *partitionState, rec *kgo.Record, out chan<- *workItem) error {
-	var req scheduler.Request
+	var req protocol.InferenceRequest
 	if err := json.Unmarshal(rec.Value, &req); err != nil {
 		return err
 	}

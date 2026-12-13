@@ -1,4 +1,4 @@
-package scheduler
+package workflow
 
 import (
 	"context"
@@ -16,9 +16,11 @@ const WorkerKeyPrefix = "/workers/"
 
 // Leader runs single-active scheduler control loops guarded by etcd leader election.
 type Leader struct {
-	Jobs
-	Publish func(context.Context) error
-	Pool    func(context.Context) error
+	Store
+	Etcd          *clientv3.Client
+	ReconcileJobs func(context.Context) error
+	Publish       func(context.Context) error
+	Pool          func(context.Context) error
 }
 
 // Run campaigns for etcd leadership and coordinates job splitting, lease recovery,

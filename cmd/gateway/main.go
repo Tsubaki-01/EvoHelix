@@ -19,7 +19,6 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/inference"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
-	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 )
 
@@ -36,15 +35,8 @@ func run() error {
 		}
 	}
 
-	policies, err := proxy.LoadPolicies(platform.Env("TOOL_POLICIES_FILE", ""))
-	if err != nil {
-		return err
-	}
-	agent := &gateway.Agent{
-		Model:     model.Client{BaseURL: platform.Env("MODEL_BASE_URL", "http://localhost:18080/v1"), HTTP: platform.Client(0)},
-		ToolBase:  platform.Env("TOOL_BASE_URL", "http://localhost:8083"),
-		ProxyBase: platform.Env("REPLAY_PROXY_URL", "http://localhost:8084"),
-		Tools:     proxy.NewToolClient(20*time.Second, policies),
+	gw := &gateway.Gateway{
+		UpstreamURL: platform.Env("UPSTREAM_URL", "http://localhost:8082/v1/agent"),
 	}
 
 	mode := platform.Env("COLLECTOR_MODE", "optimized")
@@ -68,11 +60,11 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		agent.Capture = collector.New(sink, wal, objects, collector.Options{Slow: slow, Budget: budget})
+		gw.Capture = collector.New(sink, wal, objects, collector.Options{Slow: slow, Budget: budget})
 		defer func() {
 			drainCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
-			if err := agent.Capture.Close(drainCtx); err != nil {
+			if err := gw.Capture.Close(drainCtx); err != nil {
 				slog.Warn("gateway.collector_close", "error", err)
 			}
 		}()
@@ -90,7 +82,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		agent.Queue = infBus.Online
+		gw.Queue = infBus.Online
 
 		replyCtx, stopReplies := context.WithCancel(ctx)
 		done := make(chan struct{})
@@ -128,14 +120,18 @@ func run() error {
 		}
 		defer etcd.Close()
 
-		agent.Router, err = configcenter.NewRouter(ctx, etcd, platform.Env("STABLE_SNAPSHOT", "var/stable.json"))
+		gw.Router, err = configcenter.NewRouter(ctx, etcd, platform.Env("STABLE_SNAPSHOT", "var/stable.json"))
 		if err != nil {
 			return err
 		}
-		go agent.ReportLoop(ctx, platform.Env("CONTROLLER_URL", "http://localhost:8088"), platform.Env("GATEWAY_ID", "gateway"))
 	}
 
-	return platform.ServeContext(ctx, platform.Env("LISTEN_ADDR", ":8080"), agent.Handler())
+	handler := gw.Handler()
+	if gw.Router != nil {
+		go gw.ReportLoop(ctx, platform.Env("CONTROLLER_URL", "http://localhost:8088"), platform.Env("GATEWAY_ID", "gateway"))
+	}
+
+	return platform.ServeContext(ctx, platform.Env("LISTEN_ADDR", ":8080"), handler)
 }
 
 func main() {

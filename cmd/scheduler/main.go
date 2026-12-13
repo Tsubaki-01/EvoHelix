@@ -8,12 +8,14 @@ import (
 	"net/http"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
+	"github.com/Tsubaki-01/EvoHelix/internal/eval"
 	"github.com/Tsubaki-01/EvoHelix/internal/inference"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/sandbox"
-	"github.com/Tsubaki-01/EvoHelix/internal/scheduler"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -40,7 +42,11 @@ func run() error {
 	}
 
 	// Ensure a default baseline config exists on fresh clusters.
-	if err := configcenter.Put(ctx, etcd, "stable", configcenter.Config{System: "Answer the user.", Model: "gpt4o"}); err != nil {
+	stable, err := protocol.EncodeAgentConfig("gpt4o", protocol.AgentConfigPayload{System: "Answer the user."}, nil)
+	if err != nil {
+		return err
+	}
+	if err := configcenter.Put(ctx, etcd, "stable", stable); err != nil {
 		return err
 	}
 
@@ -57,14 +63,17 @@ func run() error {
 	}
 	defer infBus.Close()
 
-	jobs := scheduler.Jobs{
-		Store:   scheduler.Store{DB: db, Metrics: scheduler.NewStoreMetrics()},
+	jobs := eval.Jobs{
+		Store:   workflow.Store{DB: db, Metrics: workflow.NewStoreMetrics(), OnTerminalFail: eval.TerminalFailHook},
 		Etcd:    etcd,
 		Objects: objects,
 	}
-	leader := scheduler.Leader{
-		Jobs:    jobs,
-		Publish: func(c context.Context) error { return infBus.PublishPending(c, jobs.Store) },
+	bridge := workflow.OutboxBridge{Store: jobs.Store, Publisher: infBus}
+	leader := workflow.Leader{
+		Store:         jobs.Store,
+		Etcd:          etcd,
+		ReconcileJobs: jobs.ReconcileJobs,
+		Publish:       bridge.PublishPending,
 	}
 
 	reg := prometheus.NewRegistry()
