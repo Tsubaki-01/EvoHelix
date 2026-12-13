@@ -11,14 +11,13 @@ import (
 )
 
 func TestReduceReply(t *testing.T) {
-	task := workflow.Task{StateJSON: json.RawMessage(`{"agent_tokens":3,"tool_calls":1}`)}
+	task := workflow.Task{StateJSON: json.RawMessage(`{"output":"answer","agent_tokens":3,"tool_calls":1,"cost_micros":44,"artifacts":{"git_diff":"patch"}}`)}
 	reply := protocol.InferenceReply{Output: "answer", Usage: model.Usage{TotalTokens: 4}}
 	reply.SetTaskMeta("t", 1, 0, "agent")
 	next, reason := ReduceReply(task, reply)
-	if reason != "" {
-		t.Fatal(reason)
+	if reason == "" || next != nil {
+		t.Fatalf("accepted agent reply: %s", next)
 	}
-	task.StateJSON = next
 	reply.SetTaskMeta("t", 1, 1, "judge")
 	reply.Output = `{"score":0}`
 	next, reason = ReduceReply(task, reply)
@@ -29,8 +28,9 @@ func TestReduceReply(t *testing.T) {
 	if err := json.Unmarshal(next, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Output != "answer" || got.AgentTokens != 7 || got.ToolCalls != 1 || got.JudgeTokens != 4 ||
-		got.JudgeScore == nil || *got.JudgeScore != 0 || len(got.History) != 1 || got.History[0].Role != "assistant" {
+	if got.Output != "answer" || got.AgentTokens != 3 || got.ToolCalls != 1 || got.JudgeTokens != 4 ||
+		got.JudgeScore == nil || *got.JudgeScore != 0 || got.Artifacts == nil || got.Artifacts.GitDiff != "patch" ||
+		got.result(task, 1, false, true, "").CostMicros != 44 {
 		t.Fatalf("state: %s", next)
 	}
 	for _, output := range []string{`{}`, `{"score":-0.1}`, `{"score":2}`, `{"score":NaN}`, "invalid"} {

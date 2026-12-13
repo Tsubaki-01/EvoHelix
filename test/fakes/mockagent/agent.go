@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -24,142 +23,111 @@ type Agent struct {
 	ProxyBase string
 }
 
-type toolRecord struct {
-	Name           string `json:"name"`
-	Status         int    `json:"status"`
-	ErrorType      string `json:"error_type,omitempty"`
-	OriginalLength int    `json:"original_length"`
-}
-
-var toolClient = platform.Client(20 * time.Second)
-
 func (a Agent) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/agent", a.serve)
+	mux.HandleFunc("POST /v1/invoke", a.serve)
 	return mux
 }
 
-func (a Agent) callTool(r *http.Request, call protocol.ToolCall, occurrence int) (int, string, error) {
-	base := a.ToolBase
-	if r.Header.Get("X-Replay-Mode") != "" {
-		base = a.ProxyBase
+// Keep execution headers local to the invocation, including calls through model.Client.
+type headerTransport struct {
+	http.RoundTripper
+	headers map[string]string
+}
+
+func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	req := r.Clone(r.Context())
+	for name, value := range t.headers {
+		req.Header.Set(name, value)
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(base, "/")+"/tools/"+call.Name, bytes.NewReader(call.Args))
+	return t.RoundTripper.RoundTrip(req)
+}
+
+func callTool(ctx context.Context, client *http.Client, base string, call protocol.ToolCall, occurrence int) (protocol.InvokeStep, string, error) {
+	start := time.Now()
+	step := protocol.InvokeStep{Kind: "tool", Tool: call.Name}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/tools/"+call.Name, bytes.NewReader(call.Args))
 	if err != nil {
-		return 0, "", err
+		return step, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	for _, key := range []string{"X-Replay-Mode", "X-Recording-Set", "X-Execution-ID"} {
-		if v := r.Header.Get(key); v != "" {
-			req.Header.Set(key, v)
-		}
-	}
-	trace := cmp.Or(r.Header.Get("X-Source-Trace"), platform.TraceID(r.Context()))
-	req.Header.Set("X-Source-Trace", trace)
-	req.Header.Set("X-Case-ID", cmp.Or(r.Header.Get("X-Case-ID"), trace))
-	req.Header.Set("X-Occurrence", cmp.Or(r.Header.Get("X-Occurrence"), strconv.Itoa(occurrence)))
-	resp, err := toolClient.Do(req)
+	req.Header.Set("X-Occurrence", strconv.Itoa(occurrence))
+	resp, err := client.Do(req)
 	if err != nil {
-		return 0, "", err
+		return step, "", err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(body), err
+	step.DurationMS = time.Since(start).Milliseconds()
+	step.Status = resp.StatusCode
+	step.ReplaySource = resp.Header.Get("X-Replay-Source")
+	if step.Status >= 400 {
+		step.Error = resp.Status
+	}
+	return step, string(body), err
 }
 
 func (a Agent) serve(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Input     string              `json:"input"`
-		Tools     []protocol.ToolCall `json:"tools"`
-		History   []model.Message     `json:"history"`
-		Messages  []model.Message     `json:"messages"`
-		Model     string              `json:"model"`
-		Stream    bool                `json:"stream"`
-		MaxTokens int                 `json:"max_tokens"`
-	}
-	if platform.DecodeJSON(r, &in) != nil || (in.Input == "" && len(in.Messages) == 0) {
-		platform.WriteError(w, 400, "input or messages required")
+	var req protocol.InvokeRequest
+	if err := platform.DecodeJSON(r, &req); err != nil {
+		platform.WriteDecodeError(w, err, "invalid invocation")
 		return
 	}
 	var payload protocol.AgentConfigPayload
-	if encoded := r.Header.Get("X-Config-Payload"); encoded != "" {
-		raw, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil || json.Unmarshal(raw, &payload) != nil {
-			platform.WriteError(w, 400, "invalid config payload")
+	if len(req.ConfigPayload) > 0 {
+		if err := json.Unmarshal(req.ConfigPayload, &payload); err != nil {
+			platform.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-	}
-	if in.Input == "" {
-		last := len(in.Messages) - 1
-		in.Input = in.Messages[last].Content
-		in.History = in.Messages[:last]
 	}
 
-	var failures int
-	records := make([]toolRecord, 0, len(in.Tools))
+	client := *cmp.Or(a.Model.HTTP, http.DefaultClient)
+	client.Transport = headerTransport{cmp.Or(client.Transport, http.DefaultTransport), req.InjectHeaders}
+	a.Model.HTTP = &client
+	if base := strings.TrimRight(req.Endpoints.LLMBaseURL, "/"); base != "" {
+		a.Model.BaseURL = strings.TrimSuffix(base, "/v1") + "/v1"
+	}
+
+	out := protocol.InvokeResponse{Status: "ok", Sources: make(map[string]int)}
+	var messages []model.Message
+	if payload.System != "" {
+		messages = append(messages, model.Message{Role: "system", Content: payload.System})
+	}
+	messages = append(messages, req.PrefixHistory...)
+	toolBase := strings.TrimRight(cmp.Or(req.Endpoints.ToolProxyURL, a.ProxyBase, a.ToolBase), "/")
 	occurrences := make(map[string]int)
-	for _, call := range in.Tools {
+	for _, call := range req.Tools {
 		key := call.Name + "\x00" + string(call.Args)
-		status, body, err := a.callTool(r, call, occurrences[key])
-		occurrences[key]++
-		rec := toolRecord{Name: call.Name, Status: status, OriginalLength: len(body)}
-		if err != nil || status >= 400 {
-			rec.ErrorType = "tool_error"
-			if errors.Is(err, context.DeadlineExceeded) {
-				rec.ErrorType = "tool_timeout"
-			}
-			if failures == 0 {
-				w.Header().Set("X-Error-Type", rec.ErrorType)
-				w.Header().Set("X-Error-Tool", call.Name)
-			}
-			failures++
-			if err != nil {
-				body = err.Error()
-			}
-		}
-		records = append(records, rec)
-		in.History = append(in.History, model.Message{Role: "user", Content: call.Name + " result: " + body})
-	}
-	w.Header().Set("X-Tool-Calls", strconv.Itoa(len(records)))
-	w.Header().Set("X-Tool-Errors", strconv.Itoa(failures))
-	if len(records) > 0 {
-		raw, _ := json.Marshal(records)
-		w.Header().Set("X-Tool-Records", base64.StdEncoding.EncodeToString(raw))
-	}
-	resp, err := a.Model.Do(r.Context(), model.Request{
-		Model:     cmp.Or(r.Header.Get("X-Config-Model"), in.Model, "gpt4o"),
-		Messages:  protocol.BuildMessages(payload, in.Input, in.History),
-		MaxTokens: cmp.Or(in.MaxTokens, payload.MaxTokens),
-		Stream:    in.Stream,
-	})
-	if err != nil {
-		code := http.StatusBadGateway
-		var modelErr *model.HTTPError
-		if errors.As(err, &modelErr) {
-			code = modelErr.Status
-		}
-		w.Header().Set("X-Error-Type", "model_error")
-		platform.WriteError(w, code, err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
-	w.WriteHeader(resp.StatusCode)
-	if !in.Stream {
-		_, _ = io.Copy(w, resp.Body)
-		return
-	}
-	ctrl := http.NewResponseController(w)
-	buf := make([]byte, 16<<10)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, err := w.Write(buf[:n]); err != nil || ctrl.Flush() != nil {
-				return
-			}
-		}
-		if readErr != nil {
+		step, body, err := callTool(r.Context(), &client, toolBase, call, occurrences[key])
+		if err != nil {
+			platform.WriteError(w, http.StatusBadGateway, err.Error())
 			return
 		}
+		occurrences[key]++
+		out.ToolCalls++
+		if step.Error != "" {
+			out.ToolErrors++
+		}
+		if step.ReplaySource != "" {
+			out.Sources[step.ReplaySource]++
+		}
+		out.Artifacts.Steps = append(out.Artifacts.Steps, step)
+		messages = append(messages, model.Message{Role: "user", Content: call.Name + " result: " + body})
 	}
+	messages = append(messages, model.Message{Role: "user", Content: req.Input})
+	out.Artifacts.Messages = messages
+	comp, err := a.Model.Complete(r.Context(), model.Request{
+		Model: cmp.Or(req.ConfigModel, "gpt4o"), Messages: messages, MaxTokens: payload.MaxTokens, Temperature: payload.Temperature,
+	})
+	if err != nil {
+		var modelErr *model.HTTPError
+		if !errors.As(err, &modelErr) || modelErr.Code != "budget_exceeded" {
+			platform.WriteError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		out.Status, out.Error = "budget_exceeded", modelErr.Message
+	} else {
+		out.Output = comp.Content
+	}
+	platform.WriteJSON(w, http.StatusOK, out)
 }

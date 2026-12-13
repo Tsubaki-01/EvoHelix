@@ -34,20 +34,22 @@ var allowed = map[string][]string{
 	"release": {"protocol", "platform", "configcenter"},
 
 	// Layer 3
-	"eval":      {"protocol", "platform", "storage", "bus", "model", "configcenter", "proxy", "workflow", "sandbox"},
+	"eval":      {"protocol", "platform", "storage", "bus", "model", "configcenter", "proxy", "workflow", "sandbox", "runner"},
 	"evolution": {"protocol", "platform", "storage", "model", "proxy", "collector", "eval"},
-	"runner":    {}, // Reserved for external agent runner.
+	"runner":    {"protocol", "platform", "model"},
 }
 
 var commandDeny = map[string][]string{
 	"cmd/gateway":            {"inference", "model", "eval", "release", "workflow", "sandbox", "proxy", "runner"},
 	"cmd/inference-proxy":    {"eval", "release", "workflow", "sandbox", "proxy", "gateway", "collector", "configcenter", "runner"},
-	"cmd/release-controller": {"evolution", "model", "proxy", "sandbox", "eval", "workflow", "gateway", "collector", "inference"},
+	"cmd/release-controller": {"evolution", "model", "proxy", "sandbox", "eval", "workflow", "gateway", "collector", "inference", "runner"},
+	"cmd/trace-ingester":     {"model", "inference", "eval", "release", "evolution", "workflow", "sandbox", "proxy", "runner"},
+	"cmd/scheduler":          {"evolution", "release", "gateway", "collector", "runner"},
 	"cmd/evolution-worker":   {"release", "workflow", "configcenter", "gateway", "sandbox", "inference"},
 }
 
 func canImport(from, path string) bool {
-	if from == "internal/evolution" || from == "cmd/evolution-worker" || from == "cmd/inference-proxy" {
+	if from == "internal/evolution" || from == "cmd/evolution-worker" || from == "cmd/inference-proxy" || from == "cmd/trace-ingester" {
 		if strings.HasPrefix(path, "github.com/jackc/pgx") || strings.HasPrefix(path, "go.etcd.io/etcd") {
 			return false
 		}

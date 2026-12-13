@@ -34,6 +34,7 @@ func run(ctx context.Context) error {
 	defer cache.Close()
 
 	svc := proxy.NewService(objects, cache, proxy.NewPGSetLocker(db), policies)
+	svc.Overlay = proxy.NewSessionOverlay(0)
 	handler := proxy.HTTPHandler(svc, platform.Env("TOOLS_URL", "http://localhost:8083"), platform.Client(30*time.Second))
 	reg := prometheus.NewRegistry()
 	svc.RegisterMetrics(reg)

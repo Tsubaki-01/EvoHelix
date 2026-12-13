@@ -3,11 +3,16 @@
 package eval
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math"
+	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,7 +20,7 @@ import (
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
-	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
+	"github.com/Tsubaki-01/EvoHelix/internal/runner"
 	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 	"github.com/jackc/pgx/v5"
 	"github.com/santhosh-tekuri/jsonschema/v5"
@@ -43,45 +48,41 @@ func decodeTask(task workflow.Task) (execution, error) {
 type stepKind int
 
 const (
-	stepPlanLLM stepKind = iota
-	stepToolCall
-	stepFinalLLM
-	stepCodeSandbox
+	stepInvokeAgent stepKind = iota
+	stepVerifySandbox
 	stepEvaluate
 )
 
-// resolveStep maps a numeric task step to its explicit state-machine stage:
-//   - 0                     -> initial planning LLM call
-//   - 1 .. len(Tools)       -> sequential replay-proxy tool calls
-//   - len(Tools) + 1        -> post-tool synthesis LLM call
-//   - len(Tools) + 2        -> optional K8s code sandbox assertion
-//   - thereafter            -> deterministic rules + optional LLM-as-a-Judge
-func resolveStep(task execution) (kind stepKind, toolIndex int) {
-	toolCount := len(task.Case.Tools)
+func resolveStep(task execution) stepKind {
 	switch {
 	case task.Step == 0:
-		return stepPlanLLM, -1
-	case task.Step <= toolCount:
-		return stepToolCall, task.Step - 1
-	case task.Step == toolCount+1:
-		return stepFinalLLM, -1
-	case task.Step == toolCount+2 && task.Case.Code != nil:
-		return stepCodeSandbox, -1
+		return stepInvokeAgent
+	case task.Step == 1 && task.Case.Code != nil && task.State.ExecutionError == "":
+		return stepVerifySandbox
 	default:
-		return stepEvaluate, -1
+		return stepEvaluate
 	}
+}
+
+func (task execution) executionID() string {
+	return fmt.Sprintf("%s/%d", task.ID, task.Attempt)
 }
 
 // Engine executes individual durable steps for an evaluation task.
 type Engine struct {
-	Store        *workflow.Store
-	Models       *model.Registry
-	Config       func(ctx context.Context, version string) (protocol.ConfigEnvelope, error)
-	ReadObject   func(ctx context.Context, key string) ([]byte, error)
-	Tools        *proxy.ToolClient
-	ProxyURL     string
-	ModelTimeout time.Duration
-	RunCode      func(ctx context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error)
+	Store             *workflow.Store
+	Models            *model.Registry
+	Config            func(ctx context.Context, version string) (protocol.ConfigEnvelope, error)
+	ReadObject        func(ctx context.Context, key string) ([]byte, error)
+	Agent             runner.TargetAgent
+	InferenceProxyURL string
+	AgentTimeout      time.Duration
+	LeaseInterval     time.Duration
+	LeaseTTL          time.Duration
+	FetchUsage        func(context.Context, string) (protocol.ExecutionUsage, error)
+	ProxyURL          string
+	ModelTimeout      time.Duration
+	RunCode           func(ctx context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error)
 }
 
 // RulesPass evaluates deterministic assertions (regex, JSON Schema, exact match)
@@ -132,84 +133,146 @@ func (e *Engine) providerFor(modelID string) string {
 	return "mock"
 }
 
-func (e *Engine) runToolStep(ctx context.Context, task execution, call protocol.ToolCall) (CaseState, error) {
-	st := task.State
-	if st.Occurrences == nil {
-		st.Occurrences = make(map[string]int)
-	}
-	if st.Sources == nil {
-		st.Sources = make(map[string]int)
-	}
-	toolClient := e.Tools
-	if toolClient == nil {
-		toolClient = proxy.NewToolClient(45*time.Second, nil)
-	}
-
-	res, err := toolClient.Call(ctx, e.ProxyURL, call.Name, call.Args, proxy.CallHeaders{
-		Mode:         "replay",
-		RecordingSet: task.Case.RecordingSetID,
-		CaseID:       task.Case.ID,
-		SourceTrace:  task.Case.SourceTraceID,
-		ExecutionID:  task.ID,
-	}, st.Occurrences, nil)
-	if res.ReplaySource == "" {
+func FetchExecutionUsage(baseURL string, client *http.Client) func(context.Context, string) (protocol.ExecutionUsage, error) {
+	base := strings.TrimRight(baseURL, "/") + "/internal/executions/"
+	return func(ctx context.Context, executionID string) (protocol.ExecutionUsage, error) {
+		var usage protocol.ExecutionUsage
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+url.PathEscape(executionID)+"/usage", nil)
 		if err != nil {
-			return st, err
+			return usage, err
 		}
-		return st, fmt.Errorf("replay proxy missing X-Replay-Source (HTTP %d): %s", res.Status, res.Body)
+		resp, err := client.Do(req)
+		if err != nil {
+			return usage, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return usage, fmt.Errorf("fetch execution usage: HTTP %d", resp.StatusCode)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&usage)
+		return usage, err
 	}
-
-	st.Sources[res.ReplaySource]++
-	st.ToolCalls++
-	if res.Status >= 400 {
-		st.ToolErrors++
-	}
-	st.History = append(st.History, model.Message{Role: "user", Content: call.Name + " result: " + res.Body})
-	return st, nil
 }
 
-func (e *Engine) enqueueModelWait(ctx context.Context, task execution, judge bool) error {
-	var reqInput model.Request
-	kind := "agent"
-	if judge {
-		oracle := task.Case.Oracle
-		if oracle.Model == "" {
-			return errors.New("judge model missing")
-		}
-		pair, err := json.Marshal(map[string]string{"answer": task.State.Output, "expected": oracle.Expected})
+func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, error) {
+	state := task.State
+	cfg, err := e.Config(ctx, task.ConfigVersion)
+	if err != nil {
+		return state, err
+	}
+	c := task.Case
+	input := c.Input
+	if c.InputRef != "" {
+		raw, err := e.ReadObject(ctx, c.InputRef)
 		if err != nil {
-			return err
+			return state, err
 		}
-		reqInput = model.Request{
-			Model: oracle.Model,
-			Messages: []model.Message{
-				{Role: "system", Content: "EVOHELIX_JUDGE: " + oracle.Rubric + "\nReturn a JSON object with a numeric score between 0 and 1."},
-				{Role: "user", Content: string(pair)},
-			},
-		}
-		kind = "judge"
+		input = string(raw)
+	}
+	id := task.executionID()
+	req := protocol.InvokeRequest{
+		ExecutionID: id, JobID: task.JobID, CaseID: c.ID, Mode: protocol.EvalModeFull,
+		Input: input, InputRef: c.InputRef, PrefixHistory: c.PrefixHistory, Tools: c.Tools,
+		ConfigVersion: task.ConfigVersion, ConfigModel: cfg.Model, ConfigPayload: cfg.Payload,
+		Endpoints: protocol.InvokeEndpoints{LLMBaseURL: e.InferenceProxyURL, ToolProxyURL: e.ProxyURL},
+		InjectHeaders: map[string]string{
+			"X-EvoHelix-Lane":         protocol.LaneEval,
+			"X-EvoHelix-Execution-ID": id,
+			"X-EvoHelix-Session-ID":   id,
+			"X-Replay-Mode":           "replay",
+			"X-Recording-Set":         c.RecordingSetID,
+			"X-Case-ID":               c.ID,
+			"X-Source-Trace":          c.SourceTraceID,
+			"X-Execution-ID":          id,
+		},
+	}
+	if len(c.PrefixHistory) > 0 {
+		req.Mode = protocol.EvalModePrefixFork
+	}
+	if c.Code != nil {
+		req.Workspace = &protocol.WorkspaceSpec{Files: c.Code.Files, ProtectedPaths: c.Code.ProtectedPaths, Profile: c.Code.Profile}
+	}
+	if c.Budget != nil {
+		req.Budget = *c.Budget
+	}
+	if req.Budget.TimeoutSeconds <= 0 {
+		req.Budget.TimeoutSeconds = int(math.Ceil(e.AgentTimeout.Seconds()))
+	}
+	if req.Budget.MaxCostMicros > 0 {
+		req.InjectHeaders["X-EvoHelix-Max-Cost-Micros"] = strconv.FormatInt(req.Budget.MaxCostMicros, 10)
+	}
+	resp, err := e.Agent.Invoke(ctx, req)
+	if err != nil {
+		return state, err
+	}
+	if resp.Status != "ok" {
+		state.ExecutionError = cmp.Or(resp.Error, resp.Status)
 	} else {
-		cfg, err := e.Config(ctx, task.ConfigVersion)
+		state.Output = resp.Output
+		state.Artifacts = &resp.Artifacts
+		state.ToolCalls = resp.ToolCalls
+		state.ToolErrors = resp.ToolErrors
+		state.Sources = resp.Sources
+	}
+	if e.FetchUsage != nil {
+		u, err := e.FetchUsage(ctx, id)
 		if err != nil {
-			return err
+			return state, err
 		}
-		payload, err := protocol.DecodeAgentConfig(cfg)
-		if err != nil {
-			return err
-		}
-		input := task.Case.Input
-		if task.Case.InputRef != "" {
-			raw, err := e.ReadObject(ctx, task.Case.InputRef)
-			if err != nil {
-				return err
-			}
-			input = string(raw)
-		}
-		reqInput = model.Request{
-			Model:     cfg.Model,
-			Messages:  protocol.BuildMessages(payload, input, task.State.History),
-			MaxTokens: payload.MaxTokens,
-		}
+		state.AgentTokens = int(u.TotalTokens)
+		state.CostMicros = u.CostMicros
+	}
+	return state, nil
+}
+
+func (e *Engine) verifySandbox(ctx context.Context, task execution) (CaseState, error) {
+	state := task.State
+	if e.RunCode == nil {
+		return state, errors.New("sandbox executor not configured")
+	}
+	code := task.Case.Code
+	files := make(map[string]string, len(code.Files))
+	maps.Copy(files, code.Files)
+	if state.Artifacts != nil {
+		maps.Copy(files, state.Artifacts.PatchFiles)
+	}
+	result, err := e.RunCode(ctx, protocol.SandboxExecSpec{
+		ExecutionID: task.executionID(),
+		Profile:     code.Profile,
+		LeaseTags: map[string]string{
+			"evohelix.io/attempt": strconv.FormatInt(task.Attempt, 10),
+			"evohelix.io/step":    strconv.Itoa(task.Step),
+		},
+		Files: files, ProtectedPaths: code.ProtectedPaths, OverlayFiles: code.OverlayFiles,
+		Command: code.Command, TimeoutSeconds: code.TimeoutSeconds,
+	})
+	if err != nil {
+		return state, err
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return state, err
+	}
+	state.CodePassed = &result.Passed
+	state.CodeOutput = string(raw)
+	return state, nil
+}
+
+func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
+	oracle := task.Case.Oracle
+	if oracle.Model == "" {
+		return errors.New("judge model missing")
+	}
+	pair, err := json.Marshal(map[string]string{"answer": task.State.Output, "expected": oracle.Expected})
+	if err != nil {
+		return err
+	}
+	reqInput := model.Request{
+		Model: oracle.Model,
+		Messages: []model.Message{
+			{Role: "system", Content: "EVOHELIX_JUDGE: " + oracle.Rubric + "\nReturn a JSON object with a numeric score between 0 and 1."},
+			{Role: "user", Content: string(pair)},
+		},
 	}
 
 	carrier := propagation.MapCarrier{}
@@ -223,8 +286,8 @@ func (e *Engine) enqueueModelWait(ctx context.Context, task execution, judge boo
 		Deadline:    time.Now().Add(e.ModelTimeout),
 		Traceparent: carrier.Get("traceparent"),
 	}
-	waitReq.SetTaskMeta(task.ID, task.Attempt, task.Step, kind)
-	_, err := e.Store.Wait(ctx, task.Task, waitReq)
+	waitReq.SetTaskMeta(task.ID, task.Attempt, task.Step, "judge")
+	_, err = e.Store.Wait(ctx, task.Task, waitReq)
 	return err
 }
 
@@ -256,49 +319,31 @@ func (e *Engine) Run(ctx context.Context, raw workflow.Task) {
 }
 
 func (e *Engine) steps(ctx context.Context, task execution) error {
+	ttl := e.LeaseTTL
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+	renew := func(c context.Context) (bool, error) {
+		return e.Store.RenewLease(c, task.Task, ttl)
+	}
 	for ctx.Err() == nil {
-		kind, toolIdx := resolveStep(task)
-		var nextState CaseState
-		var err error
-
-		switch kind {
-		case stepPlanLLM, stepFinalLLM:
-			if err = e.enqueueModelWait(ctx, task, false); err == nil {
-				return nil
-			}
-		case stepToolCall:
-			nextState, err = e.runToolStep(ctx, task, task.Case.Tools[toolIdx])
-		case stepCodeSandbox:
-			if e.RunCode == nil {
-				err = errors.New("sandbox executor not configured")
-				break
-			}
-			code := task.Case.Code
-			spec := protocol.SandboxExecSpec{
-				ExecutionID: task.ID,
-				Profile:     code.Profile,
-				LeaseTags: map[string]string{
-					"evohelix.io/attempt": strconv.FormatInt(task.Attempt, 10),
-					"evohelix.io/step":    strconv.Itoa(task.Step),
-				},
-				Files:          code.Files,
-				OverlayFiles:   code.OverlayFiles,
-				Command:        code.Command,
-				TimeoutSeconds: code.TimeoutSeconds,
-			}
-			var result protocol.SandboxExecResult
-			result, err = e.RunCode(ctx, spec)
-			if err == nil {
-				var raw []byte
-				raw, err = json.Marshal(result)
-				nextState = task.State
-				nextState.CodePassed = &result.Passed
-				nextState.CodeOutput = string(raw)
-			}
-		case stepEvaluate:
+		kind := resolveStep(task)
+		if kind == stepEvaluate {
 			return e.evaluateAndFinish(ctx, task)
 		}
-
+		var nextState CaseState
+		lost, err := runner.RunWithLease(ctx, e.LeaseInterval, renew, func(work context.Context) error {
+			var err error
+			if kind == stepInvokeAgent {
+				nextState, err = e.invokeAgent(work, task)
+			} else {
+				nextState, err = e.verifySandbox(work, task)
+			}
+			return err
+		})
+		if lost {
+			return nil
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -332,6 +377,9 @@ func (e *Engine) finish(ctx context.Context, task execution, passed, judgeRequir
 }
 
 func (e *Engine) evaluateAndFinish(ctx context.Context, task execution) error {
+	if task.State.ExecutionError != "" {
+		return e.finish(ctx, task, false, false, task.State.ExecutionError)
+	}
 	if task.State.CodePassed != nil && !*task.State.CodePassed {
 		return e.finish(ctx, task, false, false, "")
 	}
@@ -342,7 +390,7 @@ func (e *Engine) evaluateAndFinish(ctx context.Context, task execution) error {
 
 	judgeRequired := rulesOK && task.Case.Oracle.Rubric != ""
 	if judgeRequired && task.State.JudgeScore == nil {
-		if err := e.enqueueModelWait(ctx, task, true); err != nil {
+		if err := e.enqueueJudge(ctx, task); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

@@ -44,21 +44,6 @@ func TestAgentConfig(t *testing.T) {
 	if _, err := DecodeAgentConfig(ConfigEnvelope{Payload: json.RawMessage(`{`)}); err == nil {
 		t.Fatal("expected malformed payload to fail decoding")
 	}
-
-	history := []model.Message{{Role: "assistant", Content: "previous"}}
-	want := []model.Message{
-		{Role: "system", Content: "instructions"},
-		{Role: "user", Content: "example"},
-		{Role: "assistant", Content: "answer"},
-		{Role: "assistant", Content: "previous"},
-		{Role: "user", Content: "question"},
-	}
-	if msgs := BuildMessages(got, "question", history); !reflect.DeepEqual(msgs, want) {
-		t.Fatalf("messages = %v", msgs)
-	}
-	if msgs := BuildMessages(AgentConfigPayload{}, "question", nil); !reflect.DeepEqual(msgs, want[4:]) {
-		t.Fatalf("messages without configuration = %v", msgs)
-	}
 }
 
 func TestJudgeThreshold(t *testing.T) {

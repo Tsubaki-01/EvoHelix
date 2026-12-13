@@ -20,15 +20,23 @@ type ReplyConsumer func(ctx context.Context, accept func(context.Context, protoc
 // Worker pulls PENDING tasks, consumes Kafka model replies, maintains a 6s etcd
 // node lease, and drains in-flight steps cleanly on SIGTERM.
 type Worker struct {
-	Engine   *Engine
-	Registry *clientv3.Client
-	ID       string
-	Slots    int
-	Replies  ReplyConsumer
+	Engine       *Engine
+	Registry     *clientv3.Client
+	ID           string
+	Slots        int
+	Replies      ReplyConsumer
+	DrainTimeout time.Duration
 
 	slots  chan struct{}
 	active sync.WaitGroup
 	work   context.Context
+}
+
+func (w *Worker) drainTimeout() time.Duration {
+	if w.DrainTimeout <= 0 {
+		return 90 * time.Second
+	}
+	return w.DrainTimeout
 }
 
 func (w *Worker) dispatch(task *workflow.Task) {
@@ -194,7 +202,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		}
 	}
 
-	// Graceful shutdown: stop intake, drain active steps up to 20s, release remaining leases.
+	// Stop intake before draining active steps and releasing remaining leases.
 	stopIntake()
 	pollers.Wait()
 
@@ -202,7 +210,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	go func() { w.active.Wait(); close(drained) }()
 	select {
 	case <-drained:
-	case <-time.After(20 * time.Second):
+	case <-time.After(w.drainTimeout()):
 		stopWork()
 	case <-leaseLost:
 		stopWork()

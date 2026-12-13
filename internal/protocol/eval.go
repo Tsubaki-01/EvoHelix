@@ -1,6 +1,10 @@
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/model"
+)
 
 type ToolCall struct {
 	Name string          `json:"name"`
@@ -26,20 +30,23 @@ func (o Oracle) JudgeThreshold() float64 {
 type CodeSpec struct {
 	Profile        string            `json:"profile,omitempty"`
 	Files          map[string]string `json:"files"`
+	ProtectedPaths []string          `json:"protected_paths,omitempty"`
 	OverlayFiles   map[string]string `json:"overlay_files,omitempty"`
 	Command        []string          `json:"command"`
 	TimeoutSeconds int               `json:"timeout_seconds"`
 }
 
 type EvalCase struct {
-	ID             string     `json:"case_id"`
-	SourceTraceID  string     `json:"source_trace_id"`
-	Input          string     `json:"input"`
-	InputRef       string     `json:"input_ref,omitempty"`
-	RecordingSetID string     `json:"recording_set_id,omitempty"`
-	Tools          []ToolCall `json:"tools,omitempty"`
-	Oracle         Oracle     `json:"oracle"`
-	Code           *CodeSpec  `json:"code,omitempty"`
+	ID             string          `json:"case_id"`
+	SourceTraceID  string          `json:"source_trace_id"`
+	Input          string          `json:"input"`
+	InputRef       string          `json:"input_ref,omitempty"`
+	RecordingSetID string          `json:"recording_set_id,omitempty"`
+	Tools          []ToolCall      `json:"tools,omitempty"`
+	Oracle         Oracle          `json:"oracle"`
+	Code           *CodeSpec       `json:"code,omitempty"`
+	PrefixHistory  []model.Message `json:"prefix_history,omitempty"`
+	Budget         *InvokeBudget   `json:"budget,omitempty"`
 }
 
 type Dataset struct {

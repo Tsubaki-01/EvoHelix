@@ -33,12 +33,11 @@ func main() {
 		handler = mock.Handler()
 	case "mock-agent":
 		addr = platform.Env("LISTEN_ADDR", ":8082")
-		agent := mockagent.Agent{
+		handler = (mockagent.Agent{
 			Model:     model.Client{BaseURL: platform.Env("MODEL_BASE_URL", "http://localhost:18080/v1"), HTTP: platform.Client(0)},
 			ToolBase:  platform.Env("TOOL_BASE_URL", "http://localhost:8083"),
 			ProxyBase: platform.Env("REPLAY_PROXY_URL", "http://localhost:8084"),
-		}
-		handler = agent.Handler()
+		}).Handler()
 	case "demo-tools":
 		addr = platform.Env("LISTEN_ADDR", ":8083")
 		handler = demotools.Handler()

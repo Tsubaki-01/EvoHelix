@@ -43,13 +43,3 @@ func DecodeAgentConfig(env ConfigEnvelope) (AgentConfigPayload, error) {
 	err := json.Unmarshal(env.Payload, &payload)
 	return payload, err
 }
-
-func BuildMessages(payload AgentConfigPayload, input string, history []model.Message) []model.Message {
-	msgs := make([]model.Message, 0, 2+len(payload.FewShot)+len(history))
-	if payload.System != "" {
-		msgs = append(msgs, model.Message{Role: "system", Content: payload.System})
-	}
-	msgs = append(msgs, payload.FewShot...)
-	msgs = append(msgs, history...)
-	return append(msgs, model.Message{Role: "user", Content: input})
-}

@@ -1,5 +1,5 @@
 // worker dynamically claims PENDING tasks, consumes Kafka model replies,
-// executes replay-proxy and sandbox steps, and drains gracefully on SIGTERM.
+// invokes target agents, verifies code, and drains gracefully on SIGTERM.
 package main
 
 import (
@@ -14,7 +14,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
-	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
+	"github.com/Tsubaki-01/EvoHelix/internal/runner"
 	"github.com/Tsubaki-01/EvoHelix/internal/sandbox"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
@@ -47,10 +47,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	policies, err := proxy.LoadPolicies(platform.Env("TOOL_POLICIES_FILE", ""))
-	if err != nil {
-		log.Fatal(err)
-	}
 
 	slots, err := platform.EnvInt("WORKER_SLOTS", 4)
 	if err != nil || slots < 1 {
@@ -60,6 +56,15 @@ func main() {
 	if err != nil || timeout <= 0 {
 		log.Fatal("MODEL_STEP_TIMEOUT must be a positive duration")
 	}
+	agentTimeout, err := platform.EnvDuration("AGENT_STEP_TIMEOUT", 5*time.Minute)
+	if err != nil || agentTimeout <= 0 {
+		log.Fatal("AGENT_STEP_TIMEOUT must be a positive duration")
+	}
+	drainTimeout, err := platform.EnvDuration("WORKER_DRAIN_TIMEOUT", 90*time.Second)
+	if err != nil {
+		log.Fatal(err)
+	}
+	inferenceProxyURL := platform.Env("INFERENCE_PROXY_URL", "http://localhost:8089")
 
 	cache := storage.OpenRedis(storage.RedisConfigFromEnv())
 	defer cache.Close()
@@ -73,16 +78,19 @@ func main() {
 	store := &workflow.Store{DB: db, Metrics: workflow.NewStoreMetrics(), OnTerminalFail: eval.TerminalFailHook}
 	reg := prometheus.NewRegistry()
 	store.Metrics.RegisterMetrics(reg)
-	runner := &eval.Engine{
+	engine := &eval.Engine{
 		Store:  store,
 		Models: models,
 		Config: func(c context.Context, version string) (protocol.ConfigEnvelope, error) {
 			return configcenter.Get(c, etcd, version)
 		},
-		ReadObject:   objects.Get,
-		Tools:        proxy.NewToolClient(45*time.Second, policies),
-		ProxyURL:     platform.Env("REPLAY_PROXY_URL", "http://localhost:8084"),
-		ModelTimeout: timeout,
+		ReadObject:        objects.Get,
+		Agent:             runner.HTTPRunner{Endpoint: platform.Env("TARGET_AGENT_URL", "http://localhost:8082"), HTTP: platform.Client(0)},
+		InferenceProxyURL: inferenceProxyURL,
+		AgentTimeout:      agentTimeout,
+		FetchUsage:        eval.FetchExecutionUsage(inferenceProxyURL, platform.Client(10*time.Second)),
+		ProxyURL:          platform.Env("REPLAY_PROXY_URL", "http://localhost:8084"),
+		ModelTimeout:      timeout,
 	}
 
 	if platform.EnvBool("SANDBOX_ENABLED", false) {
@@ -97,7 +105,7 @@ func main() {
 		if err := pool.Start(ctx); err != nil {
 			log.Fatal(err)
 		}
-		runner.RunCode = pool.Run
+		engine.RunCode = pool.Run
 		pool.RegisterMetrics(reg)
 	}
 
@@ -112,10 +120,11 @@ func main() {
 	}
 
 	worker := eval.Worker{
-		Engine:   runner,
-		Registry: etcd,
-		Slots:    slots,
-		Replies:  infBus.EvalReplies,
+		Engine:       engine,
+		DrainTimeout: drainTimeout,
+		Registry:     etcd,
+		Slots:        slots,
+		Replies:      infBus.EvalReplies,
 	}
 	if err := worker.Run(ctx); err != nil {
 		log.Fatal(err)
