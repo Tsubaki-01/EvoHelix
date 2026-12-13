@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -56,6 +57,14 @@ type Gateway struct {
 	Queue       func(ctx context.Context, sessionID string, req model.Request) (model.Completion, error)
 }
 
+// Ready accepts either a live route or the local stable snapshot during etcd outages.
+func (g *Gateway) Ready(context.Context) error {
+	if g.Router != nil && g.Router.Current() == nil {
+		return errors.New("route snapshot unavailable")
+	}
+	return nil
+}
+
 func (g *Gateway) Handler() http.Handler {
 	if g.Registry == nil {
 		g.Registry = prometheus.NewRegistry()
@@ -99,10 +108,10 @@ func (g *Gateway) resolveRoute(w http.ResponseWriter, meta requestMeta) (protoco
 
 func (g *Gateway) serveAgent(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	raw, err := io.ReadAll(r.Body)
+	raw, err := platform.ReadBodyLimit(w, r, platform.DefaultMaxBodyBytes)
 	var in requestMeta
 	if err != nil || json.Unmarshal(raw, &in) != nil {
-		platform.WriteError(w, http.StatusBadRequest, "invalid agent request")
+		platform.WriteDecodeError(w, err, "invalid agent request")
 		return
 	}
 	if in.SessionID == "" {
@@ -265,7 +274,7 @@ func (g *Gateway) serveFeedback(w http.ResponseWriter, r *http.Request) {
 		SessionID string `json:"session_id"`
 	}
 	if err := platform.DecodeJSON(r, &in); err != nil || strings.TrimSpace(in.TraceID) == "" {
-		platform.WriteError(w, http.StatusBadRequest, "source trace_id required")
+		platform.WriteDecodeError(w, err, "source trace_id required")
 		return
 	}
 	g.Metrics.Feedback(in.RouteTag)

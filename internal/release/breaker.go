@@ -6,16 +6,16 @@ import (
 )
 
 const (
-	fastWindowSeconds   = 3
-	fastMinSamplesPerS  = 50
-	slowErrorFloor      = 0.05 // 5% candidate error rate floor for slow-window tripping.
-	slowWindowDuration  = 30 * time.Second
+	fastWindowSeconds  = 3
+	fastMinSamplesPerS = 50
+	slowErrorFloor     = 0.05 // 5% candidate error rate floor for slow-window tripping.
+	slowWindowDuration = 30 * time.Second
 )
 
 // shouldTripFast checks whether all participating gateways reported 3 consecutive
 // complete 1-second buckets with >= 50 samples and > 20% error rate.
-func (c Controller) shouldTripFast(ctx context.Context, rel Release, now time.Time) (bool, error) {
-	return c.store().hasConsecutiveFatalBuckets(ctx, rel.ID, rel.Ratio, now.Unix()-fastWindowSeconds, rel.Participants)
+func (c Controller) shouldTripFast(ctx context.Context, rel Release, participants []string, now time.Time) (bool, error) {
+	return c.store().hasConsecutiveFatalBuckets(ctx, rel.ID, rel.Ratio, now.Unix()-fastWindowSeconds, participants)
 }
 
 // isSlowRegression checks the 30-second Prometheus sliding window for sustained

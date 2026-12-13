@@ -126,7 +126,7 @@ func (s releaseStore) getRelease(ctx context.Context, id string) (Release, error
 // checkConvergence verifies whether every participating gateway has installed
 // rel.Generation's etcd revision. Once all gateways confirm, CANARY starts its
 // observation clock, and ACTIVATING/ROLLING_BACK transition to ACTIVE/ROLLED_BACK.
-func (s releaseStore) checkConvergence(ctx context.Context, rel *Release) (appliedAt time.Time, err error) {
+func (s releaseStore) checkConvergence(ctx context.Context, rel *Release, participants []string) (appliedAt time.Time, err error) {
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var targetRev int64
 		if err := tx.QueryRow(ctx,
@@ -141,12 +141,12 @@ func (s releaseStore) checkConvergence(ctx context.Context, rel *Release) (appli
 			SELECT count(instance), max(changed_at)
 			FROM gateway_current_route
 			WHERE revision = $1 AND instance = ANY($2)`,
-			targetRev, rel.Participants).Scan(&confirmedCount, &maxChangedAt); err != nil {
+			targetRev, participants).Scan(&confirmedCount, &maxChangedAt); err != nil {
 			return err
 		}
 
 		var readyAt *time.Time
-		if confirmedCount > 0 && confirmedCount == len(rel.Participants) && maxChangedAt != nil {
+		if confirmedCount > 0 && confirmedCount == len(participants) && maxChangedAt != nil {
 			t := appliedAt
 			if maxChangedAt.After(t) {
 				t = *maxChangedAt
@@ -167,9 +167,9 @@ func (s releaseStore) checkConvergence(ctx context.Context, rel *Release) (appli
 
 		if _, err := tx.Exec(ctx, `
 			UPDATE config_releases
-			SET started_at = $2, status = $3, gateway_instances = coalesce(gateway_instances, $4)
+			SET started_at = $2, status = $3, gateway_instances = $4
 			WHERE generation = $1 AND status IN ('CANARY', 'ACTIVATING', 'ROLLING_BACK')`,
-			rel.Generation, readyAt, nextStatus, rel.Participants); err != nil {
+			rel.Generation, readyAt, nextStatus, participants); err != nil {
 			return err
 		}
 		rel.Status = nextStatus
@@ -191,7 +191,7 @@ func (s releaseStore) recordDecision(
 	rollback bool,
 	reason string,
 	obs Observation,
-	defaultInstances []string,
+	participants []string,
 ) error {
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, routeOwnershipLockID); err != nil {
@@ -222,10 +222,10 @@ func (s releaseStore) recordDecision(
 			if err := tx.QueryRow(ctx, `
 				SELECT EXISTS(
 					SELECT 1
-					FROM unnest(coalesce($1::text[], $2::text[])) AS participant
+					FROM unnest($1::text[]) AS participant
 					LEFT JOIN gateway_current_route g ON g.instance = participant
-					WHERE g.revision IS DISTINCT FROM $3 OR g.changed_at > $4
-				)`, rel.Participants, defaultInstances, rel.Revision, rel.Started).Scan(&drifted); err != nil || drifted {
+					WHERE g.revision IS DISTINCT FROM $2 OR g.changed_at > $3
+				)`, participants, rel.Revision, rel.Started).Scan(&drifted); err != nil || drifted {
 				return err
 			}
 		}
@@ -263,11 +263,11 @@ func (s releaseStore) recordDecision(
 			    started_at       = NULL,
 			    slow_hits        = 0,
 			    checked_at       = NULL,
-			    gateway_instances = coalesce(gateway_instances, $9)
+			    gateway_instances = $9
 			WHERE release_id = $1 AND status = $6 AND generation = $7 AND canary_ratio = $8
 			  AND ($10 OR slow_hits = 0)`,
 			rel.ID, nextStatus, nextRatio, route.Generation, rollbackReason,
-			rel.Status, rel.Generation, rel.Ratio, defaultInstances, rollback)
+			rel.Status, rel.Generation, rel.Ratio, participants, rollback)
 		if err != nil || cmd.RowsAffected() == 0 {
 			return err
 		}

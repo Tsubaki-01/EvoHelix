@@ -20,12 +20,17 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 func run() error {
 	ctx, cancel := platform.Signal()
 	defer cancel()
+	gatewayID := platform.Env("GATEWAY_ID", "")
+	if gatewayID == "" {
+		gatewayID = uuid.NewString()
+	}
 
 	var budget int64
 	if raw := platform.Env("COLLECTOR_BUDGET_BYTES", ""); raw != "" {
@@ -83,7 +88,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		infBus.SetGatewayID(platform.Env("GATEWAY_ID", ""))
+		infBus.SetGatewayID(gatewayID)
 		gw.Registry = prometheus.NewRegistry()
 		infBus.RegisterMetrics(gw.Registry)
 		gw.Queue = infBus.Online
@@ -128,14 +133,22 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		registrationDone := make(chan error, 1)
+		go func() { registrationDone <- configcenter.RegisterGateway(ctx, etcd, gatewayID, 6) }()
+		defer func() {
+			cancel()
+			if err := <-registrationDone; err != nil {
+				slog.Warn("gateway.revoke_failed", "gateway", gatewayID, "error", err)
+			}
+		}()
 	}
 
 	handler := gw.Handler()
 	if gw.Router != nil {
-		go gw.ReportLoop(ctx, platform.Env("CONTROLLER_URL", "http://localhost:8088"), platform.Env("GATEWAY_ID", "gateway"))
+		go gw.ReportLoop(ctx, platform.Env("CONTROLLER_URL", "http://localhost:8088"), gatewayID)
 	}
 
-	return platform.ServeContext(ctx, platform.Env("LISTEN_ADDR", ":8080"), handler)
+	return platform.ServeContextWithReady(ctx, platform.Env("LISTEN_ADDR", ":8080"), handler, gw.Ready)
 }
 
 func main() {

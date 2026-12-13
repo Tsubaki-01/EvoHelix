@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -41,14 +42,21 @@ func TestInstances(t *testing.T) {
 	}
 }
 
+type testRow func([]uint32, ...string)
+
 // Serve release queries over an in-memory PostgreSQL connection.
-func releasePool(t *testing.T, samples int, cleanupSQL chan<- string) *pgxpool.Pool {
+func queryPool(t *testing.T, handle func(string, testRow) string) *pgxpool.Pool {
 	t.Helper()
 	cfg, err := pgxpool.ParseConfig("postgres://test@localhost/test?sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	cfg.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
+		conn.TypeMap().RegisterDefaultPgType(protocol.RouteConfig{}, "jsonb")
+		conn.TypeMap().RegisterDefaultPgType(Observation{}, "jsonb")
+		return nil
+	}
 	cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		go func() {
@@ -71,7 +79,6 @@ func releasePool(t *testing.T, samples int, cleanupSQL chan<- string) *pgxpool.P
 				b.Send(&pgproto3.RowDescription{Fields: fields})
 				b.Send(&pgproto3.DataRow{Values: data})
 			}
-			started := time.Now().UTC().Add(-5 * time.Second).Format("2006-01-02 15:04:05+00")
 			for {
 				b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 				if err := b.Flush(); err != nil {
@@ -85,25 +92,7 @@ func releasePool(t *testing.T, samples int, cleanupSQL chan<- string) *pgxpool.P
 				if !ok {
 					return
 				}
-				q := strings.TrimSpace(query.String)
-				tag := "SELECT 1"
-				switch {
-				case strings.HasPrefix(q, "DELETE FROM gateway_seconds"):
-					cleanupSQL <- q
-					tag = "DELETE 2"
-				case strings.HasPrefix(q, "SELECT applied_at"):
-					row([]uint32{pgtype.TimestamptzOID, pgtype.Int8OID}, started, "1")
-				case strings.HasPrefix(q, "SELECT count(instance)"):
-					row([]uint32{pgtype.Int8OID, pgtype.TimestamptzOID}, "1", started)
-				case strings.HasPrefix(q, "SELECT count(*) = 3"):
-					row([]uint32{pgtype.BoolOID}, "f")
-				case strings.HasPrefix(q, "SELECT coalesce(sum(completed)"):
-					row([]uint32{pgtype.Int8OID}, strconv.Itoa(samples))
-				case strings.HasPrefix(q, "UPDATE"):
-					tag = "UPDATE 1"
-				default:
-					tag = strings.ToUpper(q)
-				}
+				tag := handle(strings.TrimSpace(query.String), row)
 				b.Send(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
 			}
 		}()
@@ -115,6 +104,30 @@ func releasePool(t *testing.T, samples int, cleanupSQL chan<- string) *pgxpool.P
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func releasePool(t *testing.T, samples int, cleanupSQL chan<- string) *pgxpool.Pool {
+	started := time.Now().UTC().Add(-5 * time.Second).Format("2006-01-02 15:04:05+00")
+	return queryPool(t, func(q string, row testRow) string {
+		switch {
+		case strings.HasPrefix(q, "DELETE FROM gateway_seconds"):
+			cleanupSQL <- q
+			return "DELETE 2"
+		case strings.HasPrefix(q, "SELECT applied_at"):
+			row([]uint32{pgtype.TimestamptzOID, pgtype.Int8OID}, started, "1")
+		case strings.HasPrefix(q, "SELECT count(instance)"):
+			row([]uint32{pgtype.Int8OID, pgtype.TimestamptzOID}, "1", started)
+		case strings.HasPrefix(q, "SELECT count(*) = 3"):
+			row([]uint32{pgtype.BoolOID}, "f")
+		case strings.HasPrefix(q, "SELECT coalesce(sum(completed)"):
+			row([]uint32{pgtype.Int8OID}, strconv.Itoa(samples))
+		case strings.HasPrefix(q, "UPDATE"):
+			return "UPDATE 1"
+		default:
+			return strings.ToUpper(q)
+		}
+		return "SELECT 1"
+	})
 }
 
 func TestCleanupGatewaySeconds(t *testing.T) {
@@ -157,7 +170,7 @@ func TestPromotionWindowAndSamples(t *testing.T) {
 				io.WriteString(w, `{"status":"success","data":{"result":[]}}`)
 			}))
 			defer prom.Close()
-			c := Controller{DB: releasePool(t, tc.samples, nil), Prom: Prom{URL: prom.URL, Client: prom.Client()}}
+			c := Controller{DB: releasePool(t, tc.samples, nil), Instances: []string{"gateway"}, Prom: Prom{URL: prom.URL, Client: prom.Client()}}
 			rev := int64(1)
 			rel := Release{ID: "r", Revision: &rev, Status: "CANARY", Ratio: 5, Participants: []string{"gateway"}, Options: Defaults()}
 			rel.Options.ObserveSeconds = tc.seconds

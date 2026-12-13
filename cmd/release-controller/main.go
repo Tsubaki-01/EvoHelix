@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/release"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -33,6 +34,7 @@ func run() error {
 	}
 	defer etcd.Close()
 
+	group, ctx := errgroup.WithContext(root)
 	ctrl := release.Controller{
 		DB:   db,
 		Etcd: etcd,
@@ -45,10 +47,10 @@ func run() error {
 			Client: platform.Client(3 * time.Second),
 		},
 		Instances: release.Instances(platform.Env("GATEWAY_INSTANCES", "gateway")),
+		Discovery: configcenter.NewGatewayWatcher(ctx, etcd),
 	}
 	mux := http.NewServeMux()
 	ctrl.Handle(mux)
-	group, ctx := errgroup.WithContext(root)
 	group.Go(func() error {
 		return platform.RunLeader(ctx, etcd, "/evohelix/release/leader", 6, func(active context.Context) {
 			var wg sync.WaitGroup
@@ -69,7 +71,7 @@ func run() error {
 		})
 	})
 	group.Go(func() error {
-		return platform.ServeContext(ctx, platform.Env("LISTEN_ADDR", ":8088"), mux)
+		return platform.ServeContextWithReady(ctx, platform.Env("LISTEN_ADDR", ":8088"), mux, db.Ping)
 	})
 	return group.Wait()
 }

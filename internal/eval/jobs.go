@@ -164,7 +164,9 @@ func (j Jobs) ReconcileJobs(ctx context.Context) error {
 func writeResult(w http.ResponseWriter, body any, err error) {
 	if err != nil {
 		code := http.StatusBadRequest
-		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, storage.ErrNotFound) {
+		if errors.Is(err, platform.ErrBodyTooLarge) {
+			code = http.StatusRequestEntityTooLarge
+		} else if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, storage.ErrNotFound) {
 			code = http.StatusNotFound
 		} else if errors.Is(err, storage.ErrExists) {
 			code = http.StatusConflict
@@ -179,7 +181,7 @@ func (j Jobs) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /datasets/{version}", func(w http.ResponseWriter, r *http.Request) {
 		var d protocol.Dataset
-		err := platform.DecodeJSON(r, &d)
+		err := platform.DecodeJSONLimit(r, &d, platform.LargeMaxBodyBytes)
 		if err == nil {
 			err = ValidateDataset(d)
 		}

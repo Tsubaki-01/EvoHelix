@@ -46,6 +46,16 @@ type Controller struct {
 	Datasets  DatasetClient
 	Prom      Prom
 	Instances []string
+	Discovery interface{ Active() []string }
+}
+
+func (c Controller) activeParticipants() []string {
+	if c.Discovery != nil {
+		if active := c.Discovery.Active(); len(active) > 0 {
+			return active
+		}
+	}
+	return c.Instances
 }
 
 func (c Controller) store() releaseStore { return releaseStore{db: c.DB} }
@@ -105,7 +115,11 @@ func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metr
 	if parentCfg.Model != candCfg.Model {
 		return "", errors.New("paired regression requires the same model")
 	}
-	return c.store().createReleaseWithJobs(ctx, dataset, parent, candidate, metric, summary.CaseCount, opts, c.Instances)
+	instances := c.Instances
+	if c.Discovery != nil {
+		instances = nil // The first routing decision will observe the live membership.
+	}
+	return c.store().createReleaseWithJobs(ctx, dataset, parent, candidate, metric, summary.CaseCount, opts, instances)
 }
 
 // CheckGates scores one GATE_PENDING release whose baseline and candidate jobs are COMPLETED.
@@ -183,24 +197,23 @@ func (c Controller) decide(ctx context.Context, rel Release, rollback bool, reas
 	if err != nil {
 		return err
 	}
-	return c.store().recordDecision(ctx, rel, cur.Stable, rollback, reason, obs, c.Instances)
+	return c.store().recordDecision(ctx, rel, cur.Stable, rollback, reason, obs, c.activeParticipants())
 }
 
 func (c Controller) evaluateStage(ctx context.Context, rel Release, manualApprove bool) error {
 	if rel.Revision == nil {
 		return nil
 	}
-	if len(rel.Participants) == 0 {
-		rel.Participants = c.Instances
-	}
-	appliedAt, err := c.store().checkConvergence(ctx, &rel)
+	// Keep the same quorum for all observations in this tick. The decision rechecks live membership.
+	participants := c.activeParticipants()
+	appliedAt, err := c.store().checkConvergence(ctx, &rel, participants)
 	if err != nil || rel.Status != "CANARY" {
 		return err
 	}
 
 	now := time.Now()
 	// 1. Fast path: 3 consecutive complete 1s buckets with >=50 samples and >20% errors.
-	if trip, err := c.shouldTripFast(ctx, rel, now); err != nil {
+	if trip, err := c.shouldTripFast(ctx, rel, participants, now); err != nil {
 		return err
 	} else if trip {
 		return c.decide(ctx, rel, true, "three complete fatal error buckets", Observation{})
@@ -233,7 +246,7 @@ func (c Controller) evaluateStage(ctx context.Context, rel Release, manualApprov
 	if rel.Options.ManualAt == nextStage(rel.Ratio) && !manualApprove {
 		return nil
 	}
-	samples, err := c.store().stageSampleCount(ctx, rel.ID, rel.Ratio, rel.Participants, rel.Started.Unix())
+	samples, err := c.store().stageSampleCount(ctx, rel.ID, rel.Ratio, participants, rel.Started.Unix())
 	if err != nil || samples < int64(rel.Options.MinSamples) {
 		return err
 	}
@@ -270,7 +283,7 @@ func (c Controller) Tick(ctx context.Context) error {
 func (c Controller) Handle(mux *http.ServeMux) {
 	reply := func(w http.ResponseWriter, data any, err error) {
 		if err != nil {
-			platform.WriteError(w, http.StatusBadRequest, err.Error())
+			platform.WriteDecodeError(w, err, err.Error())
 			return
 		}
 		platform.WriteJSON(w, http.StatusOK, data)
@@ -348,6 +361,7 @@ func (c Controller) Handle(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = fmt.Fprintf(w, "# HELP evohelix_release_active_gateways Gateways participating in the current release quorum.\n# TYPE evohelix_release_active_gateways gauge\nevohelix_release_active_gateways %d\n", len(c.activeParticipants()))
 		_, _ = fmt.Fprintf(w, "# HELP evohelix_canary_ratio Active canary traffic percentage.\n# TYPE evohelix_canary_ratio gauge\nevohelix_canary_ratio{release=%q,stable=%q,candidate=%q} %d\n",
 			route.Release, route.Stable, route.Candidate, route.Ratio)
 	})

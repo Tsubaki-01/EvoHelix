@@ -4,12 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
+
+const (
+	DefaultMaxBodyBytes int64 = 4 << 20
+	LargeMaxBodyBytes   int64 = 32 << 20
+)
+
+var ErrBodyTooLarge = errors.New("request body too large")
 
 // Handler wraps an HTTP handler with W3C OpenTelemetry trace propagation and
 // X-Trace-ID response headers. Request logs emit at DEBUG level to avoid
@@ -48,22 +56,59 @@ func Serve(addr string, h http.Handler) error {
 
 // ServeContext runs an HTTP server until ctx is cancelled, then drains in-flight requests.
 func ServeContext(ctx context.Context, addr string, h http.Handler) error {
+	return ServeContextWithReady(ctx, addr, h, nil)
+}
+
+// WithProbes keeps liveness independent of dependencies and shutdown readiness.
+func WithProbes(ctx context.Context, h http.Handler, readyCheck func(context.Context) error) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/", h)
+	ok := func(w http.ResponseWriter, _ *http.Request) {
+		WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
+	mux.HandleFunc("GET /healthz", ok)
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		if ctx.Err() == nil && readyCheck != nil {
+			checkCtx, cancel := context.WithTimeout(ctx, time.Second)
+			err = readyCheck(checkCtx)
+			cancel()
+		}
+		switch {
+		case ctx.Err() != nil:
+			WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "draining"})
+		case err != nil:
+			WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "error": err.Error()})
+		default:
+			ok(w, r)
+		}
+	})
+	return mux
+}
+
+// ServeContextWithReady advertises draining before closing the HTTP listener.
+func ServeContextWithReady(ctx context.Context, addr string, h http.Handler, readyCheck func(context.Context) error) error {
+	delay, err := EnvDuration("SHUTDOWN_DRAIN_DELAY", 0)
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           Handler(h),
+		Handler:           Handler(WithProbes(ctx, h, readyCheck)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	done := make(chan struct{})
-	go func() {
+	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
-		<-ctx.Done()
+		time.Sleep(delay)
 		drain, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(drain); err != nil {
 			_ = srv.Close()
 		}
-	}()
-	err := srv.ListenAndServe()
+	})
+	defer stop()
+	err = srv.ListenAndServe()
 	if errors.Is(err, http.ErrServerClosed) {
 		<-done
 		return nil
@@ -73,7 +118,35 @@ func ServeContext(ctx context.Context, addr string, h http.Handler) error {
 
 // DecodeJSON decodes a single JSON value from r.Body into dst.
 func DecodeJSON(r *http.Request, dst any) error {
-	return json.NewDecoder(r.Body).Decode(dst)
+	return DecodeJSONLimit(r, dst, DefaultMaxBodyBytes)
+}
+
+func DecodeJSONLimit(r *http.Request, dst any, maxBytes int64) error {
+	raw, err := ReadBodyLimit(nil, r, maxBytes)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func ReadBodyLimit(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
+	if r.ContentLength > maxBytes {
+		return nil, ErrBodyTooLarge
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, ErrBodyTooLarge
+	}
+	return raw, err
+}
+
+func WriteDecodeError(w http.ResponseWriter, err error, fallbackMsg string) {
+	if errors.Is(err, ErrBodyTooLarge) {
+		WriteError(w, http.StatusRequestEntityTooLarge, ErrBodyTooLarge.Error())
+		return
+	}
+	WriteError(w, http.StatusBadRequest, fallbackMsg)
 }
 
 // WriteJSON encodes v as JSON with the given HTTP status code.
