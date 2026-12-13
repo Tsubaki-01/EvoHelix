@@ -75,6 +75,23 @@ services:
     <<: *scheduler
     ports: []
 
+  inference-proxy:
+    image: evohelix/inference-proxy:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args: {COMMAND: inference-proxy}
+    restart: on-failure
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      redis: {condition: service_started}
+      mock-llm: {condition: service_started}
+    environment:
+      KAFKA_BROKERS: kafka:9092
+      REDIS_ADDR: redis:6379
+      MODEL_BASE_URL: http://mock-llm:8080/v1
+    ports: ["8089:8089"]
+
   worker:
     image: evohelix/worker:local
     build:
@@ -85,8 +102,11 @@ services:
     depends_on: *dependencies
     environment:
       <<: *runtime
+      TARGET_AGENT_URL: http://mock-agent:8082
+      INFERENCE_PROXY_URL: http://inference-proxy:8089
+      WORKER_DRAIN_TIMEOUT: "90s"
     deploy: {replicas: 2}
-    stop_grace_period: 40s
+    stop_grace_period: 120s
 
   model-consumer:
     image: evohelix/model-consumer:local
@@ -110,31 +130,37 @@ services:
     restart: on-failure
     depends_on:
       postgres-init: {condition: service_completed_successfully}
+      minio-init: {condition: service_completed_successfully}
       etcd: {condition: service_started}
       prometheus: {condition: service_started}
     environment:
       PG_URL: postgres://evohelix:evohelix@postgres:5432/evohelix?sslmode=disable
       ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDR: minio:9000
       PROMETHEUS_URL: http://prometheus:9090
       SCHEDULER_URL: http://scheduler:8081
       GATEWAY_INSTANCES: gateway,gateway-b
     ports: ["8088:8088"]
 
-  evolution-worker:
-    image: evohelix/evolution-worker:local
+  benchmark-service:
+    image: evohelix/benchmark-service:local
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-      args: {COMMAND: evolution-worker}
+      args: {COMMAND: benchmark-service}
     restart: on-failure
     depends_on:
       clickhouse-init: {condition: service_completed_successfully}
       minio-init: {condition: service_completed_successfully}
-      mock-llm: {condition: service_started}
+      kafka-init: {condition: service_completed_successfully}
+      inference-proxy: {condition: service_started}
+      scheduler: {condition: service_started}
     environment:
       CK_URL: http://clickhouse:8123
       MINIO_ADDR: minio:9000
-      MODEL_BASE_URL: http://mock-llm:8080/v1
+      KAFKA_BROKERS: kafka:9092
+      INFERENCE_PROXY_URL: http://inference-proxy:8089
+      BENCHMARK_SERVICE_URL: http://benchmark-service:8086
       SCHEDULER_URL: http://scheduler:8081
       RELEASE_CONTROLLER_URL: http://release-controller:8088
     ports: ["8086:8086"]
@@ -193,7 +219,7 @@ services:
       WAL_DIR: /tmp/evohelix/wal
       STABLE_SNAPSHOT: /tmp/evohelix/stable.json
     volumes: [gateway-b-data:/tmp/evohelix]
-    ports: ["8089:8080"]
+    ports: ["8090:8080"]
 
   kafka-exporter:
     image: danielqsj/kafka-exporter:v1.8.0

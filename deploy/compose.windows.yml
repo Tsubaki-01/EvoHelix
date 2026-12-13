@@ -9,11 +9,13 @@ services:
     ports: !override ["28083:8083"]
   replay-proxy:
     ports: !override ["28084:8084"]
-  evolution-worker:
+  benchmark-service:
     ports: !override ["28086:8086"]
   model-consumer:
     ports: !override ["28087:8087"]
   release-controller:
     ports: !override ["28088:8088"]
+  inference-proxy:
+    ports: !override ["28089:8089"]
   gateway-b:
-    ports: !override ["28089:8080"]
+    ports: !override ["28090:8080"]

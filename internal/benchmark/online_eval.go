@@ -1,4 +1,4 @@
-// Package benchmark evaluates sampled production traces independently of trace ingestion.
+// Package benchmark mines production traces and diagnoses evaluation results.
 package benchmark
 
 import (
@@ -61,23 +61,27 @@ func (t evalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.RoundTripper.RoundTrip(r)
 }
 
-func NewOnlineEvaluator(brokers []string, ch *storage.ClickHouse, judge *model.Client, cfg OnlineEvalConfig) *OnlineEvaluator {
-	if judge != nil {
-		client := *judge
-		if client.HTTP == nil {
-			client.HTTP = platform.Client(0)
-		}
-		httpClient := *client.HTTP
-		if httpClient.Transport == nil {
-			httpClient.Transport = http.DefaultTransport
-		}
-		httpClient.Transport = evalTransport{httpClient.Transport}
-		client.HTTP = &httpClient
-		judge = &client
+func evalJudge(judge *model.Client) *model.Client {
+	if judge == nil {
+		return nil
 	}
+	client := *judge
+	if client.HTTP == nil {
+		client.HTTP = platform.Client(0)
+	}
+	httpClient := *client.HTTP
+	if httpClient.Transport == nil {
+		httpClient.Transport = http.DefaultTransport
+	}
+	httpClient.Transport = evalTransport{httpClient.Transport}
+	client.HTTP = &httpClient
+	return &client
+}
+
+func NewOnlineEvaluator(brokers []string, ch *storage.ClickHouse, judge *model.Client, cfg OnlineEvalConfig) *OnlineEvaluator {
 	labels := []string{"release", "stage", "cohort"}
 	return &OnlineEvaluator{
-		Brokers: brokers, ClickHouse: ch, Judge: judge, Config: cfg,
+		Brokers: brokers, ClickHouse: ch, Judge: evalJudge(judge), Config: cfg,
 		samples:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_online_eval_samples_total", Help: "Sampled requests evaluated."}, labels),
 		scoreSum: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_online_eval_score_sum", Help: "Sum of semantic scores for evaluated requests."}, labels),
 		failures: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_online_eval_failures_total", Help: "Evaluated requests below the threshold or vetoed."}, labels),

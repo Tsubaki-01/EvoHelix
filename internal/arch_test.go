@@ -37,17 +37,16 @@ var allowed = map[string][]string{
 	// Layer 3
 	"benchmark": {"protocol", "platform", "storage", "bus", "model", "proxy", "collector"},
 	"eval":      {"protocol", "platform", "storage", "bus", "model", "configcenter", "proxy", "workflow", "sandbox", "runner"},
-	"evolution": {"protocol", "platform", "storage", "model", "proxy", "collector", "eval"},
 	"runner":    {"protocol", "platform", "model"},
 }
 
 var commandDeny = map[string][]string{
 	"cmd/gateway":            {"inference", "model", "eval", "release", "workflow", "sandbox", "proxy", "runner"},
 	"cmd/inference-proxy":    {"eval", "release", "workflow", "sandbox", "proxy", "gateway", "collector", "configcenter", "runner"},
-	"cmd/release-controller": {"evolution", "model", "proxy", "sandbox", "eval", "workflow", "benchmark", "gateway", "collector", "inference", "runner"},
-	"cmd/trace-ingester":     {"model", "inference", "eval", "release", "evolution", "workflow", "sandbox", "proxy", "runner"},
-	"cmd/scheduler":          {"evolution", "release", "gateway", "collector", "runner"},
-	"cmd/evolution-worker":   {"release", "workflow", "configcenter", "gateway", "sandbox", "inference"},
+	"cmd/release-controller": {"model", "proxy", "sandbox", "eval", "workflow", "benchmark", "gateway", "collector", "inference", "runner"},
+	"cmd/trace-ingester":     {"model", "inference", "eval", "release", "benchmark", "workflow", "sandbox", "proxy", "runner"},
+	"cmd/scheduler":          {"benchmark", "release", "gateway", "collector", "runner"},
+	"cmd/benchmark-service":  {"eval", "workflow", "release", "configcenter", "sandbox", "gateway", "inference", "runner"},
 }
 
 func isBenchmark(from string) bool {
@@ -55,7 +54,7 @@ func isBenchmark(from string) bool {
 }
 
 func canImport(from, path string) bool {
-	if isBenchmark(from) || from == "internal/evolution" || from == "cmd/evolution-worker" || from == "cmd/inference-proxy" || from == "cmd/trace-ingester" {
+	if isBenchmark(from) || from == "cmd/inference-proxy" || from == "cmd/trace-ingester" {
 		if strings.HasPrefix(path, "github.com/jackc/pgx") || strings.HasPrefix(path, "go.etcd.io/etcd") {
 			return false
 		}

@@ -11,6 +11,12 @@ scrape_configs:
   - job_name: inference
     static_configs:
       - targets: ["model-consumer:8087"]
+  - job_name: inference-proxy
+    static_configs:
+      - targets: ["inference-proxy:8089"]
+  - job_name: benchmark-service
+    static_configs:
+      - targets: ["benchmark-service:8086"]
   - job_name: release
     static_configs:
       - targets: ["release-controller:8088"]

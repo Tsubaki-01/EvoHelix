@@ -146,6 +146,73 @@ spec:
 ---
 apiVersion: apps/v1
 kind: Deployment
+metadata: {name: inference-proxy, namespace: evohelix}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: inference-proxy}}
+  template:
+    metadata: {labels: {app: inference-proxy}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: inference-proxy
+          image: evohelix/inference-proxy:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: inference-proxy}
+          ports: [{name: http, containerPort: 8089}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 150m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: inference-proxy, namespace: evohelix}
+spec:
+  selector: {app: inference-proxy}
+  ports: [{name: http, port: 8089, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: inference-proxy, namespace: evohelix}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: inference-proxy}}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: inference-proxy, namespace: evohelix}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: inference-proxy}
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 70}
+---
+apiVersion: apps/v1
+kind: Deployment
 metadata: {name: model-consumer, namespace: evohelix}
 spec:
   replicas: 2
@@ -261,12 +328,13 @@ spec:
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: evolution-worker, namespace: evohelix}
+metadata: {name: benchmark-service, namespace: evohelix}
 spec:
   replicas: 1
-  selector: {matchLabels: {app: evolution-worker}}
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: benchmark-service}}
   template:
-    metadata: {labels: {app: evolution-worker}}
+    metadata: {labels: {app: benchmark-service}}
     spec:
       terminationGracePeriodSeconds: 40
       securityContext:
@@ -275,12 +343,12 @@ spec:
         runAsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
-        - name: evolution-worker
-          image: evohelix/evolution-worker:local
+        - name: benchmark-service
+          image: evohelix/benchmark-service:local
           imagePullPolicy: IfNotPresent
           envFrom: [{configMapRef: {name: eval-services}}]
           env:
-            - {name: OTEL_SERVICE_NAME, value: evolution-worker}
+            - {name: OTEL_SERVICE_NAME, value: benchmark-service}
           ports: [{name: http, containerPort: 8086}]
           livenessProbe:
             httpGet: {path: /healthz, port: http}
@@ -301,9 +369,9 @@ spec:
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: evolution-worker, namespace: evohelix}
+metadata: {name: benchmark-service, namespace: evohelix}
 spec:
-  selector: {app: evolution-worker}
+  selector: {app: benchmark-service}
   ports: [{name: http, port: 8086, targetPort: http}]
 ---
 apiVersion: apps/v1

@@ -1,0 +1,114 @@
+package benchmark
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
+	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
+	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+type Service struct {
+	ClickHouse        *storage.ClickHouse
+	Objects           ObjectStore
+	Scheduler         SchedulerClient
+	Optimizer         OptimizerClient
+	Judge             *model.Client
+	Policies          *proxy.PolicyRegistry
+	OnlineEval        *OnlineEvaluator
+	PlatformEndpoints protocol.PlatformEndpoints
+	SlowThresholdMS   int64
+	MinTriggerCount   int
+	Registry          *prometheus.Registry
+
+	triageMu sync.Mutex
+}
+
+type invalidInput string
+
+func (e invalidInput) Error() string { return string(e) }
+
+func writeResult(w http.ResponseWriter, body any, err error) {
+	if err == nil {
+		platform.WriteJSON(w, http.StatusOK, body)
+		return
+	}
+	code := http.StatusBadGateway
+	var invalid invalidInput
+	var remote *httpError
+	switch {
+	case errors.Is(err, ErrSealedJobForbidden):
+		code = http.StatusForbidden
+	case errors.Is(err, storage.ErrNotFound):
+		code = http.StatusNotFound
+	case errors.As(err, &invalid):
+		code = http.StatusBadRequest
+	case errors.As(err, &remote):
+		code = remote.status
+	}
+	platform.WriteError(w, code, err.Error())
+}
+
+func post[In, Out any](fn func(context.Context, In) (Out, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req In
+		if err := platform.DecodeJSONLimit(r, &req, platform.LargeMaxBodyBytes); err != nil {
+			platform.WriteDecodeError(w, err, err.Error())
+			return
+		}
+		result, err := fn(r.Context(), req)
+		writeResult(w, result, err)
+	}
+}
+
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v2/benchmark/mine", post(s.Mine))
+	mux.HandleFunc("GET /v2/jobs/{id}/diagnostics", func(w http.ResponseWriter, r *http.Request) {
+		d, err := s.Diagnostics(r.Context(), r.PathValue("id"))
+		writeResult(w, d, err)
+	})
+	mux.HandleFunc("POST /v2/datasets/draft-rubrics", post(s.DraftRubrics))
+	mux.HandleFunc("GET /v2/triage", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.ListTriage(r.Context(), r.URL.Query().Get("status"))
+		writeResult(w, items, err)
+	})
+	mux.HandleFunc("POST /v2/triage", post(s.UpsertTriage))
+	mux.HandleFunc("POST /v2/triage/{id}/decision", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Status string           `json:"status"`
+			Oracle *protocol.Oracle `json:"oracle"`
+		}
+		if err := platform.DecodeJSON(r, &req); err != nil {
+			platform.WriteDecodeError(w, err, err.Error())
+			return
+		}
+		item, err := s.DecideTriage(r.Context(), r.PathValue("id"), req.Status, req.Oracle)
+		writeResult(w, item, err)
+	})
+	reg := s.Registry
+	if reg == nil {
+		reg = prometheus.NewRegistry()
+	}
+	if s.OnlineEval != nil {
+		s.OnlineEval.RegisterMetrics(reg)
+	}
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	return mux
+}
+
+func (s *Service) RunPeriodicScan(ctx context.Context, interval time.Duration, parentVersion, sealedRef string) {
+	req := protocol.MineRequest{WindowSeconds: max(1, int(interval.Seconds())), ParentVersion: parentVersion, SealedDatasetRef: sealedRef}
+	platform.RunPeriodic(ctx, interval, "benchmark.mine", func(ctx context.Context) error {
+		_, err := s.Mine(ctx, req)
+		return err
+	})
+}

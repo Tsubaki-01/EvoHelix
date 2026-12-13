@@ -11,6 +11,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/test/fakes/demotools"
 	"github.com/Tsubaki-01/EvoHelix/test/fakes/mockagent"
 	"github.com/Tsubaki-01/EvoHelix/test/fakes/mockllm"
+	"github.com/Tsubaki-01/EvoHelix/test/fakes/mockoptimizer"
 )
 
 func main() {
@@ -38,11 +39,14 @@ func main() {
 			ToolBase:  platform.Env("TOOL_BASE_URL", "http://localhost:8083"),
 			ProxyBase: platform.Env("REPLAY_PROXY_URL", "http://localhost:8084"),
 		}).Handler()
+	case "mock-optimizer":
+		addr = platform.Env("LISTEN_ADDR", ":8091")
+		handler = (&mockoptimizer.Optimizer{}).Handler()
 	case "demo-tools":
 		addr = platform.Env("LISTEN_ADDR", ":8083")
 		handler = demotools.Handler()
 	default:
-		fmt.Fprintln(os.Stderr, "usage: testbed {mock-llm|demo-tools|mock-agent} or set TESTBED_MODE")
+		fmt.Fprintln(os.Stderr, "usage: testbed {mock-llm|demo-tools|mock-agent|mock-optimizer} or set TESTBED_MODE")
 		os.Exit(2)
 	}
 
