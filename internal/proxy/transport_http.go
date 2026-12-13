@@ -104,6 +104,10 @@ func HTTPHandler(service *Service, upstreamURL string, client *http.Client) http
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v2/executions/{id}/writes", func(w http.ResponseWriter, r *http.Request) {
+		platform.WriteJSON(w, http.StatusOK, service.audit.writes(r.PathValue("id")))
+	})
+
 	mux.HandleFunc("POST /tools/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
 		if _, ok := service.Policies().Get(name); !ok {

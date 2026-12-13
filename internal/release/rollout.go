@@ -50,6 +50,11 @@ type Controller struct {
 
 func (c Controller) store() releaseStore { return releaseStore{db: c.DB} }
 
+// CleanupGatewaySeconds removes expired samples while preserving active rollout windows.
+func (c Controller) CleanupGatewaySeconds(ctx context.Context, retention time.Duration) (int64, error) {
+	return c.store().cleanupGatewaySeconds(ctx, time.Now().Add(-retention).Unix())
+}
+
 func Instances(csv string) []string {
 	parts := strings.Split(csv, ",")
 	out := make([]string, 0, len(parts))

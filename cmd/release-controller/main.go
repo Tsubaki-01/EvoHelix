@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
@@ -50,13 +51,21 @@ func run() error {
 	group, ctx := errgroup.WithContext(root)
 	group.Go(func() error {
 		return platform.RunLeader(ctx, etcd, "/evohelix/release/leader", 6, func(active context.Context) {
-			done := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
 			go func() {
-				defer close(done)
+				defer wg.Done()
 				platform.RunPeriodic(active, 250*time.Millisecond, "release.tick", ctrl.Tick)
 			}()
+			go func() {
+				defer wg.Done()
+				platform.RunPeriodic(active, 10*time.Minute, "release.cleanup_gateway_seconds", func(ctx context.Context) error {
+					_, err := ctrl.CleanupGatewaySeconds(ctx, 24*time.Hour)
+					return err
+				})
+			}()
 			platform.RunPeriodic(active, time.Second, "release.check_gates", ctrl.CheckGates)
-			<-done
+			wg.Wait()
 		})
 	})
 	group.Go(func() error {

@@ -339,6 +339,17 @@ func (s releaseStore) stageSampleCount(ctx context.Context, releaseID string, st
 	return total, err
 }
 
+func (s releaseStore) cleanupGatewaySeconds(ctx context.Context, cutoff int64) (int64, error) {
+	cmd, err := s.db.Exec(ctx, `
+		DELETE FROM gateway_seconds
+		WHERE unix_second < $1
+		  AND release_id NOT IN (
+			SELECT release_id FROM config_releases
+			WHERE status IN ('CANARY', 'ACTIVATING', 'ROLLING_BACK')
+		  )`, cutoff)
+	return cmd.RowsAffected(), err
+}
+
 func (s releaseStore) ingestGatewayReport(ctx context.Context, report protocol.GatewayReport) error {
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		for _, row := range report.Rows {

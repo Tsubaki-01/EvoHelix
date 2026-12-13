@@ -36,14 +36,21 @@ func (m memoryObjects) List(_ context.Context, prefix string) ([]string, error) 
 }
 
 func replayFixture(tb testing.TB) (*Service, Invocation) {
+	return replayTrajectory(tb, 1)
+}
+
+func replayTrajectory(tb testing.TB, calls int) (*Service, Invocation) {
 	tb.Helper()
 	svc := NewService(memoryObjects{}, nil, nil, nil)
 	in := Invocation{Mode: "record", Set: "set", Case: "case", Tool: "read", Args: json.RawMessage(`{"id":"42","query":"red shoes"}`)}
-	_, err := svc.Call(context.Background(), in, func(context.Context, Invocation) (Response, error) {
-		return Response{Status: 200, Body: json.RawMessage(`{"ok":true}`)}, nil
-	})
-	if err != nil {
-		tb.Fatal(err)
+	for i := range calls {
+		in.Occurrence = i
+		_, err := svc.Call(context.Background(), in, func(context.Context, Invocation) (Response, error) {
+			return Response{Status: 200, Body: json.RawMessage(`{"ok":true}`)}, nil
+		})
+		if err != nil {
+			tb.Fatal(err)
+		}
 	}
 	if err := svc.Seal(context.Background(), in.Set); err != nil {
 		tb.Fatal(err)
@@ -64,14 +71,18 @@ func BenchmarkProxyFingerprint(b *testing.B) {
 	}
 }
 
-func benchmarkReplay(b *testing.B, l2 bool) {
-	svc, in := replayFixture(b)
+func benchmarkReplay(b *testing.B, calls int, l2 bool) {
+	svc, in := replayTrajectory(b, calls)
 	source := "L1"
 	if l2 {
 		in.Args = json.RawMessage(`{"id":"42","query":"blue shoes"}`)
 		source = "L2"
 	}
 	ctx := context.Background()
+	// Build the sealed indexes and load the last occurrence before timing warm lookups.
+	if resp, err := svc.Call(ctx, in, nil); err != nil || resp.Source != source {
+		b.Fatalf("source=%s err=%v", resp.Source, err)
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -81,5 +92,8 @@ func benchmarkReplay(b *testing.B, l2 bool) {
 		}
 	}
 }
-func BenchmarkProxyReplayL1(b *testing.B) { benchmarkReplay(b, false) }
-func BenchmarkProxyReplayL2(b *testing.B) { benchmarkReplay(b, true) }
+
+func BenchmarkProxyReplayL1(b *testing.B)             { benchmarkReplay(b, 1, false) }
+func BenchmarkProxyReplayL2(b *testing.B)             { benchmarkReplay(b, 1, true) }
+func BenchmarkProxyReplayL1_100Calls(b *testing.B)    { benchmarkReplay(b, 100, false) }
+func BenchmarkProxyReplayL2Biz_100Calls(b *testing.B) { benchmarkReplay(b, 100, true) }

@@ -41,8 +41,8 @@ func TestInstances(t *testing.T) {
 	}
 }
 
-// Serve the convergence and bucket queries of one canary stage over an in-memory connection.
-func stagePool(t *testing.T, samples int) *pgxpool.Pool {
+// Serve release queries over an in-memory PostgreSQL connection.
+func releasePool(t *testing.T, samples int, cleanupSQL chan<- string) *pgxpool.Pool {
 	t.Helper()
 	cfg, err := pgxpool.ParseConfig("postgres://test@localhost/test?sslmode=disable")
 	if err != nil {
@@ -88,6 +88,9 @@ func stagePool(t *testing.T, samples int) *pgxpool.Pool {
 				q := strings.TrimSpace(query.String)
 				tag := "SELECT 1"
 				switch {
+				case strings.HasPrefix(q, "DELETE FROM gateway_seconds"):
+					cleanupSQL <- q
+					tag = "DELETE 2"
 				case strings.HasPrefix(q, "SELECT applied_at"):
 					row([]uint32{pgtype.TimestamptzOID, pgtype.Int8OID}, started, "1")
 				case strings.HasPrefix(q, "SELECT count(instance)"):
@@ -114,6 +117,29 @@ func stagePool(t *testing.T, samples int) *pgxpool.Pool {
 	return pool
 }
 
+func TestCleanupGatewaySeconds(t *testing.T) {
+	queries := make(chan string, 1)
+	ctrl := Controller{DB: releasePool(t, 0, queries)}
+	for _, retention := range []time.Duration{24 * time.Hour, 2 * time.Hour} {
+		before := time.Now().Add(-retention).Unix()
+		n, err := ctrl.CleanupGatewaySeconds(context.Background(), retention)
+		after := time.Now().Add(-retention).Unix()
+		if err != nil || n != 2 {
+			t.Fatalf("deleted=%d err=%v", n, err)
+		}
+		sql := strings.Join(strings.Fields(<-queries), " ")
+		cutoff, filter, ok := strings.Cut(strings.TrimPrefix(sql, "DELETE FROM gateway_seconds WHERE unix_second < "), " AND ")
+		if !ok || filter != "release_id NOT IN ( SELECT release_id FROM config_releases WHERE status IN ('CANARY', 'ACTIVATING', 'ROLLING_BACK') )" {
+			t.Fatalf("expected active-release exclusion, got %s", sql)
+		}
+		sec, err := strconv.ParseInt(strings.Trim(cutoff, "'"), 10, 64)
+		if err != nil || sec < before || sec > after {
+			t.Fatalf("expected exclusive cutoff in [%d, %d], got %s", before, after, cutoff)
+		}
+		t.Logf("retention=%s exclusive_cutoff=%d protected=[CANARY ACTIVATING ROLLING_BACK] rows_affected=%d", retention, sec, n)
+	}
+}
+
 func TestPromotionWindowAndSamples(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
@@ -131,7 +157,7 @@ func TestPromotionWindowAndSamples(t *testing.T) {
 				io.WriteString(w, `{"status":"success","data":{"result":[]}}`)
 			}))
 			defer prom.Close()
-			c := Controller{DB: stagePool(t, tc.samples), Prom: Prom{URL: prom.URL, Client: prom.Client()}}
+			c := Controller{DB: releasePool(t, tc.samples, nil), Prom: Prom{URL: prom.URL, Client: prom.Client()}}
 			rev := int64(1)
 			rel := Release{ID: "r", Revision: &rev, Status: "CANARY", Ratio: 5, Participants: []string{"gateway"}, Options: Defaults()}
 			rel.Options.ObserveSeconds = tc.seconds

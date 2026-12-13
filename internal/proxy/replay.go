@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -10,8 +11,6 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
@@ -99,26 +98,26 @@ type recordedEntry struct {
 
 type manifest map[string]string // case ID -> immutable case index object key
 
-type cachedManifest struct {
-	set       string
-	index     manifest
-	entries   sync.Map
-	responses sync.Map
-}
-
 // Service coordinates recording, sealing, and L1/L2/L3 replay resolution.
 type Service struct {
 	policies  *PolicyRegistry
 	objects   objectStore
 	cache     *redis.Client
 	locker    SetLocker
-	recent    atomic.Pointer[cachedManifest]
+	manifests manifestCache
+	audit     WriteAudit
+	Overlay   OverlayStore
 	requests  *prometheus.CounterVec
 	latencyMS *prometheus.HistogramVec
 }
 
 // NewService constructs a replay proxy Service from explicit dependencies.
 func NewService(objects objectStore, cache *redis.Client, locker SetLocker, policies *PolicyRegistry) *Service {
+	return NewServiceWithCacheSize(objects, cache, locker, policies, defaultManifestCapacity)
+}
+
+// NewServiceWithCacheSize limits the number of decoded sealed sets retained in memory.
+func NewServiceWithCacheSize(objects objectStore, cache *redis.Client, locker SetLocker, policies *PolicyRegistry, capacity int) *Service {
 	if locker == nil {
 		locker = noopLocker{}
 	}
@@ -126,6 +125,7 @@ func NewService(objects objectStore, cache *redis.Client, locker SetLocker, poli
 		policies = DefaultPolicies()
 	}
 	return &Service{
+		manifests: manifestCache{capacity: max(1, capacity)},
 		requests:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_proxy_requests_total", Help: "Proxy calls by mode and resolved tier."}, []string{"mode", "tier"}),
 		latencyMS: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "evohelix_proxy_latency_ms", Help: "Proxy call latency in milliseconds.", Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}}, []string{"mode", "tier"}),
 		policies:  policies,
@@ -160,34 +160,9 @@ func (s *Service) readCached(ctx context.Context, key string) ([]byte, error) {
 	return b, err
 }
 
-func (s *Service) loadManifest(ctx context.Context, set string) (manifest, error) {
-	if cur := s.recent.Load(); cur != nil && cur.set == set {
-		return cur.index, nil
-	}
-	raw, err := s.readCached(ctx, setRoot(set)+"index")
-	if err != nil {
-		return nil, err
-	}
-	var idx manifest
-	if err := json.Unmarshal(raw, &idx); err != nil {
-		return nil, err
-	}
-	s.recent.Store(&cachedManifest{set: set, index: idx})
-	return idx, nil
-}
-
 func (s *Service) loadCaseEntries(ctx context.Context, key string) ([]recordedEntry, error) {
-	return s.loadSealedCaseEntries(ctx, key, nil)
-}
-
-func (s *Service) loadSealedCaseEntries(ctx context.Context, key string, sealed *cachedManifest) ([]recordedEntry, error) {
 	if key == "" {
 		return nil, nil
-	}
-	if sealed != nil {
-		if cached, ok := sealed.entries.Load(key); ok {
-			return cached.([]recordedEntry), nil
-		}
 	}
 	raw, err := s.readCached(ctx, key)
 	if err != nil {
@@ -197,20 +172,10 @@ func (s *Service) loadSealedCaseEntries(ctx context.Context, key string, sealed 
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, err
 	}
-	if sealed != nil {
-		sealed.entries.Store(key, rows)
-	}
 	return rows, nil
 }
 
-func (s *Service) loadResponse(ctx context.Context, objectKey, source string, sealed *cachedManifest) (Response, error) {
-	if sealed != nil {
-		if cached, ok := sealed.responses.Load(objectKey); ok {
-			resp := cached.(Response)
-			resp.Source = source
-			return resp, nil
-		}
-	}
+func (s *Service) readResponse(ctx context.Context, objectKey string) (Response, error) {
 	raw, err := s.readCached(ctx, objectKey)
 	if err != nil {
 		return Response{}, err
@@ -219,10 +184,6 @@ func (s *Service) loadResponse(ctx context.Context, objectKey, source string, se
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return Response{}, err
 	}
-	if sealed != nil {
-		sealed.responses.Store(objectKey, resp)
-	}
-	resp.Source = source
 	return resp, nil
 }
 
@@ -249,7 +210,9 @@ func (s *Service) storeEntry(ctx context.Context, prefix string, row recordedEnt
 		if unmarshalErr := json.Unmarshal(existing, &row); unmarshalErr != nil {
 			return Response{}, unmarshalErr
 		}
-		return s.loadResponse(ctx, row.Object, resp.Source, nil)
+		existingResp, err := s.readResponse(ctx, row.Object)
+		existingResp.Source = resp.Source
+		return existingResp, err
 	} else if err != nil {
 		return Response{}, err
 	}
@@ -317,82 +280,72 @@ func (s *Service) record(ctx context.Context, in Invocation, row recordedEntry, 
 }
 
 func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, live Downstream, tier *string) (Response, error) {
-	idx, err := s.loadManifest(ctx, in.Set)
+	sealed, err := s.loadManifest(ctx, in.Set)
 	if err != nil {
 		return Response{}, err
 	}
-	var sealed *cachedManifest
-	if cur := s.recent.Load(); cur != nil && cur.set == in.Set {
-		sealed = cur
-	}
-	entries, err := s.loadSealedCaseEntries(ctx, idx[in.Case], sealed)
+	entries, err := sealed.entries.get(ctx, sealed.index[in.Case], s.loadIndexedCase)
 	if err != nil {
 		return Response{}, err
 	}
 
 	policy, _ := s.policies.Get(in.Tool)
-	bizOccurrence := in.Occurrence
-	if in.BusinessOccurrence != nil {
-		bizOccurrence = *in.BusinessOccurrence
-	}
-
-	// Tier 1 (L1): normalized exact parameter match.
-	for _, e := range entries {
-		if e.Tool == in.Tool && e.Exact == row.Exact && e.Occurrence == in.Occurrence {
-			*tier = "L1"
-			return s.loadResponse(ctx, e.Object, "L1", sealed)
+	obj := entries.exact[exactKey{in.Tool, row.Exact, in.Occurrence}]
+	*tier = "L1"
+	source := "L1"
+	if obj == "" && policy.ReadOnly {
+		occ := in.Occurrence
+		if in.BusinessOccurrence != nil {
+			occ = *in.BusinessOccurrence
 		}
-	}
-
-	// Tier 2 (L2): structured business-key match, then lightweight Jaccard similarity fallback.
-	if policy.ReadOnly {
-		if obj := matchBusinessKey(entries, in.Tool, row.Semantic, bizOccurrence); obj != "" {
+		source = "L2"
+		if group := entries.biz[bizKey{in.Tool, row.Semantic}]; group != nil && !group.ambiguous {
+			obj = group.byOcc[occ]
 			*tier = "L2_biz"
-			return s.loadResponse(ctx, obj, "L2", sealed)
 		}
-		if obj := matchSimilarity(entries, in.Tool, row.Tokens, bizOccurrence, policy.minSimilarity()); obj != "" {
+		if obj == "" {
+			obj = matchSimilarity(entries.byTool[in.Tool], row.Tokens, occ, policy.minSimilarity())
 			*tier = "L2_sim"
-			return s.loadResponse(ctx, obj, "L2", sealed)
 		}
 	}
-
-	// Tier 3 (L3): read/write split degradation.
-	if !policy.ReadOnly {
+	var resp Response
+	switch {
+	case obj != "":
+		resp, err = sealed.responses.get(ctx, obj, s.readResponse)
+		resp.Source = source
+	case policy.ReadOnly:
+		*tier = "L3_live_read"
+		resp, err = s.liveReadWithBackfill(ctx, in, row, live)
+	default:
 		*tier = "L3_write_mock"
-		return policy.safeMockResponse(), nil
+		resp = policy.safeMockResponse()
+		source = "mock_write"
 	}
-	*tier = "L3_live_read"
-	return s.liveReadWithBackfill(ctx, in, row, live)
+	if err != nil || in.Execution == "" {
+		return resp, err
+	}
+	if !policy.ReadOnly {
+		s.audit.record(in, source)
+		if s.Overlay != nil {
+			s.Overlay.ApplyWrite(in.Execution, in.Tool, in.Args)
+		}
+	} else if s.Overlay != nil {
+		// A plugin may edit its input in place. Keep the sealed response immutable.
+		if body, ok := s.Overlay.OverlayRead(in.Execution, in.Tool, in.Args, bytes.Clone(resp.Body)); ok {
+			resp.Body = body
+		}
+	}
+	return resp, nil
 }
 
-func matchBusinessKey(entries []recordedEntry, tool, semantic string, bizOccurrence int) string {
-	if semantic == "" {
-		return ""
-	}
-	var family, matchedObj string
-	for _, e := range entries {
-		if e.Tool != tool || e.Semantic != semantic {
-			continue
-		}
-		if family != "" && family != e.Exact {
-			return "" // Ambiguous across distinct recorded parameter families.
-		}
-		family = e.Exact
-		if e.Occurrence == bizOccurrence {
-			matchedObj = e.Object
-		}
-	}
-	return matchedObj
-}
-
-func matchSimilarity(entries []recordedEntry, tool string, queryTokens []string, occurrence int, minScore float64) string {
+func matchSimilarity(entries []recordedEntry, queryTokens []string, occurrence int, minScore float64) string {
 	if len(queryTokens) == 0 {
 		return ""
 	}
 	bestScore := 0.0
 	bestObj := ""
 	for _, e := range entries {
-		if e.Tool != tool || len(e.Tokens) == 0 {
+		if len(e.Tokens) == 0 {
 			continue
 		}
 		score := jaccardSimilarity(queryTokens, e.Tokens)
@@ -410,12 +363,14 @@ func matchSimilarity(entries []recordedEntry, tool string, queryTokens []string,
 func (s *Service) liveReadWithBackfill(ctx context.Context, in Invocation, row recordedEntry, live Downstream) (Response, error) {
 	prefix := setRoot(in.Set) + "live-cache/"
 	entryKey := prefix + segment(in.Case) + "/" + in.Tool + "/" + row.Exact + "/" + strconv.Itoa(in.Occurrence)
-	if existing, err := s.readCached(ctx, entryKey); err == nil {
+	if existing, err := s.objects.Get(ctx, entryKey); err == nil {
 		var cached recordedEntry
 		if err := json.Unmarshal(existing, &cached); err != nil {
 			return Response{}, err
 		}
-		return s.loadResponse(ctx, cached.Object, "live_read", nil)
+		resp, err := s.readResponse(ctx, cached.Object)
+		resp.Source = "live_read"
+		return resp, err
 	} else if !errors.Is(err, storage.ErrNotFound) {
 		return Response{}, err
 	}

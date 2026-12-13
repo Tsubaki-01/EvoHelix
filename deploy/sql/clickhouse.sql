@@ -4,4 +4,7 @@ CREATE TABLE IF NOT EXISTS traces (
  config_version String, input String, input_ref Nullable(String), input_state String, original_length UInt64,
  tools String, status String, recording_set_id String DEFAULT '', release_id String DEFAULT '',
  cohort String DEFAULT '', stage UInt8 DEFAULT 0
-) ENGINE=MergeTree ORDER BY (toDate(occurred_at),trace_id,event_id);
+) ENGINE=MergeTree
+PARTITION BY toYYYYMM(occurred_at)
+ORDER BY (toDate(occurred_at),trace_id,event_id)
+TTL toDateTime(occurred_at) + INTERVAL 30 DAY DELETE;

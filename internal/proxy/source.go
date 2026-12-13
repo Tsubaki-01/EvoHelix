@@ -20,14 +20,14 @@ var ErrAmbiguousSource = errors.New("source trace belongs to multiple cases; spe
 // CallsForTrace retrieves all recorded tool calls belonging to sourceTrace in a sealed set.
 func CallsForTrace(ctx context.Context, objects *storage.Objects, set, sourceTrace, caseID string) (string, []RecordedCall, error) {
 	svc := NewService(objects, nil, nil, nil)
-	idx, err := svc.loadManifest(ctx, set)
+	sealed, err := svc.loadManifest(ctx, set)
 	if err != nil {
 		return "", nil, err
 	}
 
 	var matchedCase string
 	var calls []RecordedCall
-	for id, indexKey := range idx {
+	for id, indexKey := range sealed.index {
 		if caseID != "" && id != caseID {
 			continue
 		}

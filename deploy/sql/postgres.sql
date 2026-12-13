@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS eval_tasks (
     UNIQUE (job_id, case_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_eval_tasks_pending
+    ON eval_tasks (task_id)
+    WHERE status = 'PENDING';
+
 CREATE INDEX IF NOT EXISTS idx_eval_tasks_status_lease
     ON eval_tasks (status, lease_expire_at);
 
@@ -105,6 +109,9 @@ CREATE TABLE IF NOT EXISTS gateway_seconds (
     failed      bigint NOT NULL,
     PRIMARY KEY (instance, release_id, stage, unix_second)
 );
+
+CREATE INDEX IF NOT EXISTS idx_gateway_seconds_unix
+    ON gateway_seconds (unix_second);
 
 CREATE TABLE IF NOT EXISTS gateway_current_route (
     instance    text        PRIMARY KEY,
