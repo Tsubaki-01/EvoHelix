@@ -73,6 +73,7 @@ func NewConsumer(b *Bus, models *model.Registry, slotCfg SlotConfig) *Consumer {
 
 // RegisterMetrics exports per-model, per-lane Prometheus inference counters and gauges.
 func (c *Consumer) RegisterMetrics(reg prometheus.Registerer) {
+	c.bus.RegisterMetrics(reg)
 	reg.MustRegister(c.queueWaitMS)
 	for id, st := range c.stats {
 		modelID, s := id, st
@@ -120,7 +121,7 @@ func (c *Consumer) runModel(parent context.Context, spec model.Spec) error {
 	var queues [2]chan *workItem
 	for lane := range queues {
 		l := lane
-		reader, err := openLane(ctx, c.bus.brokers, spec.ID, l)
+		reader, err := openLane(ctx, c.bus, spec.ID, l)
 		if err != nil {
 			return err
 		}
@@ -141,9 +142,28 @@ func (c *Consumer) scheduleModel(ctx context.Context, spec model.Spec, queues [2
 	var heads [2]*workItem
 	var retries [2][]*workItem
 	var inflight [2]int
+	var backoffTimer [2]*time.Timer
+	var backoffCh [2]<-chan time.Time
+	var backoffUntil [2]time.Time
+	var quotaWait [2]time.Duration
 	var activeCalls sync.WaitGroup
 	defer activeCalls.Wait()
 	defer stop()
+
+	clearBackoff := func(lane int) {
+		if timer := backoffTimer[lane]; timer != nil && !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		backoffCh[lane] = nil
+	}
+	defer func() {
+		for lane := range backoffTimer {
+			clearBackoff(lane)
+		}
+	}()
 
 	doneCh := make(chan completedSignal, fair.TotalSlots())
 	retryCh := make(chan retrySignal, fair.TotalSlots())
@@ -164,7 +184,6 @@ func (c *Consumer) scheduleModel(ctx context.Context, spec model.Spec, queues [2
 		return heads[lane]
 	}
 
-nextGrant:
 	for ctx.Err() == nil {
 		// Drain any non-blocking completion/retry signals first so slot counts stay fresh.
 		for draining := true; draining; {
@@ -178,14 +197,24 @@ nextGrant:
 			}
 		}
 
+		var revoked [2]<-chan struct{}
 		for i := range heads {
-			if h := popHead(i); h != nil && h.ctx.Err() != nil {
+			for h := popHead(i); h != nil && h.ctx.Err() != nil; h = popHead(i) {
+				clearBackoff(i)
+				quotaWait[i] = 0
 				heads[i] = nil
+			}
+			if heads[i] != nil {
+				revoked[i] = heads[i].ctx.Done()
+			}
+			// A continuously runnable peer can keep us out of the blocking select.
+			if backoffCh[i] != nil && !time.Now().Before(backoffUntil[i]) {
+				clearBackoff(i)
 			}
 		}
 
-		onlineReady := heads[onlineLane] != nil
-		evalReady := heads[evalLane] != nil
+		onlineReady := heads[onlineLane] != nil && backoffCh[onlineLane] == nil
+		evalReady := heads[evalLane] != nil && backoffCh[evalLane] == nil
 		lane := fair.Choose(onlineReady, evalReady, inflight[onlineLane], inflight[evalLane])
 		if lane < 0 {
 			var onlineCh, evalCh <-chan *workItem
@@ -198,6 +227,12 @@ nextGrant:
 			select {
 			case heads[onlineLane] = <-onlineCh:
 			case heads[evalLane] = <-evalCh:
+			case <-backoffCh[onlineLane]:
+				backoffCh[onlineLane] = nil
+			case <-backoffCh[evalLane]:
+				backoffCh[evalLane] = nil
+			case <-revoked[onlineLane]:
+			case <-revoked[evalLane]:
 			case sig := <-doneCh:
 				inflight[sig.lane]--
 			case r := <-retryCh:
@@ -213,20 +248,33 @@ nextGrant:
 		cost := model.ReserveTokens(item.request.Input)
 		rejectReason := validateRequest(item.request, spec.Limits(), cost)
 
-		var waited time.Duration
 		if rejectReason == "" {
-			var cancelled bool
-			var err error
-			waited, rejectReason, cancelled, err = c.waitQuota(ctx, spec, lane, item, cost, stats)
+			delay, err := c.bus.limiter.Reserve(item.ctx, spec.Provider, spec.ID, spec.Limits(), cost)
+			if item.ctx.Err() != nil {
+				continue
+			}
 			if err != nil {
 				return err
 			}
-			if cancelled {
-				heads[lane] = nil
-				continue nextGrant
+			if delay > 0 {
+				backoffUntil[lane] = time.Now().Add(delay)
+				if backoffUntil[lane].Before(item.request.Deadline) {
+					if backoffTimer[lane] == nil {
+						backoffTimer[lane] = time.NewTimer(delay)
+					} else {
+						backoffTimer[lane].Reset(delay)
+					}
+					backoffCh[lane] = backoffTimer[lane].C
+					quotaWait[lane] += delay
+					continue
+				}
+				rejectReason = "model request deadline exceeded"
 			}
 		}
 
+		waited := quotaWait[lane]
+		quotaWait[lane] = 0
+		stats.waitMS[lane].Add(waited.Milliseconds())
 		bothReady := onlineReady && evalReady
 		heads[lane] = nil
 		fair.RecordGrant(lane, bothReady)
@@ -262,43 +310,6 @@ func validateRequest(req protocol.InferenceRequest, limits model.Limits, cost in
 		return "invalid max_tokens"
 	default:
 		return ""
-	}
-}
-
-func (c *Consumer) waitQuota(ctx context.Context, spec model.Spec, lane int, item *workItem, cost int, stats *modelStats) (waited time.Duration, reason string, revoked bool, err error) {
-	for {
-		delay, err := c.bus.limiter.Reserve(item.ctx, spec.Provider, spec.ID, spec.Limits(), cost)
-		if item.ctx.Err() != nil {
-			return waited, "", true, nil
-		}
-		if err != nil {
-			return waited, "", false, err
-		}
-		if delay <= 0 {
-			return waited, "", false, nil
-		}
-
-		sleepFor := min(delay, time.Until(item.request.Deadline))
-		if sleepFor <= 0 {
-			return waited, "model request deadline exceeded", false, nil
-		}
-		start := time.Now()
-		timer := time.NewTimer(sleepFor)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return waited, "", false, ctx.Err()
-		case <-item.ctx.Done():
-			timer.Stop()
-			return waited, "", true, nil
-		case <-timer.C:
-		}
-		elapsed := time.Since(start)
-		waited += elapsed
-		stats.waitMS[lane].Add(elapsed.Milliseconds())
-		if !item.request.Deadline.After(time.Now()) {
-			return waited, "model request deadline exceeded", false, nil
-		}
 	}
 }
 

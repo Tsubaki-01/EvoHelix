@@ -50,6 +50,8 @@ type partitionState struct {
 
 type laneReader struct {
 	client     *kgo.Client
+	bus        *Bus
+	group      string
 	topic      string
 	modelID    string
 	filterByID bool
@@ -57,7 +59,7 @@ type laneReader struct {
 	partitions map[int32]*partitionState
 }
 
-func openLane(ctx context.Context, brokers []string, modelID string, lane int) (*laneReader, error) {
+func openLane(ctx context.Context, b *Bus, modelID string, lane int) (*laneReader, error) {
 	topic := evalTopicPrefix + modelID
 	filterByID := false
 	if lane == onlineLane {
@@ -66,6 +68,8 @@ func openLane(ctx context.Context, brokers []string, modelID string, lane int) (
 	}
 
 	r := &laneReader{
+		bus:        b,
+		group:      "model-" + modelID + "-" + laneNames[lane],
 		topic:      topic,
 		modelID:    modelID,
 		filterByID: filterByID,
@@ -84,8 +88,8 @@ func openLane(ctx context.Context, brokers []string, modelID string, lane int) (
 	}
 
 	client, err := kgo.NewClient(
-		kgo.SeedBrokers(brokers...),
-		kgo.ConsumerGroup("model-"+modelID+"-"+laneNames[lane]),
+		kgo.SeedBrokers(b.brokers...),
+		kgo.ConsumerGroup(r.group),
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.FetchMaxWait(25*time.Millisecond),
@@ -160,13 +164,15 @@ func (r *laneReader) run(ctx context.Context, out chan<- *workItem) error {
 
 func (r *laneReader) enqueue(ctx context.Context, stop context.CancelCauseFunc, p *partitionState, rec *kgo.Record, out chan<- *workItem) error {
 	var req protocol.InferenceRequest
-	if err := json.Unmarshal(rec.Value, &req); err != nil {
-		return err
+	decodeErr := json.Unmarshal(rec.Value, &req)
+	if decodeErr != nil {
+		if err := r.bus.PublishDLQ(ctx, r.group, rec, decodeErr.Error()); err != nil {
+			return err
+		}
 	}
 
-	// Each model maintains an isolated consumer group on llm.req.online; records
-	// targeting other models are immediately skipped and marked committable.
-	if r.filterByID && req.ModelID != r.modelID {
+	// DLQ and other-model records still wait behind unfinished partition offsets.
+	if decodeErr != nil || (r.filterByID && req.ModelID != r.modelID) {
 		r.mu.Lock()
 		if p.ctx.Err() == nil {
 			elem := p.acks.track(rec)

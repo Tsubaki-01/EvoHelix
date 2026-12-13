@@ -9,12 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"log/slog"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/bus"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
@@ -23,9 +27,11 @@ import (
 )
 
 const (
-	onlineTopic     = "llm.req.online"
-	repliesTopic    = "llm.reply.events"
-	evalTopicPrefix = "llm.req.eval."
+	onlineTopic         = "llm.req.online"
+	repliesTopic        = "llm.reply.events"
+	evalTopicPrefix     = "llm.req.eval."
+	DLQTopic            = "llm.dlq"
+	gatewayNotifyPrefix = "inference:notify:gw:"
 )
 
 // replyPartition keeps online replies on partitions [0,1] and eval replies on [2,3]
@@ -42,13 +48,28 @@ func hashPartition(key string, numPartitions int32) int32 {
 	return int32(crc32.ChecksumIEEE([]byte(key)) % uint32(numPartitions))
 }
 
+type recordWriter interface {
+	ProduceSync(context.Context, ...*kgo.Record) kgo.ProduceResults
+	Close()
+}
+
 // Bus produces inference requests/replies over Kafka and coordinates online reply wakeup via Redis.
 type Bus struct {
-	brokers []string
-	writer  *kgo.Client
-	cache   *redis.Client
-	models  *model.Registry
-	limiter QuotaLimiter
+	brokers     []string
+	writer      recordWriter
+	cache       *redis.Client
+	models      *model.Registry
+	limiter     QuotaLimiter
+	poisonPills *prometheus.CounterVec
+
+	gatewayID string
+	waiters   sync.Map // request ID -> chan struct{}
+	muxMu     sync.Mutex
+	muxCtx    context.Context
+	stopMux   context.CancelFunc
+	sub       *redis.PubSub
+	ready     chan struct{}
+	muxDone   chan struct{}
 }
 
 // Open constructs a Bus with explicit Kafka brokers, Redis client, and model registry.
@@ -57,17 +78,131 @@ func Open(brokers []string, cache *redis.Client, models *model.Registry) (*Bus, 
 	if err != nil {
 		return nil, err
 	}
+	return newBus(brokers, writer, cache, models), nil
+}
+
+func newBus(brokers []string, writer recordWriter, cache *redis.Client, models *model.Registry) *Bus {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Bus{
+		muxCtx:  ctx,
+		stopMux: cancel,
 		brokers: append([]string(nil), brokers...),
 		writer:  writer,
 		cache:   cache,
 		models:  models,
 		limiter: RedisQuotaLimiter{Client: cache},
-	}, nil
+		poisonPills: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "inference_poison_pill_total",
+			Help: "Malformed Kafka records successfully forwarded to the inference DLQ.",
+		}, []string{"topic", "group"}),
+	}
+}
+
+func (b *Bus) RegisterMetrics(reg prometheus.Registerer) {
+	reg.MustRegister(b.poisonPills)
 }
 
 func (b *Bus) Close() {
+	b.stopMux()
+	b.muxMu.Lock()
+	sub := b.sub
+	b.muxMu.Unlock()
+	if sub != nil {
+		_ = sub.Close() // Unblock Receive, which can outlive context cancellation.
+		<-b.muxDone
+	}
 	b.writer.Close()
+}
+
+// SetGatewayID configures the reply channel before the first Online call.
+func (b *Bus) SetGatewayID(id string) {
+	b.gatewayID = id
+}
+
+func (b *Bus) onlineReady() <-chan struct{} {
+	b.muxMu.Lock()
+	defer b.muxMu.Unlock()
+	if b.sub == nil && b.muxCtx.Err() == nil {
+		if b.gatewayID == "" {
+			b.gatewayID = uuid.NewString()
+		}
+		b.ready = make(chan struct{})
+		b.muxDone = make(chan struct{})
+		b.sub = b.cache.Subscribe(b.muxCtx)
+		go b.readNotifications()
+	}
+	return b.ready
+}
+
+func (b *Bus) readNotifications() {
+	defer close(b.muxDone)
+	const initial = 100 * time.Millisecond
+	backoff := initial
+	connected := false
+	// go-redis retains the channel and resubscribes on the next connection.
+	err := b.sub.Subscribe(b.muxCtx, gatewayNotifyPrefix+b.gatewayID)
+	for b.muxCtx.Err() == nil {
+		if err != nil {
+			if connected {
+				b.muxMu.Lock()
+				b.ready = make(chan struct{})
+				b.muxMu.Unlock()
+				connected = false
+			}
+			select {
+			case <-b.muxCtx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(2*backoff, time.Second)
+		}
+		var event any
+		event, err = b.sub.Receive(b.muxCtx)
+		if err != nil {
+			continue
+		}
+		switch msg := event.(type) {
+		case *redis.Subscription:
+			if !connected && msg.Kind == "subscribe" {
+				close(b.ready)
+				connected = true
+				backoff = initial
+			}
+		case *redis.Message:
+			if waiter, ok := b.waiters.Load(msg.Payload); ok {
+				select {
+				case waiter.(chan struct{}) <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
+}
+
+func (b *Bus) produce(ctx context.Context, rec *kgo.Record) error {
+	bus.Inject(ctx, rec)
+	return b.writer.ProduceSync(ctx, rec).FirstErr()
+}
+
+// PublishDLQ preserves the original bytes and confirms the write before the source can advance.
+func (b *Bus) PublishDLQ(ctx context.Context, group string, rec *kgo.Record, reason string) error {
+	err := b.produce(bus.Extract(ctx, rec), &kgo.Record{
+		Topic: DLQTopic, Partition: hashPartition(string(rec.Key), 4),
+		Key: rec.Key, Value: rec.Value,
+		Headers: []kgo.RecordHeader{
+			{Key: "dlq_source_topic", Value: []byte(rec.Topic)},
+			{Key: "dlq_source_partition", Value: []byte(strconv.Itoa(int(rec.Partition)))},
+			{Key: "dlq_source_offset", Value: []byte(strconv.FormatInt(rec.Offset, 10))},
+			{Key: "dlq_consumer_group", Value: []byte(group)},
+			{Key: "dlq_error", Value: []byte(reason)},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	b.poisonPills.WithLabelValues(rec.Topic, group).Inc()
+	slog.Warn("inference.poison_pill", "topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset, "group", group, "error", reason)
+	return nil
 }
 
 func (b *Bus) send(ctx context.Context, topic, key string, part int32, value any) error {
@@ -75,7 +210,7 @@ func (b *Bus) send(ctx context.Context, topic, key string, part int32, value any
 	if err != nil {
 		return err
 	}
-	return bus.Send(ctx, b.writer, &kgo.Record{
+	return b.produce(ctx, &kgo.Record{
 		Topic:     topic,
 		Partition: part,
 		Key:       []byte(key),
@@ -108,8 +243,7 @@ func (b *Bus) PublishEval(ctx context.Context, req protocol.InferenceRequest) er
 	return b.send(ctx, evalTopicPrefix+req.ModelID, key, hashPartition(key, 4), req)
 }
 
-// Online enqueues a high-priority online request to Kafka and awaits the reply
-// via Redis Pub/Sub notification (with a single cache check to close the subscribe race).
+// Online publishes after the gateway subscription is acknowledged and waits for a cached reply.
 func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request) (model.Completion, error) {
 	spec, ok := b.models.Get(input.Model)
 	if !ok {
@@ -120,6 +254,13 @@ func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request)
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 	}
+	select {
+	case <-b.onlineReady():
+	case <-ctx.Done():
+		return model.Completion{}, ctx.Err()
+	case <-b.muxCtx.Done():
+		return model.Completion{}, b.muxCtx.Err()
+	}
 	deadline, _ := ctx.Deadline()
 	carrier := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(ctx, carrier)
@@ -127,6 +268,7 @@ func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request)
 		Traceparent: carrier.Get("traceparent"),
 		Lane:        protocol.LaneOnline,
 		RequestID:   uuid.NewString(),
+		ReplyTarget: b.gatewayID,
 		SessionKey:  sessionID,
 		ModelID:     input.Model,
 		Provider:    spec.Provider,
@@ -135,14 +277,9 @@ func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request)
 	}
 
 	replyKey := "inference:reply:" + req.RequestID
-	notifyCh := "inference:notify:" + req.RequestID
-
-	// Subscribe BEFORE producing to Kafka so we never miss the wakeup event.
-	pubsub := b.cache.Subscribe(ctx, notifyCh)
-	defer pubsub.Close()
-	if _, err := pubsub.Receive(ctx); err != nil {
-		return model.Completion{}, fmt.Errorf("subscribe reply channel: %w", err)
-	}
+	ch := make(chan struct{}, 1)
+	b.waiters.Store(req.RequestID, ch)
+	defer b.waiters.Delete(req.RequestID)
 
 	pubCtx, span := otel.Tracer("gateway").Start(ctx, "inference.online_publish")
 	span.SetAttributes(attribute.String("request", req.RequestID), attribute.String("model", spec.ID))
@@ -153,45 +290,32 @@ func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request)
 		return model.Completion{}, err
 	}
 
-	checkCache := func() (model.Completion, bool, error) {
+	fallback := time.NewTicker(time.Second)
+	defer fallback.Stop()
+	for {
 		raw, err := b.cache.Get(ctx, replyKey).Bytes()
 		if errors.Is(err, redis.Nil) {
-			return model.Completion{}, false, nil
+			select {
+			case <-ctx.Done():
+				return model.Completion{}, ctx.Err()
+			case <-b.muxCtx.Done():
+				return model.Completion{}, b.muxCtx.Err()
+			case <-ch:
+			case <-fallback.C:
+			}
+			continue
 		}
 		if err != nil {
-			return model.Completion{}, false, err
+			return model.Completion{}, err
 		}
 		var reply protocol.InferenceReply
 		if err := json.Unmarshal(raw, &reply); err != nil {
-			return model.Completion{}, true, err
+			return model.Completion{}, err
 		}
 		if reply.Error != "" {
-			return model.Completion{}, true, errors.New(reply.Error)
+			return model.Completion{}, errors.New(reply.Error)
 		}
-		return model.Completion{Model: reply.ModelID, Content: reply.Output, Usage: reply.Usage}, true, nil
-	}
-
-	if comp, ready, err := checkCache(); ready || err != nil {
-		return comp, err
-	}
-
-	msgCh := pubsub.Channel()
-	fallback := time.NewTicker(time.Second)
-	defer fallback.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return model.Completion{}, ctx.Err()
-		case <-msgCh:
-			if comp, ready, err := checkCache(); ready || err != nil {
-				return comp, err
-			}
-		case <-fallback.C:
-			if comp, ready, err := checkCache(); ready || err != nil {
-				return comp, err
-			}
-		}
+		return model.Completion{Model: reply.ModelID, Content: reply.Output, Usage: reply.Usage}, nil
 	}
 }
 
@@ -209,19 +333,7 @@ func (b *Bus) consumeReplies(ctx context.Context, group, lane string, process fu
 		}
 		records := fetches.Records()
 		if len(records) > 0 {
-			for _, rec := range records {
-				var reply protocol.InferenceReply
-				if err := json.Unmarshal(rec.Value, &reply); err != nil {
-					return err
-				}
-				if reply.Lane != lane {
-					continue
-				}
-				if err := process(bus.Extract(ctx, rec), reply); err != nil {
-					return err
-				}
-			}
-			if err := client.CommitRecords(ctx, records...); err != nil {
+			if err := b.consumeReplyBatch(ctx, group, lane, records, process, client.CommitRecords); err != nil {
 				return err
 			}
 		}
@@ -230,24 +342,50 @@ func (b *Bus) consumeReplies(ctx context.Context, group, lane string, process fu
 	return ctx.Err()
 }
 
+func (b *Bus) consumeReplyBatch(ctx context.Context, group, lane string, records []*kgo.Record,
+	process func(context.Context, protocol.InferenceReply) error, commit func(context.Context, ...*kgo.Record) error) error {
+	for _, rec := range records {
+		var reply protocol.InferenceReply
+		if err := json.Unmarshal(rec.Value, &reply); err != nil {
+			if err := b.PublishDLQ(ctx, group, rec, err.Error()); err != nil {
+				return err
+			}
+			continue
+		}
+		if reply.Lane != lane {
+			continue
+		}
+		if err := process(bus.Extract(ctx, rec), reply); err != nil {
+			return err
+		}
+	}
+	return commit(ctx, records...)
+}
+
 // OnlineReplies caches incoming online replies in Redis and publishes wakeup signals.
 func (b *Bus) OnlineReplies(ctx context.Context) error {
-	return b.consumeReplies(ctx, "online-gateways", protocol.LaneOnline, func(ctx context.Context, r protocol.InferenceReply) error {
-		ttl := time.Until(r.Deadline)
-		if ttl <= 0 {
-			return nil
-		}
-		raw, err := json.Marshal(r)
-		if err != nil {
-			return err
-		}
-		replyKey := "inference:reply:" + r.RequestID
-		if err := b.cache.SetNX(ctx, replyKey, raw, ttl+time.Second).Err(); err != nil {
-			return err
-		}
-		_ = b.cache.Publish(ctx, "inference:notify:"+r.RequestID, "1").Err()
+	return b.consumeReplies(ctx, "online-gateways", protocol.LaneOnline, b.cacheOnlineReply)
+}
+
+func (b *Bus) cacheOnlineReply(ctx context.Context, r protocol.InferenceReply) error {
+	ttl := time.Until(r.Deadline)
+	if ttl <= 0 {
 		return nil
-	})
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	replyKey := "inference:reply:" + r.RequestID
+	if err := b.cache.SetNX(ctx, replyKey, raw, ttl+time.Second).Err(); err != nil {
+		return err
+	}
+	channel := "inference:notify:" + r.RequestID
+	if r.ReplyTarget != "" {
+		channel = gatewayNotifyPrefix + r.ReplyTarget
+	}
+	_ = b.cache.Publish(ctx, channel, r.RequestID).Err()
+	return nil
 }
 
 // EvalReplies delivers evaluation replies to workers with manual commit after PG durability.

@@ -20,6 +20,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func run() error {
@@ -82,6 +83,9 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		infBus.SetGatewayID(platform.Env("GATEWAY_ID", ""))
+		gw.Registry = prometheus.NewRegistry()
+		infBus.RegisterMetrics(gw.Registry)
 		gw.Queue = infBus.Online
 
 		replyCtx, stopReplies := context.WithCancel(ctx)
