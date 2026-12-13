@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/jackc/pgx/v5"
@@ -133,12 +134,16 @@ func TestFencingMetrics(t *testing.T) {
 	store.Metrics.RegisterMetrics(reg)
 	ctx := context.Background()
 	task := Task{ID: "task", WorkerID: "worker"}
-	for _, op := range []string{"advance", "wait", "finish", "retry", "resume"} {
+	for _, op := range []string{"advance", "renew", "wait", "finish", "retry", "resume"} {
 		switch op {
 		case "advance":
 			ok, err := store.Advance(ctx, task, json.RawMessage(`{}`))
 			if ok || err != nil {
 				t.Fatalf("%v %v", ok, err)
+			}
+		case "renew":
+			if ok, err := store.RenewLease(ctx, task, time.Minute); ok || err != nil {
+				t.Fatalf("renew: %v %v", ok, err)
 			}
 		case "wait":
 			ok, err := store.Wait(ctx, task, protocol.InferenceRequest{})
@@ -168,11 +173,18 @@ func TestFencingMetrics(t *testing.T) {
 	if ok, err := copied.Advance(ctx, task, json.RawMessage(`{}`)); !ok || err != nil {
 		t.Fatalf("%v %v", ok, err)
 	}
+	if ok, err := copied.RenewLease(ctx, task, time.Minute); !ok || err != nil {
+		t.Fatalf("renew: %v %v", ok, err)
+	}
 	outcome.Store("error")
 	if _, err := copied.Advance(ctx, task, json.RawMessage(`{}`)); err == nil {
 		t.Fatal("expected error")
 	}
+	if _, err := copied.RenewLease(ctx, task, time.Minute); err == nil {
+		t.Fatal("expected renew error")
+	}
 	assertCounter(t, reg, "evohelix_scheduler_fencing_rejected_total", "op", "advance", 1)
+	assertCounter(t, reg, "evohelix_scheduler_fencing_rejected_total", "op", "renew", 1)
 	outcome.Store("zero")
 	copied.Metrics = nil
 	if _, err := copied.Advance(ctx, task, json.RawMessage(`{}`)); err != nil {

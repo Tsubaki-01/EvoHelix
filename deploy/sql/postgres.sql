@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS eval_tasks (
     retries           integer     NOT NULL DEFAULT 0,
     first_started     timestamptz,
     lease_expire_at   timestamptz,
+    heartbeat_at      timestamptz,
     wait_id           text,
     wait_request      jsonb,
     wait_deadline     timestamptz,

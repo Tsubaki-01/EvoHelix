@@ -31,6 +31,7 @@ type claimAPI struct {
 	claimed   map[string]bool
 	conflicts int
 	created   []*v1.Pod
+	createErr error
 }
 
 func (a *claimAPI) Update(_ context.Context, pod *v1.Pod, _ metav1.UpdateOptions) (*v1.Pod, error) {
@@ -46,7 +47,43 @@ func (a *claimAPI) Update(_ context.Context, pod *v1.Pod, _ metav1.UpdateOptions
 
 func (a *claimAPI) Create(_ context.Context, pod *v1.Pod, _ metav1.CreateOptions) (*v1.Pod, error) {
 	a.created = append(a.created, pod)
-	return pod, nil
+	return pod, a.createErr
+}
+
+func TestSandboxMaxTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{{"", 600}, {"90", 90}, {"0", 0}, {"-1", 0}, {"bad", 0}} {
+		t.Setenv("SANDBOX_MAX_TIMEOUT_SECONDS", tc.value)
+		cfg, err := ConfigFromEnv()
+		if (err != nil) != (tc.want == 0) || cfg.MaxTimeoutSeconds != tc.want {
+			t.Errorf("max timeout %q: got %d, %v", tc.value, cfg.MaxTimeoutSeconds, err)
+		}
+	}
+}
+
+func TestRunTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		maximum, requested, want int
+	}{{0, 900, 600}, {120, 90, 90}, {60, 90, 60}, {60, 0, 10}} {
+		api := &claimAPI{createErr: errors.New("stop after lease annotation")}
+		p := &Pool{cfg: Config{Mode: "cold", MaxTimeoutSeconds: tc.maximum}, pods: api}
+		p.cfg.ensureDefaultProfile()
+		spec := protocol.SandboxExecSpec{Command: []string{"true"}, TimeoutSeconds: tc.requested}
+		start := time.Now()
+		if _, err := p.Run(context.Background(), spec); !errors.Is(err, api.createErr) {
+			t.Fatal(err)
+		}
+		until, err := time.Parse(time.RFC3339Nano, api.created[0].Annotations[leaseUntilKey])
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease := time.Duration(tc.want+1) * time.Second
+		if until.Before(start.Add(lease)) || until.After(time.Now().Add(lease)) {
+			t.Errorf("maximum=%d requested=%d: got lease %v, want %v", tc.maximum, tc.requested, until.Sub(start), lease)
+		}
+	}
 }
 
 func readyPod(name, profile string) *v1.Pod {

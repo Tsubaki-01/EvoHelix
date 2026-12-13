@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
@@ -39,6 +41,40 @@ func (p *Pool) waitPodReady(ctx context.Context, pod *v1.Pod) error {
 		pod = latest
 	}
 	return nil
+}
+
+// SanitizeFiles filters protected files and directories without changing the input paths.
+func SanitizeFiles(files map[string]string, protected []string) map[string]string {
+	clean := func(name string) string {
+		return path.Clean(strings.ReplaceAll(name, `\`, "/"))
+	}
+	rules := make([]string, 0, len(protected))
+	for _, rule := range protected {
+		if rule != "" {
+			rules = append(rules, clean(rule))
+		}
+	}
+	filtered := make(map[string]string, len(files))
+nextFile:
+	for name, content := range files {
+		p := clean(name)
+		for _, rule := range rules {
+			if p == rule || strings.HasPrefix(p, rule+"/") {
+				continue nextFile
+			}
+		}
+		filtered[name] = content
+	}
+	return filtered
+}
+
+func buildExecPayload(spec protocol.SandboxExecSpec, seconds float64) ([]byte, error) {
+	return json.Marshal(struct {
+		Files        map[string]string `json:"files"`
+		OverlayFiles map[string]string `json:"overlay_files"`
+		Command      []string          `json:"command"`
+		Seconds      float64           `json:"seconds"`
+	}{SanitizeFiles(spec.Files, spec.ProtectedPaths), spec.OverlayFiles, spec.Command, seconds})
 }
 
 func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.SandboxExecSpec, until time.Time) (protocol.SandboxExecResult, error) {
@@ -73,12 +109,7 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.Sandbox
 	if seconds <= 0 {
 		return protocol.SandboxExecResult{}, context.DeadlineExceeded
 	}
-	payload, err := json.Marshal(struct {
-		Files        map[string]string `json:"files"`
-		OverlayFiles map[string]string `json:"overlay_files"`
-		Command      []string          `json:"command"`
-		Seconds      float64           `json:"seconds"`
-	}{spec.Files, spec.OverlayFiles, spec.Command, seconds})
+	payload, err := buildExecPayload(spec, seconds)
 	if err != nil {
 		return protocol.SandboxExecResult{}, err
 	}
@@ -100,6 +131,13 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.Sandbox
 	return res, nil
 }
 
+func (p *Pool) maxTimeoutSeconds() int {
+	if p.cfg.MaxTimeoutSeconds <= 0 {
+		return defaultMaxTimeoutSeconds
+	}
+	return p.cfg.MaxTimeoutSeconds
+}
+
 // Run leases a single-use sandbox Pod, runs the code assertion, and destroys the Pod on exit.
 func (p *Pool) Run(ctx context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error) {
 	if len(spec.Command) == 0 {
@@ -110,7 +148,8 @@ func (p *Pool) Run(ctx context.Context, spec protocol.SandboxExecSpec) (protocol
 	if timeoutSec <= 0 {
 		timeoutSec = 10
 	}
-	until := start.Add(min(29*time.Second, time.Duration(timeoutSec)*time.Second))
+	maxTimeout := time.Duration(p.maxTimeoutSeconds()) * time.Second
+	until := start.Add(min(maxTimeout, time.Duration(timeoutSec)*time.Second))
 	stepCtx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 

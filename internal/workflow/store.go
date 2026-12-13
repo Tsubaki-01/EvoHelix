@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/jackc/pgx/v5"
@@ -86,7 +87,8 @@ func (s Store) Claim(ctx context.Context, workerID string) (*Task, error) {
 		    status          = 'RUNNING',
 		    attempt_id      = attempt_id + 1,
 		    first_started   = coalesce(first_started, now()),
-		    lease_expire_at = now() + interval '30 seconds'
+		    lease_expire_at = now() + interval '30 seconds',
+		    heartbeat_at    = now()
 		FROM next
 		WHERE t.task_id = next.task_id
 		RETURNING ` + taskColumns
@@ -100,13 +102,41 @@ func (s Store) Advance(ctx context.Context, task Task, state json.RawMessage) (b
 		SET current_step      = current_step + 1,
 		    retries           = 0,
 		    step_context_json = $5,
-		    lease_expire_at   = now() + interval '30 seconds'
+		    lease_expire_at   = now() + interval '30 seconds',
+		    heartbeat_at      = now()
 		WHERE ` + ownerGuard
 	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, state)
 	if err == nil && cmd.RowsAffected() == 0 && s.Metrics != nil {
 		s.Metrics.fencingRejected.WithLabelValues("advance").Inc()
 	}
 	return cmd.RowsAffected() == 1, err
+}
+
+// RenewLease extends a running task's lease while the caller still owns the step.
+func (s Store) RenewLease(ctx context.Context, task Task, ttl time.Duration) (bool, error) {
+	if ttl <= 0 {
+		return false, errors.New("lease TTL must be positive")
+	}
+	const query = `
+		UPDATE eval_tasks
+		SET lease_expire_at = now() + make_interval(secs => $5),
+		    heartbeat_at = now()
+		WHERE ` + ownerGuard
+	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, ttl.Seconds())
+	if err == nil && cmd.RowsAffected() == 0 && s.Metrics != nil {
+		s.Metrics.fencingRejected.WithLabelValues("renew").Inc()
+	}
+	return cmd.RowsAffected() == 1, err
+}
+
+// AbortPendingTasks cancels unclaimed tasks for a single job.
+func (s Store) AbortPendingTasks(ctx context.Context, jobID string) (int64, error) {
+	cmd, err := s.DB.Exec(ctx, `
+		UPDATE eval_tasks
+		SET status = 'ABORTED', worker_id = NULL, lease_expire_at = NULL,
+		    wait_id = NULL, wait_request = NULL, wait_deadline = NULL, published = false
+		WHERE job_id = $1 AND status = 'PENDING'`, jobID)
+	return cmd.RowsAffected(), err
 }
 
 // Wait transitions a RUNNING task to WAITING_LLM and persists the outbox request
@@ -206,6 +236,7 @@ func (s Store) Resume(ctx context.Context, reply protocol.InferenceReply, worker
 		    retries           = 0,
 		    status            = 'RUNNING',
 		    lease_expire_at   = now() + interval '30 seconds',
+		    heartbeat_at      = now(),
 		    wait_id           = NULL,
 		    wait_request      = NULL,
 		    wait_deadline     = NULL,

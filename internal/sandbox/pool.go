@@ -36,16 +36,19 @@ const (
 	defaultProfile = "python"
 	leaseTaskKey   = "evohelix.io/task"
 	leaseUntilKey  = "evohelix.io/lease-until"
+
+	defaultMaxTimeoutSeconds = 600
 )
 
 // Config holds explicit K8s sandbox pool settings.
 type Config struct {
-	Namespace        string
-	Image            string
-	Mode             string // "warm" or "cold"
-	Capacity         int
-	RuntimeClassName string
-	Profiles         map[string]string
+	Namespace         string
+	Image             string
+	Mode              string // "warm" or "cold"
+	Capacity          int
+	MaxTimeoutSeconds int
+	RuntimeClassName  string
+	Profiles          map[string]string
 }
 
 func ConfigFromEnv() (Config, error) {
@@ -53,16 +56,21 @@ func ConfigFromEnv() (Config, error) {
 	if err != nil || capacity < 0 {
 		return Config{}, errors.New("SANDBOX_CAPACITY must be a nonnegative integer")
 	}
+	maxTimeout, err := platform.EnvInt("SANDBOX_MAX_TIMEOUT_SECONDS", defaultMaxTimeoutSeconds)
+	if err != nil || maxTimeout <= 0 {
+		return Config{}, errors.New("SANDBOX_MAX_TIMEOUT_SECONDS must be a positive integer")
+	}
 	mode := platform.Env("SANDBOX_MODE", "warm")
 	if mode != "warm" && mode != "cold" {
 		return Config{}, errors.New("SANDBOX_MODE must be warm or cold")
 	}
 	cfg := Config{
-		Namespace:        platform.Env("SANDBOX_NAMESPACE", "evohelix-sandboxes"),
-		Image:            platform.Env("SANDBOX_IMAGE", "evohelix/sandbox:local"),
-		Mode:             mode,
-		Capacity:         capacity,
-		RuntimeClassName: platform.Env("SANDBOX_RUNTIME_CLASS", ""),
+		Namespace:         platform.Env("SANDBOX_NAMESPACE", "evohelix-sandboxes"),
+		Image:             platform.Env("SANDBOX_IMAGE", "evohelix/sandbox:local"),
+		Mode:              mode,
+		Capacity:          capacity,
+		MaxTimeoutSeconds: maxTimeout,
+		RuntimeClassName:  platform.Env("SANDBOX_RUNTIME_CLASS", ""),
 	}
 	if raw := platform.Env("SANDBOX_PROFILES", ""); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &cfg.Profiles); err != nil {
@@ -135,7 +143,7 @@ func NewPool(clientset kubernetes.Interface, restCfg *rest.Config, restAPI rest.
 	if cfg.Mode == "" {
 		cfg.Mode = "warm"
 	}
-	return &Pool{
+	p := &Pool{
 		clientset: clientset,
 		pods:      clientset.CoreV1().Pods(cfg.Namespace),
 		restCfg:   restCfg,
@@ -144,6 +152,8 @@ func NewPool(clientset kubernetes.Interface, restCfg *rest.Config, restAPI rest.
 		notify:    make(chan struct{}, 1),
 		acquireMS: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "evohelix_sandbox_acquire_ms", Help: "Sandbox acquisition and readiness latency in milliseconds.", Buckets: []float64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000}}, []string{"mode", "waited"}),
 	}
+	p.cfg.MaxTimeoutSeconds = p.maxTimeoutSeconds()
+	return p
 }
 
 // Start launches the namespace/label-scoped SharedInformer and waits for initial cache sync.

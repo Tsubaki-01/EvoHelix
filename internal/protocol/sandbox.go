@@ -5,6 +5,7 @@ type SandboxExecSpec struct {
 	Profile        string            `json:"profile,omitempty"`
 	LeaseTags      map[string]string `json:"lease_tags,omitempty"`
 	Files          map[string]string `json:"files"`
+	ProtectedPaths []string          `json:"protected_paths,omitempty"`
 	OverlayFiles   map[string]string `json:"overlay_files,omitempty"`
 	Command        []string          `json:"command"`
 	TimeoutSeconds int               `json:"timeout_seconds"`

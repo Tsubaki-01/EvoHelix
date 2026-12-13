@@ -9,10 +9,12 @@ const (
 	TaskWaitingLLM = "WAITING_LLM"
 	TaskSucceeded  = "SUCCEEDED"
 	TaskFailed     = "FAILED"
+	TaskAborted    = "ABORTED"
 
 	JobPending   = "PENDING"
 	JobRunning   = "RUNNING"
 	JobCompleted = "COMPLETED"
+	JobAborted   = "ABORTED"
 )
 
 type Task struct {
