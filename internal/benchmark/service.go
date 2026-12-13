@@ -49,6 +49,8 @@ func writeResult(w http.ResponseWriter, body any, err error) {
 		code = http.StatusForbidden
 	case errors.Is(err, storage.ErrNotFound):
 		code = http.StatusNotFound
+	case errors.Is(err, storage.ErrExists):
+		code = http.StatusConflict
 	case errors.As(err, &invalid):
 		code = http.StatusBadRequest
 	case errors.As(err, &remote):
@@ -77,6 +79,19 @@ func (s *Service) Handler() http.Handler {
 		writeResult(w, d, err)
 	})
 	mux.HandleFunc("POST /v2/datasets/draft-rubrics", post(s.DraftRubrics))
+	mux.HandleFunc("POST /v2/experiments", post(s.RecordExperiment))
+	mux.HandleFunc("GET /v2/experiments", func(w http.ResponseWriter, r *http.Request) {
+		records, err := s.ListExperiments(r.Context(), r.URL.Query().Get("dataset_version"))
+		writeResult(w, records, err)
+	})
+	mux.HandleFunc("GET /v2/experiments/pareto", func(w http.ResponseWriter, r *http.Request) {
+		records, err := s.ParetoExperiments(r.Context(), r.URL.Query().Get("dataset_version"))
+		writeResult(w, records, err)
+	})
+	mux.HandleFunc("GET /v2/experiments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		record, err := s.GetExperiment(r.Context(), r.PathValue("id"))
+		writeResult(w, record, err)
+	})
 	mux.HandleFunc("GET /v2/triage", func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.ListTriage(r.Context(), r.URL.Query().Get("status"))
 		writeResult(w, items, err)

@@ -1,6 +1,10 @@
 package protocol
 
-import "time"
+import (
+	"cmp"
+	"slices"
+	"time"
+)
 
 type PlatformEndpoints struct {
 	SchedulerURL string `json:"scheduler_url"`
@@ -116,4 +120,67 @@ type MineReport struct {
 	TriageAdded    int              `json:"triage_added"`
 	Triggered      bool             `json:"triggered"`
 	TriggerID      string           `json:"trigger_id"`
+}
+
+type ExperimentMetrics struct {
+	PassRate      float64 `json:"pass_rate"`
+	PassPowK      float64 `json:"pass_pow_k"`
+	PassAtK       float64 `json:"pass_at_k"`
+	ToolErrorRate float64 `json:"tool_error_rate"`
+	CostMicros    int64   `json:"cost_micros"`
+	P99LatencyMS  int64   `json:"p99_latency_ms"`
+	SafetyVetos   int64   `json:"safety_vetos"`
+}
+
+type ExperimentRecord struct {
+	ExperimentID    string            `json:"experiment_id"`
+	ParentID        string            `json:"parent_id,omitempty"`
+	ParentVersion   string            `json:"parent_version"`
+	ConfigVersion   string            `json:"config_version"`
+	DatasetVersion  string            `json:"dataset_version"`
+	JobID           string            `json:"job_id,omitempty"`
+	ReleaseID       string            `json:"release_id,omitempty"`
+	Hypothesis      string            `json:"hypothesis,omitempty"`
+	MutationSummary string            `json:"mutation_summary,omitempty"`
+	Metrics         ExperimentMetrics `json:"metrics"`
+	Status          string            `json:"status"`
+	Tags            map[string]string `json:"tags,omitempty"`
+	CreatedAt       time.Time         `json:"created_at"`
+}
+
+func dominates(a, b ExperimentMetrics) bool {
+	return a.PassRate >= b.PassRate && a.PassPowK >= b.PassPowK &&
+		a.CostMicros <= b.CostMicros && a.P99LatencyMS <= b.P99LatencyMS &&
+		(a.PassRate > b.PassRate || a.PassPowK > b.PassPowK ||
+			a.CostMicros < b.CostMicros || a.P99LatencyMS < b.P99LatencyMS)
+}
+
+// ParetoFrontier keeps all non-dominated experiments, including objective ties.
+func ParetoFrontier(records []ExperimentRecord) []ExperimentRecord {
+	eligible := make([]ExperimentRecord, 0, len(records))
+	for _, r := range records {
+		if r.Metrics.SafetyVetos > 0 || r.Status == "rejected_safety" {
+			continue
+		}
+		eligible = append(eligible, r)
+	}
+	slices.SortFunc(eligible, func(a, b ExperimentRecord) int {
+		return cmp.Or(
+			cmp.Compare(b.Metrics.PassRate, a.Metrics.PassRate),
+			cmp.Compare(b.Metrics.PassPowK, a.Metrics.PassPowK),
+			cmp.Compare(a.Metrics.CostMicros, b.Metrics.CostMicros),
+			cmp.Compare(a.Metrics.P99LatencyMS, b.Metrics.P99LatencyMS),
+			cmp.Compare(a.ExperimentID, b.ExperimentID),
+		)
+	})
+	// In this order every possible dominator precedes the current record.
+	frontier := eligible[:0]
+	for _, r := range eligible {
+		if !slices.ContainsFunc(frontier, func(other ExperimentRecord) bool {
+			return dominates(other.Metrics, r.Metrics)
+		}) {
+			frontier = append(frontier, r)
+		}
+	}
+	return frontier
 }
