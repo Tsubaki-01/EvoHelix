@@ -1,8 +1,8 @@
 # System Architecture Overview
 
-**EvoHelix** is a distributed AgentOps platform designed around one core invariant: **improving an AI agent continuously must never degrade online serving stability, cause external side effects during evaluation, or lose state across crashes**.
+**EvoHelix** is a **pure-platform distributed AgentOps & evaluation infrastructure** designed around two core invariants: **improving an AI agent continuously must never degrade online serving stability, cause external side effects during evaluation, or lose state across crashes**, and **the platform core must remain completely decoupled from both agent execution loops and optimization/mutation algorithms**.
 
-To enforce that invariant, EvoHelix splits workloads into six loosely coupled subsystems backed by purpose-fit storage engines.
+To enforce those invariants, EvoHelix splits workloads into four strictly layered package tiers enforced at compile time (`internal/arch_test.go`), 9 independent runtime services, and two external HTTP SPIs ([Double-SPI Integration Reference](../reference/spi.md)).
 
 ---
 
@@ -10,45 +10,61 @@ To enforce that invariant, EvoHelix splits workloads into six loosely coupled su
 
 ```mermaid
 flowchart TB
+    subgraph External["External Pluggable SPIs (Zero Built-in Agent Loop / Zero Built-in RSI Algorithms)"]
+        ExtAgent["External TargetAgent<br/>(POST /v1/invoke)"]
+        ExtOpt["External RSIOptimizer<br/>(POST /v1/optimize)"]
+    end
+
     subgraph Online["Online Serving & Capture Plane"]
-        Clients["Online Clients"] --> GW["Gateway Replicas<br/>Pure SSE/HTTP Pass-Through + Session-Sticky Router<br/>Dual Vyukov Rings + 256 MiB Budget + WAL"]
-        GW -->|"Forwarded + X-Config-*"| Agent["Target Agent / Testbed Mock Agent"]
+        Clients["Online Clients"] --> GW["Gateway Replicas<br/>Pure Edge Proxy + X-Config-Ref + Implicit Feedback<br/>Dual Vyukov Rings + 256 MiB Budget + WAL"]
+        GW -->|"Forwarded + X-Config-*"| ExtAgent
         GW -->|"prod.traces (LZ4, acks=1)"| Kafka[("Kafka")]
-        GW -->|">64 KiB payloads"| MinIO[("MinIO")]
-        GW -.->|"1s fast buckets"| Rel["Release Controller<br/>(Pure Infra Control Plane)"]
+        GW -->|">64 KiB payloads (traces/*)"| MinIO[("MinIO")]
+        GW -.->|"1s fast buckets"| Rel["Release Controller<br/>5-Dim Pareto + Two-Stage Sealed Gate"]
         GW -.->|"Watch /evohelix/config/route"| Etcd[("etcd")]
     end
 
-    subgraph Storage["OLAP & Evolution Plane"]
-        Kafka --> Ingester["Trace Ingester"] --> CK[("ClickHouse<br/>traces MergeTree")]
-        CK -->|"Badcase Mining + PII Mask"| Evo["Evolution Worker<br/>(Independent RSI Plugin)"]
-        Evo -->|"HTTP Config / Dataset / Release APIs"| Rel
+    subgraph Benchmark["OLAP, Diagnostics & Benchmark Plane (Zero PG / Zero etcd)"]
+        Kafka --> Ingester["Trace Ingester (Pure ETL)"] --> CK[("ClickHouse<br/>traces + trace_evaluations")]
+        Kafka -.->|"Independent Group: evohelix-online-eval"| Bmk["Benchmark Service<br/>Mining / PII / Coreset / ASI Diagnostics<br/>Auto-Rubric / HITL Triage / Experiment Ledger & Pareto"]
+        Bmk -->|"Append trace_evaluations"| CK
+        Bmk <-->|"benchmark/* & visible artifacts/*"| MinIO
+        Bmk -->|"Webhook POST /v1/optimize"| ExtOpt
+        ExtOpt <-->|"Visible Diagnostics / Ledger / Pareto"| Bmk
+        ExtOpt -->|"POST /releases"| Rel
     end
 
     subgraph Eval["Distributed Evaluation & Sandbox Plane"]
-        Rel -->|"Paired Baseline & Candidate Jobs"| PG[("PostgreSQL<br/>State Machine & Outbox")]
-        Sched["Scheduler (etcd Leader)"] <-->|"Expand / Lease Reclaim / Outbox"| PG
+        Rel -->|"Visible & Sealed Eval Jobs"| PG[("PostgreSQL<br/>State Machine & Outbox")]
+        Rel -.->|"Exclusive datasets/sealed/*"| MinIO
+        Sched["Scheduler (etcd Leader)<br/>Funnel Early-Abort & AB-Compare"] <-->|"Expand / Lease Reclaim / Outbox"| PG
+        ExtOpt <-->|"Configs / Visible Datasets / Jobs / AB-Compare"| Sched
         Sched -->|"llm.req.eval.<model>"| Kafka
-        Worker["Eval Workers (KEDA 0..8)"] <-->|"SKIP LOCKED / Fencing CAS"| PG
-        Worker -->|"L1 / L2 / L3 Replay"| Proxy["Replay Proxy<br/>Redis + MinIO + PG Advisory Lock"]
-        Worker -->|"WebSocket/SPDY Exec"| Sandbox["K8s Warm Pod Pool<br/>evohelix-sandboxes"]
+        Worker["Eval Workers (KEDA 0..8)"] <-->|"SKIP LOCKED / 10s RenewLease CAS"| PG
+        Worker -->|"TargetAgent SPI: POST /v1/invoke"| ExtAgent
+        ExtAgent -->|"L1 / L2 / L3 + SessionOverlay + WriteAudit"| Proxy["Replay Proxy<br/>4-Shard LRU + PG Advisory Lock"]
+        Worker -->|"ProtectedPaths + Read-Only Overlay"| Sandbox["K8s Warm Pod Pool<br/>evohelix-sandboxes"]
     end
 
-    subgraph Inference["Async Pull Inference Plane"]
+    subgraph Inference["Metered Async Pull Inference Plane"]
+        ExtAgent -->|"OpenAI /v1/chat/completions + Cost Cap"| IProxy["Inference Proxy (:8089)<br/>SubmitSync + Redis Usage Metering"]
+        IProxy <-->|"SubmitSync -> llm.reply.events [0,1]"| Kafka
         Kafka -->|"llm.req.online + llm.req.eval.*"| Consumer["Model Consumer<br/>Per-Model Pools + 9:1 Fair Slots"]
         Consumer <-->|"Lua Dual RPM/TPM"| Redis[("Redis")]
+        IProxy <-->|"inference:usage:<exec_id> & Pub/Sub Mux"| Redis
         Consumer --> Upstream["LLM Providers / Testbed Mock LLM"]
-        Consumer -->|"llm.reply.events [0,1]=online [2,3]=eval"| Kafka
-        Kafka -.->|"eval replies"| Worker
-        Kafka -.->|"online replies -> Redis Pub/Sub"| GW
+        Consumer -->|"llm.reply.events [0,1]=sync [2,3]=async eval"| Kafka
+        Kafka -.->|"async judge replies [2,3]"| Worker
     end
 
     subgraph Observability["Observability & Control"]
         GW -.-> Prom[("Prometheus (1s scrape)")]
         Proxy -.-> Prom
+        IProxy -.-> Prom
         Consumer -.-> Prom
         Sched -.-> Prom
-        Rel -.->|"30s slow window"| Prom
+        Bmk -.->|"evohelix_online_eval_* Counter"| Prom
+        Rel -.->|"30s slow + semantic window"| Prom
         Rel -->|"Generation CAS"| Etcd
         Prom --> Grafana["Grafana (15 Panels)"]
     end
@@ -58,16 +74,16 @@ flowchart TB
 
 ## 2. Storage & State Boundaries
 
-Each storage system owns a single class of state—no dual-write ambiguity across OLTP, OLAP, and blob tiers:
+Each storage system owns a single class of state, and MinIO enforces strict single-writer prefix ownership—eliminating cross-service write collisions and L3 holdout leakage:
 
-| Store | Role | Key Data Structures |
+| Store | Role | Key Data Structures & Ownership |
 | :--- | :--- | :--- |
-| **PostgreSQL** (`deploy/sql/postgres.sql`) | Strongly consistent OLTP state machine | `eval_jobs`, `eval_tasks` (`idx_eval_tasks_pending` partial index, `attempt_id`, `lease_expire_at`, Transactional Outbox), `eval_results`, `config_releases`, `release_history`, `gateway_seconds` (`idx_gateway_seconds_unix` + 24h leader GC protecting active rollouts), `gateway_current_route`, plus transaction advisory locks for `replay-proxy` |
+| **PostgreSQL** (`deploy/sql/postgres.sql`) | Strongly consistent OLTP state machine | `eval_jobs` (`trials_per_case`, `mode`, `early_abort`, `is_sealed`), `eval_tasks` (`trial_idx`, `heartbeat_at`, `ABORTED` status, `idx_eval_tasks_pending`, `attempt_id`, `lease_expire_at`, Transactional Outbox), `eval_results` (`(job_id, case_id, trial_idx)` PK, `cost_micros`, `artifacts_ref`, `rubric_results`, `write_checks`, `safety_veto`), `config_releases` (`sealed_dataset_version`, `sealed_*_job_id`, `sealed_gate_result`), `release_history`, `gateway_seconds` (24h GC), `gateway_current_route`, and `replay-proxy` advisory locks |
 | **etcd** | Linearizable coordination & low-latency config distribution | `/evohelix/config/versions/<ver>` (immutable `ConfigEnvelope`), `/evohelix/config/route` (canary routing pointer guarded by `generation` CAS), `/evohelix/scheduler/leader`, `/evohelix/release/leader`, `/evohelix/gateways/<id>` (6s dynamic gateway leases), `/workers/<id>` (6s worker liveness leases) |
-| **Kafka** | Durable asynchronous streaming & physical model isolation | `prod.traces`, `llm.req.online`, `llm.req.eval.<model>` (4 partitions each), `llm.reply.events` (partitions `0,1` online / `2,3` eval), `llm.dlq` (poison-pill dead-letter queue) |
-| **ClickHouse** (`deploy/sql/clickhouse.sql`) | Append-only OLAP trace analytics | `traces` (`MergeTree PARTITION BY toYYYYMM(occurred_at) ORDER BY (toDate(occurred_at), trace_id, event_id) TTL toDateTime(occurred_at) + INTERVAL 30 DAY DELETE`) feeding periodic badcase mining |
-| **MinIO** | Immutable object & blob storage (`If-None-Match: *`) | `bodies/<event_id>/<field>` (>64 KiB concurrent offloads), `datasets/<ver>.json`, `recordings/<b64(set)>/draft|index|live-cache`, `recording-indexes/`, `recording-objects/`, `evolution/leads/latest.json` |
-| **Redis** | Sub-millisecond coordination & hot caching | `inference:quota:<provider>:<model>` (Lua continuous RPM/TPM buckets), `inference:reply:<id>` + `inference:notify:gw:<gateway_id>` (single-connection multiplexed Pub/Sub wakeup), `evo:record:<key>` (1h replay proxy cache) |
+| **Kafka** | Durable asynchronous streaming & physical model isolation | `prod.traces` (consumed independently by `trace-ingesters` and `evohelix-online-eval`), `llm.req.online`, `llm.req.eval.<model>` (4 partitions each), `llm.reply.events` (partitions `0,1` sync HTTP replies `ReplyTarget != ""` / `2,3` async PG Outbox Judge replies `ReplyTarget == ""`), `llm.dlq` |
+| **ClickHouse** (`deploy/sql/clickhouse.sql`) | Append-only OLAP trace & semantic evaluation analytics | `traces` (30-day TTL, including `signal_type`, `signal_value`, `correction_text`, `loop_detected`) written exclusively by `trace-ingester`; append-only `trace_evaluations` (30-day TTL, zero `ALTER TABLE UPDATE` mutations) written exclusively by `benchmark-service` |
+| **MinIO** | Single-writer immutable object & blob storage | `traces/*` / `bodies/*` (`gateway` offload), `recordings/*` (`replay-proxy`), `datasets/visible/*` (`scheduler`), `datasets/sealed/*` (exclusive `release-controller` write), `artifacts/*` (`worker`, skipped when `is_sealed=true`), `benchmark/*` (`benchmark-service`: `triage/`, `experiments/`) |
+| **Redis** | Sub-millisecond coordination, metering & hot caching | `inference:quota:<provider>:<model>` (Lua continuous RPM/TPM buckets), `inference:reply:<id>` + `inference:notify:gw:<id>` (single-connection multiplexed Pub/Sub wakeup), `inference:usage:<execution_id>` (authoritative token/cost/turn metering), `evo:record:<key>` (1h replay proxy cache) |
 
 ---
 
@@ -97,61 +113,65 @@ flowchart TD
 ```
 
 - **Record vs. Seal Consistency**: `Record` acquires a shared PostgreSQL advisory lock (`pg_advisory_xact_lock_shared`) while `Seal` acquires an exclusive lock (`pg_advisory_xact_lock`) keyed by recording set name, guaranteeing zero concurrent recordings are dropped when freezing an immutable manifest.
-- **Sharded LRU Hot Cache, $O(1)$ Indexes & Write-Intent Audit**: Immutable sealed sets are cached in a 4-shard bounded LRU (32 sets + `singleflight` coalescing) with pre-built $O(1)$ `exact` and `biz` per-case lookup maps (never caching mutable `draft/` or `live-cache/`). Replay write invocations are recorded in bounded `WriteAudit` (`GET /v2/executions/{id}/writes`) alongside an optional zero-overhead `OverlayStore` hook.
+- **Sharded LRU Hot Cache, $O(1)$ Indexes, Stateful `SessionOverlay` & Write-Intent Audit**: Immutable sealed sets are cached in a 4-shard bounded LRU (32 sets + `singleflight` coalescing) with pre-built $O(1)$ `exact` and `biz` per-case lookup maps (never caching mutable `draft/` or `live-cache/`). Replay write invocations are captured in bounded `WriteAudit` (exposed via slash-safe `GET /v2/executions/{id}/writes`) and applied to an execution-scoped `SessionOverlay` (`internal/proxy/overlay.go`) so subsequent reads within the same attempt reflect prior mocked writes while keeping sealed responses immutable.
 
-### 3.3 Distributed Workflow State Machine & Evaluation Engine (`cmd/scheduler`, `cmd/worker`, `internal/workflow`, `internal/eval`)
+### 3.3 Distributed Workflow State Machine & Double-SPI Evaluation Engine (`cmd/scheduler`, `cmd/worker`, `internal/workflow`, `internal/eval`, `internal/runner`)
 
-The evaluation plane separates PostgreSQL step scheduling (`internal/workflow` — `FOR UPDATE SKIP LOCKED` claiming, Fencing Token CAS, `OutboxBridge`, and lease recovery) from evaluation domain orchestration (`internal/eval` — `CaseState`, `ReduceReply`, `RulesPass`, `Jobs`, `Engine`, and `Worker`).
+The evaluation plane separates PostgreSQL step scheduling (`internal/workflow` — `FOR UPDATE SKIP LOCKED` claiming, `RenewLease` Fencing CAS heartbeats, `AbortPendingTasks`, `OutboxBridge`, and lease recovery) from SPI evaluation orchestration (`internal/runner`, `internal/eval` — `HTTPRunner`, `RunWithLease`, `CaseState`, structured Rubric & Write-Intent grading, `Jobs`, `Engine`, and configurable-drain `Worker`).
 
-Each evaluation case executes as a durable multi-step state machine in PostgreSQL:
+Each evaluation trial executes as a durable 4-stage SPI state machine in PostgreSQL using attempt-scoped `execution_id = "<task_id>/<attempt_id>"`:
 
-- **Step `0`**: Initial planning LLM call (`WAITING_LLM`).
-- **Steps `1 .. N`**: Sequential tool replay calls via `replay-proxy`.
-- **Step `N + 1`**: Post-tool synthesis LLM call (`WAITING_LLM`).
-- **Step `N + 2`** *(optional)*: Hardened Kubernetes sandbox code assertion.
-- **Final step**: Deterministic rule oracle (regex, JSON Schema, exact match) followed by optional LLM-as-a-Judge (`WAITING_LLM`, separate `judge_tokens` accounting).
+- **Step `0` (`InvokeAgent`)**: Invokes the external `TargetAgent` SPI (`POST /v1/invoke`, supporting `full` and `prefix_fork`) wrapped in `runner.RunWithLease` (`10s` PG `RenewLease` Fencing CAS heartbeat; immediate HTTP context cancellation on ownership loss), then fetches authoritative token and `cost_micros` usage from `cmd/inference-proxy`.
+- **Step `1` (`VerifySandbox`, optional)**: Merges agent `patch_files` onto workspace files, strips `ProtectedPaths`, overlays read-only `overlay_files` (`0444`), and runs code assertions inside a single-use Kubernetes sandbox pod under `RunWithLease`.
+- **Step `2` (`Evaluate` + optional async Judge)**: Checks deterministic rules (regex, JSON Schema, exact match) and `WriteIntentAssertion` rules against `replay-proxy`'s `GET /v2/executions/{id}/writes`. When a structured Rubric or free-text rubric is configured, dispatches the full trajectory (`input`, `output`, `messages`, `steps`, `git_diff`, `rubric_items`) to a heterogeneous Judge model via `WAITING_LLM` Outbox and scores via `protocol.ScoreRubric` (`essential`/`important`/`pitfall`/`veto` + verbatim `evidence`).
+- **Finish**: Archives trajectory JSON to MinIO `artifacts/<job_id>/<case_id>/trial-<idx>.json` **only when `!task.IsSealed`** (sealed jobs skip MinIO uploads completely), then commits `eval_results` atomically under Fencing CAS.
+
+`cmd/scheduler` expands multi-trial jobs (`trials_per_case`), runs the Funnel `early_abort` reaper (`AbortPendingTasks` on `min_pass_rate` or `max_safety_vetos` breach), finalizes jobs once active (`PENDING`/`RUNNING`/`WAITING_LLM`) tasks reach `0` (marking `ABORTED` vs. `COMPLETED` with `pass@k`/`pass^k` summary), enforces `403 Forbidden` on external reads of sealed jobs, and provides stateless `POST /v2/jobs/ab-compare` and `GET /v2/jobs/compare`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PENDING : Scheduler expands eval_job
-    PENDING --> RUNNING : Worker Claim (FOR UPDATE SKIP LOCKED)<br/>attempt_id++, 30s PG lease
-    RUNNING --> WAITING_LLM : Outbox Wait (Fencing CAS)<br/>published=false, wait_deadline
-    WAITING_LLM --> RUNNING : Worker Resume on Kafka reply<br/>(attempt_id + step + wait_id match)
-    RUNNING --> PENDING : Retry / Dead Worker (6s etcd) / Lease Expired (30s PG)<br/>attempt_id++, retries++ (max 2)
+    [*] --> PENDING : Scheduler expands eval_job (k trials)
+    PENDING --> ABORTED : Funnel early_abort reaper
+    PENDING --> RUNNING : Worker Claim (FOR UPDATE SKIP LOCKED)<br/>attempt_id++, 30s PG lease + 10s RenewLease
+    RUNNING --> WAITING_LLM : Async Judge Outbox Wait (Fencing CAS)<br/>published=false, wait_deadline
+    WAITING_LLM --> RUNNING : Worker Resume on Kafka reply [2,3]<br/>(attempt_id + step + wait_id match)
+    RUNNING --> PENDING : Retry / Dead Worker (6s etcd) / Lease Expired<br/>attempt_id++, retries++ (max 2)
     WAITING_LLM --> PENDING : Wait deadline exceeded<br/>attempt_id++, retries++ (max 2)
     RUNNING --> SUCCEEDED : Finish (Fencing CAS) -> Upsert eval_results
-    RUNNING --> FAILED : Max retries exhausted or fatal rule error
+    RUNNING --> FAILED : Max retries exhausted or agent/rule failure
     WAITING_LLM --> FAILED : Max retries exhausted
     SUCCEEDED --> [*]
     FAILED --> [*]
+    ABORTED --> [*]
 ```
 
-- **Fencing Token CAS**: Every state mutation (`Advance`, `Wait`, `Finish`, `Retry`) checks `task_id AND attempt_id AND current_step AND worker_id AND status = 'RUNNING' AND lease_expire_at > clock_timestamp()`. Any zombie worker whose lease expired sees `RowsAffected() == 0` and cannot corrupt newer attempts.
-- **Transactional Outbox**: Transitioning to `WAITING_LLM` writes `wait_request` atomically inside PostgreSQL (`published = false`). The `scheduler` leader sweeps unpublished rows every `200 ms`, produces to `llm.req.eval.<model>`, and marks `published = true`, preventing crash gaps between DB commit and Kafka delivery.
+- **Fencing Token CAS**: Every state mutation (`RenewLease`, `Advance`, `Wait`, `Finish`, `Retry`) checks `task_id AND attempt_id AND current_step AND worker_id AND status = 'RUNNING' AND lease_expire_at > clock_timestamp()`. Any zombie worker whose lease expired sees `RowsAffected() == 0`, immediately cancels its in-flight agent/sandbox context, and cannot corrupt newer attempts.
+- **Transactional Outbox**: Transitioning to `WAITING_LLM` writes `wait_request` and updated `step_context_json` atomically inside PostgreSQL (`published = false`). The `scheduler` leader sweeps unpublished rows every `200 ms`, produces to `llm.req.eval.<model>`, and marks `published = true`.
 
-### 3.4 Async Pull Inference Bus (`cmd/model-consumer`, `internal/inference`)
+### 3.4 Standalone Inference Proxy & Async Pull Bus (`cmd/inference-proxy`, `cmd/model-consumer`, `internal/inference`)
 
-- **Physical Per-Model Isolation**: Each registered model runs its own goroutine pool reading `llm.req.online` (filtered by model) and `llm.req.eval.<model>`. Throttling or slowing one model cannot fill buffers or stall another model.
-- **9:1 Guaranteed-Floor Fair Slots**: `FairSlotScheduler` enforces `MODEL_TOTAL_SLOTS` (default `100`) and `MODEL_ONLINE_MAX_SLOTS` (default `90`), guaranteeing `eval` a `10`-slot floor under sustained online pressure while allowing `eval` to borrow `100%` of slots whenever `online` is idle.
-- **Distributed Redis Lua Dual Token Buckets**: `dualTokenBucketScript` refills continuous RPM and TPM buckets using Redis `TIME` (eliminating fixed-minute boundary spikes) and reserves 1 second of burst headroom (`rpm - rpm/60`) so network transit jitter does not trigger upstream HTTP 429s.
-- **Non-Blocking Fair Scheduling & Poison-Pill Isolation**: `scheduleModel` uses per-lane non-blocking backoff timers so a TPM-throttled `eval` request never head-of-line blocks `online` admission. Malformed Kafka payloads are quarantined to `llm.dlq` (`inference_poison_pill_total`) while advancing offsets cleanly.
-- **Multiplexed Online Reply Wakeup**: Each gateway maintains a **single** persistent Redis Pub/Sub connection (`inference:notify:gw:<gateway_id>`) dispatching notifications to `sync.Map` waiters, collapsing 2,000 concurrent queued requests down to 1 connection.
+- **Standalone Metered Proxy (`cmd/inference-proxy`)**: Decoupled from online edge `cmd/gateway`, `cmd/inference-proxy` (`:8089`) exposes OpenAI-compatible `POST /v1/chat/completions` (preserving `tools`, `tool_calls`, `tool_call_id`, `temperature`, `finish_reason`), computes authoritative per-execution token and `cost_micros` totals in Redis (`GET /internal/executions/{id}/usage`), and returns HTTP `429` (`budget_exceeded`) when `X-EvoHelix-Max-Cost-Micros` is exhausted.
+- **Unified `SubmitSync` Routing (Zero Eval-Worker Collisions)**: `inference.Bus` partitions `llm.reply.events` strictly by `ReplyTarget != ""` (synchronous HTTP proxy replies for both `online` and `eval` lanes → partitions `[0,1]`, consumed by `inference-sync-replies` via single-connection Redis Pub/Sub multiplexing) vs. `ReplyTarget == ""` (async PG Outbox Judge replies → partitions `[2,3]`, waking KEDA-scaled `eval-workers`).
+- **Physical Per-Model Isolation & 9:1 Fair Slots**: `cmd/model-consumer` runs one independent goroutine pool per registered model with `FairSlotScheduler` (`9:1` guaranteed floor + `100%` idle borrowing), non-blocking per-lane quota backoff timers, Redis Lua continuous dual RPM/TPM buckets, and `llm.dlq` poison-pill isolation.
 
 ### 3.5 Hardened Kubernetes Sandbox Pool & KEDA (`internal/sandbox`, `deploy/k8s/`)
 
-- **One-Shot Warm Pool**: `scheduler` reconciles `SANDBOX_CAPACITY` pre-warmed pods via a namespace/label-scoped `SharedInformer` and reaps expired/orphaned pods via `evohelix.io/lease-until` annotations.
-- **Randomized Optimistic Leasing & Multi-Profile RuntimeClass**: Workers filter ready pods by `evohelix.io/profile` (`SANDBOX_PROFILES`), start probing from a randomized offset (`math/rand/v2`) to cut 409 `resourceVersion` CAS conflicts, and optionally enforce kernel isolation via `SANDBOX_RUNTIME_CLASS` (`gvisor` / `kata`).
-- **Destroy-on-Exit**: After executing `python /opt/evohelix/run.py` over WebSocket/SPDY `pods/exec`, the worker immediately deletes the pod (`GracePeriodSeconds: 0`, UID precondition) so no state leaks across tasks.
-- **Dual-Trigger KEDA Scaling**: `deploy/k8s/scaler.yaml` scales `eval-worker` `0 → 8 → 0` when either PostgreSQL has `PENDING`/`RUNNING` tasks OR Kafka `llm.reply.events` partitions `2,3` (eval replies) have consumer lag.
+- **One-Shot Warm Pool & Configurable Timeouts**: `scheduler` reconciles `SANDBOX_CAPACITY` pre-warmed pods via a `SharedInformer` and reaps expired/orphaned pods via `evohelix.io/lease-until`. Execution deadlines scale up to `SANDBOX_MAX_TIMEOUT_SECONDS` (default `600s`).
+- **Tamper-Proof `ProtectedPaths` & Read-Only `OverlayFiles`**: Before marshaling files to `python /opt/evohelix/run.py`, `internal/sandbox.SanitizeFiles` strips agent-modified files matching `ProtectedPaths` (normalized against path separators and `..`). Inside the pod, `run.py` applies trusted `overlay_files` after `files`, marks them read-only (`0444`) during subprocess execution, and restores permissions before temp-dir cleanup.
+- **Randomized Optimistic Leasing & Dual-Trigger KEDA**: Workers filter ready pods by `evohelix.io/profile` (`SANDBOX_PROFILES`), probe from randomized offsets (`math/rand/v2`), optionally enforce `SANDBOX_RUNTIME_CLASS` (`gvisor`/`kata`), destroy pods immediately on exit, and scale `0 → 8 → 0` via KEDA on PostgreSQL active tasks and Kafka `llm.reply.events` partitions `2,3`.
 
-### 3.6 Release Control Plane & Independent Evolution Worker (`cmd/release-controller`, `cmd/evolution-worker`, `internal/release`, `internal/evolution`)
+### 3.6 Two-Stage Sealed Release Gate, Online Semantic Breaker & Benchmark Service (`cmd/release-controller`, `cmd/benchmark-service`, `internal/release`, `internal/benchmark`)
 
-- **Control-Plane Isolation**: `cmd/release-controller` connects only to PostgreSQL, etcd, Prometheus, and `scheduler` HTTP summaries—never ClickHouse, MinIO, or LLMs. `cmd/evolution-worker` runs offline ClickHouse badcase mining, PII redaction, deterministic 20/80 train/regression splitting, and pluggable strategies (`few_shot` / `llm_diff`), communicating with `scheduler` and `release-controller` exclusively over HTTP (`GET/PUT /configs/{version}`, `PUT /datasets/{version}`, `GET/POST /releases`).
-- **Paired 4-Metric Offline Gate**: Both baseline and candidate jobs execute on the identical frozen dataset and recording set. Passing requires strict improvement on `primary_metric`, zero regressions on `pass_rate`, `tool_error_rate`, and `p99_latency_ms`, and `avg_agent_tokens` strictly under `+10%` (`10 * cand < 11 * base`) with `judge_tokens` tracked independently.
-- **Stepped Rollout & Dual-Path Rollback**:
+- **Cross-Model 5-Dimensional Pareto Gate & Exclusive Sealed Gate (`cmd/release-controller`)**:
+  - Cross-model comparisons are supported natively (e.g., migrating to a cheaper model with `primary_metric: "cost_micros"`). `EvaluateGateWithTrials` reuses Layer 0 `protocol.SummarizeResults` and `CompareRuns` across reliability (`pass_rate`, `pass^k`, `pass@k`, Win/Loss), `tool_error_rate`, `cost_micros`/token ROI, `p99_latency_ms`, and `safety_veto` (immediate `REJECTED_SAFETY`).
+  - `release-controller` owns the exclusive write-only `PUT /v2/sealed-datasets/{version}` control plane writing `datasets/sealed/*` in MinIO. Releases configured with `sealed_dataset_version` execute in two stages: visible evaluation runs first (`GATE_PENDING`; failures reject immediately with zero wasted sealed compute), then passing candidates advance to `SEALED_GATE_PENDING` and receive an aggregate-only verdict (`READY_FOR_CANARY`, `REJECTED_OVERFIT`, `REJECTED_SAFETY`, or `GATE_REJECTED`) with sealed job IDs stripped from HTTP responses.
+- **Stepped Rollout & Dual-Path + Semantic Circuit Breaking**:
   - **Session-Sticky Routing**: Gateways hash `crc32(session_id) % 100 < canary_ratio` through `5% → 25% → 50% → 100%` (with optional `manual_at` gate).
-  - **Fast Path (`≤ 5s` E2E)**: Gateways push completed 1-second full-traffic buckets to `POST /gateway-seconds`. Three consecutive complete 1-second buckets with `≥ 50` candidate samples and `> 20%` error rate trigger immediate rollback via etcd `generation` CAS.
-  - **Slow Path (`≤ 3s` post-trip convergence)**: Once per second over a 30-second Prometheus sliding window, sustained candidate error regression (`>= 5%` and `> control + error_tolerance`) or P99 latency degradation (`> control * (1 + latency_tolerance)`) for `consecutive` checks triggers rollback.
+  - **Fast Path (`≤ 5s` E2E)**: Three consecutive complete 1-second buckets with `≥ 50` candidate samples and `> 20%` error rate trigger immediate rollback via etcd `generation` CAS.
+  - **Slow Path + Online Semantic Quality (`30s` sliding window)**: Queries gateway error rate, tool error rate, P99 latency, and additive online semantic Counters (`evohelix_online_eval_samples_total`, `score_sum`, `failures_total`) exported by `benchmark-service`. When sampled volume reaches `semantic_min_samples` (default `20`), HTTP-200 silent hallucinations dropping average score below `semantic_score_floor` (`0.70`) or `control - semantic_score_tolerance` (`0.10`) trip automatic rollback; low-volume windows smoothly skip semantic checks with zero false alarms.
+- **Compile-Time Isolated Benchmark Service (`cmd/benchmark-service`)**:
+  - `internal/arch_test.go` enforces via Go AST inspection that `internal/benchmark` and `cmd/benchmark-service` never import `pgx`, `etcd`, `eval`, `workflow`, `release`, `configcenter`, `sandbox`, or `gateway`, and never invoke `storage.OpenPostgres` or `storage.OpenEtcd`.
+  - Hosts the independent-group (`evohelix-online-eval`) online semantic evaluator, ClickHouse `traces` + `trace_evaluations` badcase mining, extended PII redaction (email, 18-digit ID, phone, tokens), 20/80 Coreset splits, visible ASI diagnostics (`403` on sealed jobs), Auto-Rubric drafting, MinIO HITL triage (`benchmark/triage/`), immutable Experiment Causal Ledger & 4-dim `ParetoFrontier` (`benchmark/experiments/`), and `RSIOptimizer` Webhook triggering (`POST /v1/optimize`).
 
 ---
 

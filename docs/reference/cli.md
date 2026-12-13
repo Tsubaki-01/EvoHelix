@@ -1,6 +1,6 @@
 # CLI & Binaries Reference
 
-EvoHelix is a Go `1.23+` monorepo with 9 service binaries under `cmd/`, a containerized multi-target Dockerfile, a Kubernetes deployment helper, and a benchmark & load-generation toolkit under `bench/`.
+EvoHelix is a Go `1.23+` monorepo with 10 service binaries under `cmd/`, a containerized multi-target Dockerfile, a Kubernetes deployment helper, and a benchmark & load-generation toolkit under `bench/`.
 
 ---
 
@@ -10,15 +10,16 @@ All runtime services are configured via environment variables (no command-line f
 
 | Binary | Package Path | Default Port(s) | Role |
 | :--- | :--- | :---: | :--- |
-| `gateway` | `./cmd/gateway` | `:8080` (`PPROF_ADDR` opt.) | Pure HTTP/SSE reverse-proxy pass-through gateway, session-sticky canary router, dual Vyukov ring + WAL collector, optional Kafka queue transport |
-| `replay-proxy` | `./cmd/replay-proxy` | `:8084` | Deterministic L1/L2/L3 tool record-and-replay proxy with PG advisory-locked sealing |
-| `scheduler` | `./cmd/scheduler` | `:8081` | Dataset/config/job HTTP API + etcd-elected leader for job expansion, lease recovery, `OutboxBridge` publishing, and K8s sandbox warm-pool reconciliation |
-| `worker` | `./cmd/worker` | `WORKER_METRICS_ADDR` opt. | Dynamic task stealer (`FOR UPDATE SKIP LOCKED`), Kafka reply consumer, replay-proxy & K8s sandbox step executor, graceful `SIGTERM` drainer |
-| `model-consumer` | `./cmd/model-consumer` | `:8087` | Per-model physically isolated Kafka pull consumer with Redis Lua dual RPM/TPM buckets and 9:1 fair slot scheduler |
-| `release-controller` | `./cmd/release-controller` | `:8088` | Pure Infra release control plane: paired 4-metric offline gate, stepped `5→25→50→100%` rollout, fast/slow auto-rollback (PG + etcd + Prom only) |
-| `evolution-worker` | `./cmd/evolution-worker` | `:8086` | Independent pluggable RSI service: ClickHouse badcase mining, PII redaction, strategy synthesis, HTTP submission to `scheduler` & `release-controller` |
-| `trace-ingester` | `./cmd/trace-ingester` | *(none)* | Kafka `prod.traces` batch consumer (`256` records/poll) writing `JSONEachRow` into ClickHouse `traces` with OTel span links |
-| `testbed` | `./cmd/testbed` | `:8080` / `:8083` / `:8082` | Unified test/benchmark fake runner (`testbed mock-llm`, `testbed demo-tools`, `testbed mock-agent`, or `TESTBED_MODE`) backed by `test/fakes/` |
+| `gateway` | `./cmd/gateway` | `:8080` (`PPROF_ADDR` opt.) | Pure online edge SSE/HTTP proxy (`X-Config-Ref`, extended implicit feedback), session-sticky canary router, dual Vyukov ring + WAL collector (zero inference-bus dependency) |
+| `inference-proxy` | `./cmd/inference-proxy` | `:8089` | Standalone OpenAI `/v1/chat/completions` metering proxy over `SubmitSync` (`[0,1]`), Redis authoritative `cost_micros`/`llm_turns` tracking, and `429` budget capping |
+| `replay-proxy` | `./cmd/replay-proxy` | `:8084` | Deterministic L1/L2/L3 tool record-and-replay proxy with PG advisory-locked sealing, execution-scoped `SessionOverlay`, and slash-safe `WriteAudit` |
+| `scheduler` | `./cmd/scheduler` | `:8081` | Visible dataset/config/job/AB-compare HTTP API (`403` on sealed jobs) + etcd-elected leader for multi-trial expansion, Funnel `early_abort`, lease recovery, `OutboxBridge`, and K8s sandbox pool reconciliation |
+| `worker` | `./cmd/worker` | `WORKER_METRICS_ADDR` opt. | Dynamic task stealer (`FOR UPDATE SKIP LOCKED`), `TargetAgent` SPI (`POST /v1/invoke`) runner with 10s `RunWithLease` Fencing CAS, tamper-guarded K8s sandbox verifier, structured Rubric & Write-Intent grader, configurable-drain `SIGTERM` handler |
+| `model-consumer` | `./cmd/model-consumer` | `:8087` | Per-model physically isolated Kafka pull consumer with Redis Lua dual RPM/TPM buckets, non-blocking per-lane backoff, 9:1 fair slot scheduler, and `llm.dlq` |
+| `release-controller` | `./cmd/release-controller` | `:8088` | Release & exclusive sealed-dataset control plane: cross-model 5-dim Pareto gate, write-only `datasets/sealed/*` two-stage gating, stepped `5→25→50→100%` rollout, fast/slow + online semantic auto-rollback |
+| `benchmark-service` | `./cmd/benchmark-service` | `:8086` | AST-isolated (zero PG/etcd) benchmark & diagnostics plane: ClickHouse badcase + `trace_evaluations` mining, PII redaction, 20/80 Coreset, visible ASI diagnostics, Auto-Rubric drafting, MinIO HITL triage, immutable Experiment Ledger & `ParetoFrontier`, `RSIOptimizer` Webhook SPI, and independent-group online semantic evaluator |
+| `trace-ingester` | `./cmd/trace-ingester` | `PLATFORM_PROBE_ADDR` opt. | Pure ETL Kafka `prod.traces` batch consumer (`256` records/poll) writing `JSONEachRow` into ClickHouse `traces` with OTel span links |
+| `testbed` | `./cmd/testbed` | `:8080` / `:8083` / `:8082` / `:8091` | Unified CI/local protocol fake runner (`testbed mock-llm`, `testbed demo-tools`, `testbed mock-agent`, `testbed mock-optimizer`, or `TESTBED_MODE`) backed by `test/fakes/` |
 
 ### Building Locally
 

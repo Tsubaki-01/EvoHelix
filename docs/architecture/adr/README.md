@@ -11,8 +11,9 @@ This directory documents the major engineering decisions in **EvoHelix**—captu
 | [ADR-0003](./0003-pg-state-machine-fencing-and-outbox.md) | PostgreSQL Step State Machine, Fencing Token CAS & Transactional Outbox | Accepted | `internal/workflow`, `internal/eval` |
 | [ADR-0004](./0004-async-pull-inference-and-fair-scheduling.md) | Per-Model Kafka Isolation, Redis Lua Dual Buckets & 9:1 Fair Slots | Accepted | `internal/inference`, `cmd/model-consumer` |
 | [ADR-0005](./0005-oneshot-warm-pod-pool-and-keda.md) | One-Shot Kubernetes Warm Pod Pool & Dual-Trigger KEDA Autoscaling | Accepted | `internal/sandbox`, `deploy/k8s/` |
-| [ADR-0006](./0006-dual-path-canary-and-offline-gate.md) | Paired 4-Metric Offline Gate & Fast/Slow Dual-Path Canary Rollback | Accepted | `internal/release`, `internal/configcenter`, `internal/evolution` |
+| [ADR-0006](./0006-dual-path-canary-and-offline-gate.md) | Paired 4-Metric Offline Gate & Fast/Slow Dual-Path Canary Rollback | Accepted | `internal/release`, `internal/configcenter` |
 | [ADR-0007](./0007-high-concurrency-ha-cloud-native-hardening.md) | High-Concurrency, High-Availability & Cloud-Native Production Hardening | Accepted | `internal/inference`, `internal/collector`, `internal/proxy`, `internal/configcenter`, `internal/platform`, `internal/sandbox`, `deploy/k8s/` |
+| [ADR-0008](./0008-double-spi-and-sealed-isolation.md) | Pure-Platform Double-SPI Architecture, Standalone Inference Proxy & Compile-Time Sealed Isolation | Accepted | `internal/protocol`, `internal/runner`, `internal/inference`, `cmd/inference-proxy`, `internal/eval`, `internal/proxy`, `internal/release`, `internal/benchmark`, `cmd/benchmark-service` |
 
 ## Adding a New ADR
 

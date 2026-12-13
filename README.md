@@ -21,38 +21,46 @@
 
 ---
 
-**EvoHelix** is a Go-based distributed AgentOps platform that closes the loop from **production traffic capture** to **deterministic tool replay**, **distributed evaluation**, **sandboxed code verification**, and **dual-path canary rollout with sub-5s automatic rollback**. It lets teams evolve prompts, few-shot memories, and model routing continuously without risking production latency, memory blowups, external side effects, or silent quality regressions.
+**EvoHelix** is a Go-based **pure-platform distributed AgentOps & evaluation infrastructure** that connects **production traffic capture**, **deterministic stateful tool replay**, **pluggable Double-SPI evaluation (`TargetAgent` & `RSIOptimizer`)**, **tamper-guarded sandbox verification**, **two-stage sealed anti-overfit gating**, and **dual-path canary rollout with online semantic circuit breaking**. The repository contains **zero built-in agent loops** and **zero built-in optimization/mutation algorithms**—external agents and RSI optimizers plug in cleanly over standard HTTP SPIs.
 
 ## Architecture at a Glance
 
 ```mermaid
 flowchart LR
-    Client["Online Clients (SSE / HTTP)"] --> GW["Gateway (x2+)<br/>Pure SSE/HTTP Pass-Through<br/>Vyukov MPMC + Concurrent Offload + WAL"]
-    GW -->|"Forwarded + X-Config-*"| Agent["Target Agent / Testbed Mock Agent"]
+    Client["Online Clients (SSE / HTTP)"] --> GW["Gateway (x2+)<br/>Pure Edge Proxy + X-Config-Ref<br/>Vyukov MPMC + Concurrent Offload + WAL"]
+    GW -->|"Forwarded + X-Config-*"| ExtAgent["External TargetAgent<br/>(TargetAgent SPI: /v1/invoke)"]
     GW -->|Non-blocking Traces| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.events / llm.dlq")]
     GW -.->|"Watch + 6s Lease + Snapshot"| Etcd[("etcd<br/>Routes, ConfigEnvelope & Live Gateways")]
-    GW -.->|1s Fast Buckets| Rel["Release Controller<br/>Pure Infra Gate & Dynamic Quorum Breaker"]
+    GW -.->|1s Fast Buckets| Rel["Release Controller<br/>5-Dim Pareto & Two-Stage Sealed Gate"]
 
-    Kafka --> Ingester["Trace Ingester"] --> CK[("ClickHouse<br/>traces MergeTree 30d TTL")]
-    GW -.->|">64 KiB (8-way Offload)"| MinIO[("MinIO<br/>Bodies / Datasets / Recordings")]
+    Kafka --> Ingester["Trace Ingester (Pure ETL)"] --> CK[("ClickHouse<br/>traces + trace_evaluations")]
+    Kafka -.->|"Independent Group (1-5%)"| Bmk["Benchmark Service (No PG/etcd)<br/>Mining / Diagnostics / Triage / Ledger / Online Eval"]
+    GW -.->|">64 KiB (8-way Offload)"| MinIO[("MinIO<br/>Single-Writer Prefixes")]
 
-    CK -->|"Badcase Mining + PII Masking"| Evo["Evolution Worker<br/>Independent RSI Plugin (HTTP Only)"]
-    Evo -->|"HTTP API"| Rel
-    Rel -->|Paired Eval Jobs| PG[("PostgreSQL<br/>Workflow State Machine & Outbox")]
+    Bmk -->|"RSIOptimizer SPI: /v1/optimize"| ExtOpt["External RSIOptimizer<br/>(GEPA / DSPy / Custom)"]
+    ExtOpt <-->|"Config / Job / AB-Compare"| Sched["Scheduler (x2 Leader)<br/>Funnel Early-Abort & Outbox"]
+    ExtOpt <-->|"Diagnostics / Ledger / Pareto"| Bmk
+    ExtOpt -->|"Paired Release"| Rel
+    Rel -->|Paired & Sealed Jobs| PG[("PostgreSQL<br/>State Machine & Outbox")]
+    Rel -.->|"Exclusive datasets/sealed/*"| MinIO
 
-    Sched["Scheduler (x2 Leader)"] <--> PG
+    Sched <--> PG
     Sched -->|OutboxBridge| Kafka
     Worker["Eval Workers (KEDA 0->N->0)"] <--> PG
-    Worker -->|"L1/L2/L3 + Write Audit"| Proxy["Replay Proxy<br/>4-Shard LRU + O(1) Index + PG Lock"]
-    Worker -->|Code Check| Sandbox["K8s Warm Pod Pool<br/>Random Claim + gVisor/Profiles"]
+    Worker -->|"POST /v1/invoke + 10s Lease"| ExtAgent
+    ExtAgent -->|"OpenAI /v1/chat/completions"| IProxy["Inference Proxy (:8089)<br/>SubmitSync + Cost Metering + 429 Cap"]
+    ExtAgent -->|"L1/L2/L3 + SessionOverlay"| Proxy["Replay Proxy<br/>4-Shard LRU + WriteAudit"]
+    Worker -->|"ProtectedPaths + Read-Only Overlay"| Sandbox["K8s Warm Pod Pool<br/>Random Claim + gVisor/Profiles"]
 
-    Kafka --> Consumer["Model Consumer<br/>Non-Blocking Backoff + 9:1 Fair Slots + DLQ"]
-    Consumer <--> Redis[("Redis<br/>Lua Dual Buckets + 1-Conn Pub/Sub Mux")]
+    IProxy <-->|"SubmitSync [0,1]"| Consumer["Model Consumer<br/>Non-Blocking Backoff + 9:1 Fair Slots + DLQ"]
+    Kafka --> Consumer
+    Consumer <--> Redis[("Redis<br/>Lua Dual Buckets + Usage Metering + Pub/Sub Mux")]
     Consumer --> LLM["LLM Providers / Testbed Mock LLM"]
     Consumer -->|Replies| Kafka
 
-    GW -.->|"Metrics + OTLP"| Prom[("Prometheus + Grafana + OTLP")]
-    Rel -.->|30s Slow Window| Prom
+    Bmk -.->|"evohelix_online_eval_* Counter"| Prom[("Prometheus + Grafana + OTLP")]
+    GW -.->|"Metrics + OTLP"| Prom
+    Rel -.->|30s Slow + Semantic Window| Prom
     Rel -->|Generation CAS| Etcd
 ```
 
@@ -70,11 +78,11 @@ flowchart LR
 git clone https://github.com/Tsubaki-01/EvoHelix.git
 cd EvoHelix
 
-# Linux / macOS (default ports 8080-8089)
+# Linux / macOS (default ports 8080-8090)
 docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 ```
 
-> **Windows users:** Hyper-V / WinNAT often reserves ports in `8080–8089`. Add `-f deploy/compose.windows.yml` to map services onto `28080–28089` (gateway on `:28080`) while keeping internal container ports unchanged:
+> **Windows users:** Hyper-V / WinNAT often reserves ports in `8080–8090`. Add `-f deploy/compose.windows.yml` to map services onto `28080–28090` (gateway on `:28080`, inference-proxy on `:28089`) while keeping internal container ports unchanged:
 >
 > ```powershell
 > docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
@@ -109,12 +117,12 @@ Every metric below is audited from full-scale runs of `python bench/run.py --sui
 
 | Subsystem | Key Engineering Design | Verified Result |
 | :--- | :--- | :--- |
-| **Online Gateway & Collector** | Pure SSE/HTTP pass-through, dual lock-free Vyukov MPMC rings, independent high/normal flushers with `errgroup.SetLimit(8)` MinIO offload, `256 MiB` byte budget, framed WAL with corrupt-segment `quarantine/` & `fsync`, unified `/healthz` `/readyz` & `4 MiB` `MaxBytesReader` | **`17,031 QPS`** ceiling (`+0.330 ms` `ΔP99`); **`7.93×`** concurrent offload speedup (`1,204 → 152 ms`, `100%` high-priority isolation); **`100%`** healthy WAL recovery past corrupt head |
-| **Deterministic Replay Proxy** | 4-shard bounded LRU (`32` sealed sets + `singleflight`), $O(1)$ `exact`/`biz` per-case indexes, L1/L2/L3 matching, PG advisory lock, `GET /v2/executions/{id}/writes` Write-Intent Audit + `OverlayStore` hook | **`21,305 QPS`** (`0.077 ms` L1 P50); **`249.4×`** regression speedup; **8-set thrashing `120 → 1`** read/set; **`-28.7%` L1 / `-31.7%` L2_biz** on 100-call cases |
-| **Distributed Workflow & Eval** | PostgreSQL step state machine (`internal/workflow`: `idx_eval_tasks_pending`, `FOR UPDATE SKIP LOCKED`, `attempt_id` Fencing CAS, `OutboxBridge`, `6s/30s` leases) + evaluation engine (`internal/eval`) | **`5.14 s`** leader failover; **`4.50 s`** dead-worker reclaim; **`100%`** zombie fencing; **`0`** lost tasks on `SIGTERM` or outbox crash |
-| **Async Pull Inference Bus** | Per-model Kafka topics, non-blocking per-lane quota backoff, 1-connection gateway Redis Pub/Sub mux, Kafka `llm.dlq` poison-pill isolation, Redis Lua dual RPM/TPM buckets, `9:1` fair slots (`5.01 ns/op, 0 allocs`) | **`0 / 83,495`** HTTP 429s; **`443×`** online wait reduction under eval TPM backoff (`239.8 → 0.54 ms`); **`2,000 → 1`** Redis `SUBSCRIBE`; `100%` DLQ poison-pill isolation |
-| **Cloud-Native K8s Sandbox & OTLP** | Randomized warm-pod CAS claiming, pluggable `RuntimeClassName` (`gvisor`) & multi-image `SANDBOX_PROFILES`, full 35-resource Kustomize bundle (distroless nonroot, 2× HA `scheduler`, PDB/HPA, KEDA `0→N→0`), zero-dep OTLP/HTTP JSON exporter | **`4.37×`** faster P50 sandbox acquire; **`-61.1%`** simulated 409 CAS conflicts (`6,000 → 2,332`); `kubectl kustomize` base & gVisor verified (`35` resources) |
-| **Release Control & Evolution** | Independent `release-controller` with etcd 6s-lease dynamic gateway quorum (`GatewayWatcher`), 4-metric offline gate, `5→25→50→100%` sticky rollout, 24h `gateway_seconds` GC; pluggable `evolution-worker` via HTTP APIs | **`3.735 s`** fatal E2E rollback (`0%` false trips on 2s spike); elastic join/crash quorum convergence; `100%` availability during etcd pause & `ErrCompacted` |
+| **Online Gateway & Collector** | Slim edge SSE/HTTP proxy (`X-Config-Ref`, extended implicit feedback, zero inference-bus coupling), dual lock-free Vyukov MPMC rings, independent high/normal flushers with `errgroup.SetLimit(8)` MinIO offload, `256 MiB` byte budget, framed WAL with `quarantine/` & `fsync` | **`17,031 QPS`** ceiling (`+0.330 ms` `ΔP99`); **`7.93×`** concurrent offload speedup (`100%` high-priority isolation); **`100%`** healthy WAL recovery past corrupt head |
+| **Deterministic Stateful Replay** | 4-shard bounded LRU (`32` sealed sets + `singleflight`), $O(1)$ `exact`/`biz` per-case indexes, L1/L2/L3 matching, PG advisory lock, execution-scoped `SessionOverlay` read-after-write & slash-safe `WriteAudit` (`GET /v2/executions/{id}/writes`) | **`21,305 QPS`** (`0.077 ms` L1 P50); **`249.4×`** regression speedup; zero cross-attempt drift via attempt-scoped `execution_id` (`task/attempt`) |
+| **Double-SPI Eval & Sandbox** | `TargetAgent` SPI (`POST /v1/invoke`, `full` & `prefix_fork`, `10s` `RunWithLease` Fencing CAS cancellation), structured Rubric (`essential`/`important`/`pitfall`/`veto`), Write-Intent assertions, multi-trial `pass@k`/`pass^k`, Funnel `early_abort`, stateless `ab-compare`, tamper-proof sandbox (`ProtectedPaths` + read-only `overlay_files`, `SANDBOX_MAX_TIMEOUT_SECONDS`) | **`5.14 s`** leader failover; **`4.50 s`** dead-worker reclaim; **`100%`** zombie fencing; **`-61.1%`** sandbox CAS conflicts; `4.37×` faster P50 pod acquire |
+| **Metered Inference Bus** | Standalone `cmd/inference-proxy` (`/v1/chat/completions` + `tool_calls` + Redis authoritative `cost_micros`/`llm_turns` + `429` budget cap), unified `SubmitSync` (`ReplyTarget` routing `[0,1]` vs `[2,3]`), per-model Kafka isolation, non-blocking backoff, Redis Lua dual buckets, `9:1` fair slots, `llm.dlq` | **`0 / 83,495`** upstream HTTP 429s; **`443×`** online wait reduction under eval backoff; **`2,000 → 1`** Redis `SUBSCRIBE`; `0` sync-eval vs worker collisions |
+| **Benchmark, Diagnostics & SPI** | AST-isolated `cmd/benchmark-service` (zero PG/etcd imports or calls): ClickHouse badcase + `trace_evaluations` mining, PII redaction, 20/80 Coreset, visible ASI diagnostics, Auto-Rubric drafting, MinIO HITL triage, immutable Experiment Ledger & 4-dim `ParetoFrontier`, `RSIOptimizer` Webhook SPI, independent-group online semantic evaluator | Compile-time AST enforcement (`internal/arch_test.go`); double-SPI E2E protocol suite (`TestDoubleSPI`); zero sealed data access |
+| **Sealed Gate & Dual-Path Canary** | Cross-model 5-dimensional Pareto gate (`pass^k`/`pass@k`, Win/Loss, `tool_error_rate`, `cost_micros` ROI, `p99`), exclusive write-only `datasets/sealed/*` two-stage gating (`REJECTED_OVERFIT` / `REJECTED_SAFETY`), etcd 6s-lease dynamic gateway quorum, `5→25→50→100%` sticky rollout, `3.7s` fast + `30s` slow/semantic auto-rollback | **`3.735 s`** fatal E2E rollback (`0%` false trips on 2s spike); zero L3 compute wasted on visible failures; HTTP 200 silent hallucination auto-rollback |
 
 ## Documentation
 
@@ -122,13 +130,14 @@ Every metric below is audited from full-scale runs of `python bench/run.py --sui
 | :--- | :--- | :--- |
 | **Getting Started** | [Quickstart](./docs/getting-started/quickstart.md) | Spin up the local Compose stack and walk through an end-to-end replay & evaluation loop |
 | | [Kubernetes & KEDA Installation](./docs/getting-started/installation.md) | Deploy the sandboxed evaluation plane on K3s / Kubernetes with KEDA scale-to-zero |
-| **Guides** | [Configuration & Tuning](./docs/guides/configuration.md) | Environment variables, `MODELS_CONFIG`, `TOOL_POLICIES_FILE`, and production tuning knobs |
+| **Guides** | [Configuration & Tuning](./docs/guides/configuration.md) | Environment variables, `MODELS_CONFIG` pricing/quotas, `TOOL_POLICIES_FILE`, and production tuning knobs |
 | | [Troubleshooting](./docs/guides/troubleshooting.md) | Diagnostics and recovery runbooks for ports, etcd, Kafka/WAL, fencing, quotas, and sandboxes |
-| **Architecture** | [System Architecture Overview](./docs/architecture/overview.md) | Deep dive into all 6 subsystems, data flows, state machines, and storage boundaries |
-| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | Engineering trade-offs behind the ring buffer, replay proxy, fencing, inference bus, sandbox pool, canary, and production hardening |
-| **Reference** | [HTTP API Reference](./docs/reference/api.md) | Exact endpoints, headers, schemas, and status codes for every EvoHelix service |
-| | [CLI & Binaries Reference](./docs/reference/cli.md) | Service binaries, Docker build targets, `bench/run.py`, and `bench/loadgen` flags |
-| | [Metrics & Observability](./docs/reference/metrics.md) | Prometheus metrics catalog, labels, PromQL queries, and Grafana panels |
+| **Architecture** | [System Architecture Overview](./docs/architecture/overview.md) | Deep dive into all 4 layers, 9 core services, single-writer storage prefixes, and state machines |
+| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 8 ADRs covering ring collector, replay proxy, fencing, inference bus, sandbox pool, canary, hardening, and Double-SPI isolation |
+| **Reference** | [Double-SPI Integration Reference](./docs/reference/spi.md) | Authoritative `TargetAgent` (`/v1/invoke`) & `RSIOptimizer` (`/v1/optimize`) SPI schemas and anti-cheat boundaries |
+| | [HTTP API Reference](./docs/reference/api.md) | Exact endpoints, headers, schemas, and status codes for every EvoHelix service |
+| | [CLI & Binaries Reference](./docs/reference/cli.md) | All 10 Go binaries under `cmd/`, Docker build targets, `bench/run.py`, and `bench/loadgen` flags |
+| | [Metrics & Observability](./docs/reference/metrics.md) | Prometheus metrics catalog across all 9 scrape jobs, online semantic counters, and Grafana panels |
 | **Benchmarks** | [Benchmark & Chaos Verification](./docs/benchmarks/overview.md) | Methodology (`M0–M8`), 6-dimension KPIs, resolved bottlenecks, and reproduction guide |
 | **Interactive Demo** | [Static Architecture & Benchmark Showcase](./demo/README.md) | Zero-backend bilingual (`ZH / EN`) interactive topology, `M0–M8` audit explorer, and trace waterfall |
 

@@ -21,38 +21,46 @@
 
 ---
 
-**EvoHelix** 是一个基于 Go 构建的分布式 AgentOps 平台，打通了从**高并发线上流量采集**、**外部工具确定性录制与三级回放**、**分布式评测调度**、**K8s 隔离代码沙箱验证**到**离线准入门禁与双路径秒级熔断灰度发布**的完整自进化闭环，让 Prompt、Few-shot 记忆与模型策略能够持续、安全、可复现地演进。
+**EvoHelix** 是一个基于 Go 构建的**纯平台型分布式 AgentOps 与评测基础设施**，覆盖**高并发线上流量采集与隐式反馈**、**有状态确定性工具回放**、**双标准 HTTP SPI（`TargetAgent` 与 `RSIOptimizer`）**、**防篡改 K8s 代码沙箱**、**两阶段 L3 密封防过拟合门禁**以及**支持在线语义熔断的双路径灰度发布**。仓库内**零内置 Agent Loop**、**零内置优化/变异算法**，外部任意 Agent 与 RSI 优化策略均通过标准 HTTP SPI 无侵入插拔。
 
 ## 核心架构总览
 
 ```mermaid
 flowchart LR
-    Client["线上请求 (SSE / HTTP)"] --> GW["在线网关 Gateway (x2+)<br/>纯 SSE/HTTP 透传网关<br/>Vyukov 无锁环 + 并发卸载 + WAL"]
-    GW -->|"透传 + X-Config-*"| Agent["Target Agent / Testbed Mock Agent"]
+    Client["线上请求 (SSE / HTTP)"] --> GW["在线网关 Gateway (x2+)<br/>纯边缘代理 + X-Config-Ref<br/>Vyukov 无锁环 + 并发卸载 + WAL"]
+    GW -->|"透传 + X-Config-*"| ExtAgent["外部 TargetAgent<br/>(TargetAgent SPI: /v1/invoke)"]
     GW -->|非阻塞异步采集| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.events / llm.dlq")]
     GW -.->|"Watch + 6s 租约 + 快照"| Etcd[("etcd<br/>路由、ConfigEnvelope 与活跃网关")]
-    GW -.->|1s 全量快路径上报| Rel["发布控制器 Release Controller<br/>纯 Infra 门禁与动态 Quorum 熔断"]
+    GW -.->|1s 全量快路径上报| Rel["发布控制器 Release Controller<br/>五维 Pareto 与两阶段 L3 密封门禁"]
 
-    Kafka --> Ingester["Trace Ingester"] --> CK[("ClickHouse<br/>traces MergeTree 30天 TTL")]
-    GW -.->|">64 KiB 8并发卸载"| MinIO[("MinIO<br/>大对象 / 数据集 / 录制集")]
+    Kafka --> Ingester["Trace Ingester (纯 ETL)"] --> CK[("ClickHouse<br/>traces + trace_evaluations")]
+    Kafka -.->|"独立消费组 (1-5%抽样)"| Bmk["Benchmark Service (无PG/无etcd)<br/>挖掘 / 诊断 / 分诊 / 实验账本 / 在线语义评估"]
+    GW -.->|">64 KiB 8并发卸载"| MinIO[("MinIO<br/>严格单写者前缀隔离")]
 
-    CK -->|"Badcase 挖掘 + PII 脱敏"| Evo["进化工作器 Evolution Worker<br/>独立 RSI 插件 (纯 HTTP)"]
-    Evo -->|"HTTP API"| Rel
-    Rel -->|配对离线回归任务| PG[("PostgreSQL<br/>通用工作流状态机 & 发件箱")]
+    Bmk -->|"RSIOptimizer SPI: /v1/optimize"| ExtOpt["外部 RSIOptimizer<br/>(GEPA / DSPy / 自研策略)"]
+    ExtOpt <-->|"Config / Job / AB-Compare"| Sched["调度器 Scheduler (x2 选主)<br/>Funnel 早停 & Outbox"]
+    ExtOpt <-->|"可见诊断 / 实验账本 / Pareto"| Bmk
+    ExtOpt -->|"配对候选发布"| Rel
+    Rel -->|可见与密封回归任务| PG[("PostgreSQL<br/>状态机 & 发件箱")]
+    Rel -.->|"独占 datasets/sealed/*"| MinIO
 
-    Sched["调度器 Scheduler (x2 选主)"] <--> PG
+    Sched <--> PG
     Sched -->|OutboxBridge| Kafka
     Worker["评测 Worker (KEDA 0->N->0)"] <--> PG
-    Worker -->|"L1/L2/L3 + 写意图审计"| Proxy["回放代理 Replay Proxy<br/>4分片 LRU + O(1) 索引 + PG 锁"]
-    Worker -->|代码安全断言| Sandbox["K8s 预热沙箱池<br/>随机抢占 + gVisor/多 Profile"]
+    Worker -->|"POST /v1/invoke + 10s 续租"| ExtAgent
+    ExtAgent -->|"OpenAI /v1/chat/completions"| IProxy["Inference Proxy (:8089)<br/>SubmitSync + 权威计量 + 429封顶"]
+    ExtAgent -->|"L1/L2/L3 + SessionOverlay"| Proxy["回放代理 Replay Proxy<br/>4分片 LRU + 写意图审计"]
+    Worker -->|"ProtectedPaths + 只读覆盖"| Sandbox["K8s 预热沙箱池<br/>随机抢占 + gVisor/多 Profile"]
 
-    Kafka --> Consumer["模型消费池 Model Consumer<br/>非阻塞退避 + 9:1 公平调度 + DLQ"]
-    Consumer <--> Redis[("Redis<br/>Lua 双桶 + 单连接 Pub/Sub 复用")]
+    IProxy <-->|"SubmitSync [0,1]"| Consumer["模型消费池 Model Consumer<br/>非阻塞退避 + 9:1 公平调度 + DLQ"]
+    Kafka --> Consumer
+    Consumer <--> Redis[("Redis<br/>Lua 双桶 + 用量计量 + Pub/Sub复用")]
     Consumer --> LLM["上游大模型 / Testbed Mock LLM"]
-    Consumer -->|异步回包| Kafka
+    Consumer -->|回包| Kafka
 
-    GW -.->|"全量指标 + OTLP"| Prom[("Prometheus + Grafana + OTLP")]
-    Rel -.->|30s 慢路径滑窗| Prom
+    Bmk -.->|"evohelix_online_eval_* Counter"| Prom[("Prometheus + Grafana + OTLP")]
+    GW -.->|"全量指标 + OTLP"| Prom
+    Rel -.->|30s 慢路径+语义滑窗| Prom
     Rel -->|Generation CAS| Etcd
 ```
 
@@ -70,11 +78,11 @@ flowchart LR
 git clone https://github.com/Tsubaki-01/EvoHelix.git
 cd EvoHelix
 
-# Linux / macOS（默认映射宿主机 8080-8089 端口）
+# Linux / macOS（默认映射宿主机 8080-8090 端口）
 docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 ```
 
-> **Windows 用户提示：** Hyper-V / WinNAT 常占用 `8080–8089` 端口段。建议追加 `-f deploy/compose.windows.yml` 将宿主机端口映射到安全端口段 `28080–28089`（网关位于 `:28080`），容器内部网络端口保持不变：
+> **Windows 用户提示：** Hyper-V / WinNAT 常占用 `8080–8090` 端口段。建议追加 `-f deploy/compose.windows.yml` 将宿主机端口映射到安全端口段 `28080–28090`（网关位于 `:28080`，推理代理位于 `:28089`），容器内部网络端口保持不变：
 >
 > ```powershell
 > docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
@@ -109,28 +117,29 @@ curl -N -X POST http://localhost:8080/v1/agent \
 
 | 核心子系统 | 关键工程设计 | 实测表现 |
 | :--- | :--- | :--- |
-| **高并发在线网关与采集** | 纯 SSE/HTTP 透传网关、双通道 Vyukov 无锁环、高/普通双独立 Flusher + `errgroup.SetLimit(8)` 并发卸载 MinIO、`256 MiB` 预算、定长 WAL（坏段自动 `quarantine/` 隔离 + `fsync`）、统一 `/healthz` `/readyz` 与 `4 MiB` `MaxBytesReader` | **`17,031 QPS`** 吞吐上限（`ΔP99 = +0.330 ms`）；8 并发卸载加速 **`7.93×`**（`1,204 → 152 ms`，高优异常 `100%` 隔离）；损坏队头隔离后健康段 **`100%`** 恢复 |
-| **确定性工具回放代理** | 4 分片有界 LRU（`32` 封板集 + `singleflight`）、$O(1)$ `exact`/`biz` 预建索引、L1/L2/L3 匹配、PG 咨询锁、`GET /v2/executions/{id}/writes` 写意图审计与 `OverlayStore` 钩子 | **`21,305 QPS`**（L1 P50 `0.077 ms`）；**`249.4×`** 回归加速；8 集合并发抖动从 **`120 → 1`** 次拉取；100 次工具轨迹下 L1 降 **`28.7%`** / L2_biz 降 **`31.7%`** |
-| **分布式工作流与评测** | PostgreSQL 步进状态机（`internal/workflow`：`idx_eval_tasks_pending`、`SKIP LOCKED`、`attempt_id` Fencing CAS、`OutboxBridge`、`6s/30s` 双层租约）与评测引擎（`internal/eval`） | 切主 **`5.14 s`**；死 Worker 回收 **`4.50 s`**；僵尸写入拦截 **`100%`**；`SIGTERM` 与 Outbox 恢复 **`0`** 丢失 |
-| **异步拉取推理总线** | 按模型物理隔离 Topic、非阻塞按车道配额退避、Gateway 单连接 Redis Pub/Sub 多路复用、Kafka `llm.dlq` 毒丸隔离、Redis Lua 双桶与 `9:1` 公平槽位（`5.01 ns/op, 0 allocs`） | **`0 / 83,495`** 上游 429；eval 退避期间 online 等待骤降 **`443×`**（`239.8 → 0.54 ms`）；**`2,000 → 1`** 条 Redis `SUBSCRIBE`；毒丸 **`100%`** 隔离进 DLQ |
-| **云原生 K8s 沙箱与 OTLP** | 随机起始偏移 CAS 抢占、可插拔 `RuntimeClassName`（`gvisor`）与多镜像 `SANDBOX_PROFILES`、35 资源全栈 Kustomize（Distroless 无 Shell 镜像、2 副本反亲和 `scheduler`、PDB/HPA、KEDA `0→N→0`）、零依赖 OTLP/HTTP 导出 | 沙箱获取 P50 加速 **`4.37×`**；并发 409 CAS 冲突下降 **`61.1%`**（`6,000 → 2,332`）；`kubectl kustomize` 基础包与 gVisor 覆写层全量通过 |
-| **发布控制与独立进化** | 独立 `release-controller` 基于 etcd 6s 租约动态感知活跃网关（`GatewayWatcher`）、四维离线门禁、`5→25→50→100%` 灰度、24h `gateway_seconds` 自动 GC；`evolution-worker` 仅经 HTTP API 协作 | 致命故障 **`3.735 s`** 端到端回滚（2s 毛刺 `0%` 误触发）；网关弹性扩缩/宕机动态收敛；etcd 暂停及 `ErrCompacted` 期间 **`100%`** 可用 |
+| **高并发在线网关与采集** | 瘦身纯边缘代理（`X-Config-Ref`、多类型隐式反馈、零推理总线依赖）、双通道 Vyukov 无锁环、高/普通独立 Flusher + `errgroup.SetLimit(8)` 并发卸载、`256 MiB` 预算、定长 WAL（`quarantine/` 隔离 + `fsync`） | **`17,031 QPS`** 吞吐上限（`ΔP99 = +0.330 ms`）；8 并发卸载加速 **`7.93×`**（高优 `100%` 隔离）；损坏队头隔离后健康段 **`100%`** 恢复 |
+| **有状态确定性回放代理** | 4 分片有界 LRU（`32` 封板集 + `singleflight`）、$O(1)$ `exact`/`biz` 预建索引、L1/L2/L3 匹配、PG 咨询锁、执行级 `SessionOverlay` 写后读与斜杠安全 `WriteAudit`（`GET /v2/executions/{id}/writes`） | **`21,305 QPS`**（L1 P50 `0.077 ms`）；**`249.4×`** 回归加速；Attempt 级 `execution_id` 零跨重试污染 |
+| **双 SPI 评测与防篡改沙箱** | `TargetAgent` SPI（`POST /v1/invoke`，`full`/`prefix_fork`，10s `RunWithLease` 续租与失权即撤）、结构化 Rubric（`essential`/`important`/`pitfall`/`veto`）、Write-Intent 断言、`pass@k`/`pass^k`、Funnel 早停、无状态 `ab-compare`、沙箱 `ProtectedPaths` 剥离与只读 `overlay_files` | 切主 **`5.14 s`**；死 Worker 回收 **`4.50 s`**；僵尸拦截 **`100%`**；沙箱 CAS 冲突降 **`61.1%`**、P50 获取加速 **`4.37×`** |
+| **独立计量推理总线** | 独立 `cmd/inference-proxy`（`/v1/chat/completions` + `tool_calls` 透传 + Redis 权威 `cost_micros`/`llm_turns` + `429` 预算封顶）、统一 `SubmitSync`（按 `ReplyTarget` 路由 `[0,1]` vs `[2,3]`）、按模型 Kafka 隔离、非阻塞退避、Redis Lua 双桶与 `9:1` 公平槽位、`llm.dlq` | **`0 / 83,495`** 上游 429；eval 退避期间 online 等待骤降 **`443×`**；**`2,000 → 1`** Redis `SUBSCRIBE`；同步评测与 Worker 零冲突 |
+| **基准诊断与优化 SPI** | AST 编译期禁 `pgx`/`etcd` 的 `cmd/benchmark-service`：ClickHouse 隐式反馈与 `trace_evaluations` 挖掘、PII 脱敏、20/80 Coreset、可见 ASI 诊断、Auto-Rubric 草案、MinIO HITL 分诊、不可变实验因果账本与四维 `ParetoFrontier`、`RSIOptimizer` Webhook SPI、独立消费组在线语义打分器 | `internal/arch_test.go` 编译期强守卫；双 SPI 全链路集成测试（`TestDoubleSPI`）；物理零访问 L3 密封集 |
+| **密封门禁与双路径灰度** | 跨模型五维 Pareto 门禁（`pass^k`/`pass@k`、配对胜负、`tool_error_rate`、`cost_micros` ROI、`p99`）、独占只写 `datasets/sealed/*` 两阶段防过拟合/红队一票否决门禁、etcd 6s 动态网关 Quorum、`5→25→50→100%` 灰度、`3.7s` 快路径 + `30s` 慢路径语义熔断 | 致命故障 **`3.735 s`** 端到端回滚（2s 毛刺 `0%` 误触发）；可见失败零浪费 L3 算力；HTTP 200 静默幻觉自动回滚 |
 
 ## 文档导航
 
-> 说明：深度技术文档、API 参考、ADR 与协作规范统一采用英文编写以方便全球社区检索与维护，以下链接可直接跳转对应文档。
+> 说明：深度技术文档、SPI 与 API 参考、ADR 与协作规范统一采用英文编写以方便全球社区检索与维护，以下链接可直接跳转对应文档。
 
 | 分类 | 文档 | 内容简介 |
 | :--- | :--- | :--- |
 | **入门教程 (Getting Started)** | [Quickstart](./docs/getting-started/quickstart.md) | 本地 Docker Compose 启动及完整回放评测链路演练 |
 | | [Kubernetes & KEDA Installation](./docs/getting-started/installation.md) | 在 K3s / Kubernetes 中部署加固代码沙箱池与 KEDA 弹性伸缩 |
-| **操作指南 (Guides)** | [Configuration & Tuning](./docs/guides/configuration.md) | 全服务环境变量、真实大模型接入（`MODELS_CONFIG`）、工具策略配置与调优参数 |
+| **操作指南 (Guides)** | [Configuration & Tuning](./docs/guides/configuration.md) | 全服务环境变量、大模型定价与配额（`MODELS_CONFIG`）、工具策略配置与调优参数 |
 | | [Troubleshooting](./docs/guides/troubleshooting.md) | Windows 端口冲突、etcd 压缩重建、WAL 积压、Fencing 拒绝、429 与沙箱排查手册 |
-| **架构原理 (Architecture)** | [System Architecture Overview](./docs/architecture/overview.md) | 六大核心子系统原理、数据流图、状态机、存储边界与端到端 Trace 串联 |
-| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 7 篇关键架构决策记录：无锁采集、三级回放、Fencing 状态机、推理总线、沙箱池、双路径灰度与高并发云原生加固 |
-| **精确参考 (Reference)** | [HTTP API Reference](./docs/reference/api.md) | 全平台 7 个 HTTP 服务的接口路径、请求头、JSON 结构与状态码 |
-| | [CLI & Binaries Reference](./docs/reference/cli.md) | 9 个 Go 服务二进制、Docker 构建参数、`bench/run.py` 与 `bench/loadgen` 命令行参考 |
-| | [Metrics & Observability](./docs/reference/metrics.md) | 全量 Prometheus 指标、标签、PromQL 查询与 Grafana 15 面板说明 |
+| **架构原理 (Architecture)** | [System Architecture Overview](./docs/architecture/overview.md) | 四层架构、9 大核心进程、单写者 MinIO 前缀、状态机与端到端 Trace 串联 |
+| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 8 篇关键架构决策记录：无锁采集、三级回放、Fencing 状态机、推理总线、沙箱池、双路径灰度、云原生加固与双 SPI 密封隔离 |
+| **精确参考 (Reference)** | [Double-SPI Integration Reference](./docs/reference/spi.md) | 完整的 `TargetAgent`（`/v1/invoke`）与 `RSIOptimizer`（`/v1/optimize`）SPI 规范及防作弊隔离边界 |
+| | [HTTP API Reference](./docs/reference/api.md) | 全平台核心 HTTP 服务的接口路径、请求头、JSON 结构与状态码 |
+| | [CLI & Binaries Reference](./docs/reference/cli.md) | 10 个 Go 服务二进制、Docker 构建参数、`bench/run.py` 与 `bench/loadgen` 命令行参考 |
+| | [Metrics & Observability](./docs/reference/metrics.md) | 全量 Prometheus 指标（9 个采集任务）、在线语义 Counter 指标与 Grafana 15 面板说明 |
 | **性能背书 (Benchmarks)** | [Benchmark & Chaos Verification](./docs/benchmarks/overview.md) | `M0–M8` 评测方法论、六维实测结果、4 个已修复瓶颈复盘与复现命令 |
 | **交互式演示 (Showcase)** | [Interactive Architecture & Benchmark Showcase](./demo/README.md) | 零后端中英双语架构推演、16 节点拓扑、`M0–M8` 审计下钻与 W3C 链路瀑布流 |
 

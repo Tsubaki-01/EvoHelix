@@ -31,14 +31,16 @@ Welcome to the **EvoHelix** documentation portal. Documentation is organized fol
   - [ADR-0005: One-Shot Kubernetes Warm Pod Pool & Dual-Trigger KEDA Scaling](./architecture/adr/0005-oneshot-warm-pod-pool-and-keda.md)
   - [ADR-0006: Paired 4-Metric Offline Gate & Fast/Slow Dual-Path Canary Rollback](./architecture/adr/0006-dual-path-canary-and-offline-gate.md)
   - [ADR-0007: High-Concurrency, High-Availability & Cloud-Native Production Hardening](./architecture/adr/0007-high-concurrency-ha-cloud-native-hardening.md)
+  - [ADR-0008: Pure-Platform Double-SPI Architecture, Standalone Inference Proxy & Compile-Time Sealed Isolation](./architecture/adr/0008-double-spi-and-sealed-isolation.md)
 
 ### 4. Reference
 
 *Information-oriented specifications for exact lookups.*
 
-- [**HTTP API Reference**](./reference/api.md) — Complete endpoints, headers, JSON schemas, and status codes for `gateway`, `replay-proxy`, `scheduler`, `release-controller`, `evolution-worker`, and `testbed` (`mock-llm` / `demo-tools` / `mock-agent`).
-- [**CLI & Binaries Reference**](./reference/cli.md) — All 9 Go binaries under `cmd/` (including `release-controller`, `evolution-worker`, and unified `testbed`), Docker build arguments, `deploy/k8s/apply.py`, `bench/run.py`, and `bench/loadgen`.
-- [**Metrics & Observability Reference**](./reference/metrics.md) — Full Prometheus metrics catalog across all 7 scrape jobs, PromQL queries, and Grafana 15-panel dashboard breakdown.
+- [**Double-SPI Integration Reference**](./reference/spi.md) — Authoritative contracts for external `TargetAgent` (`POST /v1/invoke`) and `RSIOptimizer` (`POST /v1/optimize`) integrations, attempt-scoped `execution_id`, and L3 sealed anti-cheat guarantees.
+- [**HTTP API Reference**](./reference/api.md) — Complete endpoints, headers, JSON schemas, and status codes for `gateway`, `inference-proxy`, `replay-proxy`, `scheduler`, `release-controller`, `benchmark-service`, and `testbed` (`mock-llm` / `demo-tools` / `mock-agent` / `mock-optimizer`).
+- [**CLI & Binaries Reference**](./reference/cli.md) — All 10 Go binaries under `cmd/` (including `inference-proxy`, `release-controller`, `benchmark-service`, and unified `testbed`), Docker build arguments, `deploy/k8s/apply.py`, `bench/run.py`, and `bench/loadgen`.
+- [**Metrics & Observability Reference**](./reference/metrics.md) — Full Prometheus metrics catalog across all 9 scrape jobs, online semantic evaluation counters, PromQL queries, and Grafana 15-panel dashboard breakdown.
 
 ### 5. Benchmarks & Verification
 

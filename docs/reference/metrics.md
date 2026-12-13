@@ -1,6 +1,6 @@
 # Metrics & Observability Reference
 
-EvoHelix exports fine-grained Prometheus metrics across 7 scrape jobs at a `1s` scrape interval (`deploy/prometheus.yml`) and ships a pre-provisioned 15-panel Grafana dashboard (`deploy/grafana/dashboards/evohelix.json`).
+EvoHelix exports fine-grained Prometheus metrics across 9 scrape jobs at a `1s` scrape interval (`deploy/prometheus.yml`) and ships a pre-provisioned 15-panel Grafana dashboard (`deploy/grafana/dashboards/evohelix.json`).
 
 ---
 
@@ -12,6 +12,8 @@ EvoHelix exports fine-grained Prometheus metrics across 7 scrape jobs at a `1s` 
 | `replay-proxy` | `replay-proxy:8084` | `GET /metrics` |
 | `scheduler` | `scheduler:8081` | `GET /metrics` |
 | `inference` | `model-consumer:8087` | `GET /metrics` |
+| `inference-proxy` | `inference-proxy:8089` | `GET /metrics` |
+| `benchmark-service` | `benchmark-service:8086` | `GET /metrics` |
 | `release` | `release-controller:8088` | `GET /metrics` |
 | `mock-llm` | `mock-llm:8080` | `GET /metrics` |
 | `kafka` | `kafka-exporter:9308` | `GET /metrics` |
@@ -73,7 +75,7 @@ Route cohort labels: `release`, `stage`, `version`, `cohort` (`control` | `candi
 
 | Metric | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
-| `evohelix_scheduler_fencing_rejected_total` | Counter | `op` (`advance`, `wait`, `resume`, `finish`, `retry`) | Stale worker or reply transitions rejected by Fencing Token CAS |
+| `evohelix_scheduler_fencing_rejected_total` | Counter | `op` (`advance`, `renew`, `wait`, `resume`, `finish`, `retry`) | Stale worker or reply transitions rejected by Fencing Token CAS |
 | `evohelix_scheduler_lease_reclaimed_total` | Counter | `reason` (`dead_worker`, `step_timeout`, `wait_timeout`) | Task leases reclaimed after etcd worker expiry or PG lease/wait timeout |
 
 ### 2.6 Inference Bus & Model Consumer (`internal/inference/pool.go`)
@@ -96,7 +98,17 @@ Route cohort labels: `release`, `stage`, `version`, `cohort` (`control` | `candi
 | `evohelix_sandbox_cas_conflicts_total` | Counter | — | Optimistic `resourceVersion` CAS conflicts during warm pod claims |
 | `evohelix_sandbox_acquire_ms` | Histogram | `mode` (`warm` \| `cold`), `waited` (`true` \| `false`)<br/>Buckets: `1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000` | Sandbox pod acquisition & readiness latency (ms) |
 
-### 2.8 Release Controller & Testbed Mock LLM (`internal/release/rollout.go`, `test/fakes/mockllm/mock.go`)
+### 2.8 Online Semantic Evaluator (`internal/benchmark/online_eval.go`)
+
+Exported on `cmd/benchmark-service` (`:8086/metrics`) as additive Counters (multi-replica safe, queried by `release-controller`'s 30s slow-path `increase(...[30s])` sliding window):
+
+| Metric | Type | Labels | Description |
+| :--- | :--- | :--- | :--- |
+| `evohelix_online_eval_samples_total` | Counter | `release`, `stage`, `cohort` | Total sampled `prod.traces` requests evaluated by `evohelix-online-eval` |
+| `evohelix_online_eval_score_sum` | Counter | `release`, `stage`, `cohort` | Cumulative semantic evaluation score sum (windowed average = `increase(score_sum) / increase(samples_total)`) |
+| `evohelix_online_eval_failures_total` | Counter | `release`, `stage`, `cohort` | Total evaluated requests scoring below `pass_threshold` or triggering a Rubric `veto` |
+
+### 2.9 Release Controller & Testbed Mock LLM (`internal/release/rollout.go`, `test/fakes/mockllm/mock.go`)
 
 | Metric | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
@@ -140,7 +152,9 @@ Access Grafana at `http://localhost:3000` (`admin` / `admin`) → Dashboard UID 
 | `tool_error` / `tool_timeout` | Gateway trace event | Tool call returned HTTP `>= 400` or exceeded `20s` client deadline; automatically promotes trace to `high` priority |
 | `model_error` / `stream_write` / `upstream_read` | Gateway trace event | Upstream LLM call or SSE stream failed; promotes trace to `high` priority and increments `evohelix_gateway_failed_requests_total` |
 | `thumbs_down` | Gateway `POST /v1/feedback` | Explicit negative user feedback; always `100%` captured into `high` ring |
-| `storage.ErrExists` (`409 Conflict`) | Replay Proxy / Scheduler | Attempted write to an immutable dataset or already-sealed recording set |
-| `storage.ErrNotFound` (`404 Not Found`) | Replay Proxy / Scheduler / Evolution | Referenced dataset, job, sealed recording index, or evolution leads snapshot does not exist |
+| `budget_exceeded` (`429 Too Many Requests`) | Inference Proxy | Accumulated Redis `cost_micros` for `X-EvoHelix-Execution-ID` reached or exceeded `X-EvoHelix-Max-Cost-Micros` |
+| `sealed job` (`403 Forbidden`) | Scheduler / Benchmark Service | External caller attempted to read, compare, or diagnose an `is_sealed=true` evaluation job |
+| `storage.ErrExists` (`409 Conflict`) | Replay Proxy / Scheduler / Release / Benchmark | Attempted write to an immutable dataset, sealed dataset, recording set, or duplicate `experiment_id` |
+| `storage.ErrNotFound` (`404 Not Found`) | Replay Proxy / Scheduler / Benchmark | Referenced dataset, job, sealed recording index, triage item, or experiment record does not exist |
 | `model request deadline exceeded` | Model Consumer | Queued request passed `Deadline` before or during quota wait; returned as failed reply so task retries cleanly |
-| `invalid judge score` | Scheduler `Resume` | Judge model output failed JSON parsing or returned a score outside `[0, 1]` |
+| `invalid judge score` / `missing judge items` | Worker `ReduceReply` | Judge model output failed JSON parsing, returned a score outside `[0, 1]`, or returned invalid structured rubric items |

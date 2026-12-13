@@ -17,10 +17,10 @@ body:
       options:
         - Gateway & Collector (cmd/gateway, internal/collector, internal/configcenter)
         - Replay Proxy (cmd/replay-proxy, internal/proxy)
-        - Scheduler & Eval Worker (cmd/scheduler, cmd/worker, internal/scheduler, internal/engine)
-        - Inference Bus & Model Consumer (cmd/model-consumer, internal/inference, internal/model)
+        - Scheduler, Workflow & Eval Worker (cmd/scheduler, cmd/worker, internal/workflow, internal/eval, internal/runner)
+        - Inference Proxy & Model Consumer (cmd/inference-proxy, cmd/model-consumer, internal/inference, internal/model)
         - K8s Sandbox Pool & KEDA (internal/sandbox, deploy/k8s)
-        - Canary Controller & Evolution (cmd/canary-controller, internal/release, internal/evolution)
+        - Release Controller & Benchmark Service (cmd/release-controller, cmd/benchmark-service, internal/release, internal/benchmark)
         - Trace Ingester & Observability (cmd/trace-ingester, Prometheus/Grafana)
         - Benchmarks / Deployment / Docs (bench/, deploy/, docs/)
     validations:

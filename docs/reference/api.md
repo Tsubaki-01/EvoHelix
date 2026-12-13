@@ -7,14 +7,16 @@ This reference documents every HTTP endpoint exposed by EvoHelix services, verif
 | Service | Container Port | Host Port (Default) | Host Port (`deploy/compose.windows.yml`) |
 | :--- | :---: | :---: | :---: |
 | `gateway` | `8080` | `8080` | `28080` |
-| `gateway-b` | `8080` | `8089` | `28089` |
+| `gateway-b` | `8080` | `8090` | `28090` |
 | `scheduler` | `8081` | `8081` | `28081` |
 | `mock-agent` (`testbed`) | `8082` | `8082` | `28082` |
 | `demo-tools` (`testbed`) | `8083` | `8083` | `28083` |
 | `replay-proxy` | `8084` | `8084` | `28084` |
-| `evolution-worker` | `8086` | `8086` | `28086` |
+| `benchmark-service` | `8086` | `8086` | `28086` |
 | `model-consumer` | `8087` | `8087` | `28087` |
 | `release-controller` | `8088` | `8088` | `28088` |
+| `inference-proxy` | `8089` | `8089` | `28089` |
+| `mock-optimizer` (`testbed`) | `8091` | `8091` | `28091` |
 | `mock-llm` (`testbed`) | `8080` | `18080` | `18080` |
 
 All HTTP servers are wrapped with OpenTelemetry (`otelhttp`), accept/propagate W3C `traceparent` headers, enforce default `4 MiB` JSON body limits (`413 Request Entity Too Large`; `32 MiB` on bulk `PUT /datasets/{version}`), and expose built-in Kubernetes probes:
@@ -29,16 +31,15 @@ Standard error responses use JSON `{"error": "<message>"}` or plain-text HTTP er
 
 ### `POST /v1/agent`
 
-Executes an online Agent turn with optional tool calls, session-sticky canary routing, SSE streaming pass-through, and non-blocking trace capture.
+Executes an online Agent turn via pure HTTP/SSE edge pass-through (`UPSTREAM_URL`) with session-sticky canary routing and non-blocking trace capture. (Queued LLM inference is served exclusively by standalone `cmd/inference-proxy`.)
 
-- **Query Parameters:**
-  - `transport=queue` *(optional)* — Routes the model call through Kafka (`llm.req.online`) + Redis Pub/Sub wakeup instead of direct HTTP pass-through. Requires `stream: false` and `QUEUE_TRANSPORT_ENABLED=true`.
 - **Optional Request Headers:**
   - `traceparent` — W3C trace context propagated end-to-end.
-  - `X-Replay-Mode` — When non-empty (`record` or `replay`), routes tool calls to `REPLAY_PROXY_URL` instead of `TOOL_BASE_URL`.
-  - `X-Recording-Set` — Recording set identifier forwarded to `replay-proxy` and stored on trace events.
+  - `X-Replay-Mode` — When non-empty (`record` or `replay`), forwarded upstream for tool replay.
+  - `X-Recording-Set` — Recording set identifier forwarded upstream and stored on trace events.
   - `X-Case-ID` — Case identifier for recording/replay (defaults to active `trace_id`).
   - `X-Execution-ID` — Optional execution correlation ID.
+  - `X-Config-Ref` — Optional external configuration reference forwarded upstream verbatim.
 - **Request Body (`application/json`):**
 
 ```json
@@ -46,19 +47,11 @@ Executes an online Agent turn with optional tool calls, session-sticky canary ro
   "session_id": "sess-123",
   "input": "Check order #42",
   "stream": true,
-  "model": "gpt4o",
-  "max_tokens": 128,
-  "tools": [
-    {"name": "read", "args": {"id": "order-42"}}
-  ],
-  "history": [
-    {"role": "user", "content": "Hi"},
-    {"role": "assistant", "content": "Hello!"}
-  ]
+  "model": "gpt4o"
 }
 ```
 
-`session_id` and `input` are required (`400 Bad Request` if missing). `model` defaults to the active route config's model (fallback `gpt4o`).
+`session_id` (body or `X-Session-ID`) and `input` or `messages` are required (`400 Bad Request` if missing). `model` defaults to the active route config's model (fallback `gpt4o`).
 
 - **Response Headers:**
   - `X-Config-Version` — Resolved config version (`stable` or candidate).
@@ -67,14 +60,13 @@ Executes an online Agent turn with optional tool calls, session-sticky canary ro
   - `X-Stage` — Active canary percentage (`0`, `5`, `25`, `50`, `100`).
   - `X-Route-Revision` — etcd `ModRevision` of the active route snapshot (when `ROUTING_ENABLED=true`).
 - **Response Body:**
-  - Direct mode (`stream: true`): `text/event-stream` OpenAI-compatible SSE chunks terminating with `data: [DONE]`.
-  - Direct mode (`stream: false`): Upstream OpenAI-compatible JSON completion.
-  - Queue mode (`?transport=queue`): `200 OK` JSON `{"Model": "...", "Content": "...", "Usage": {"PromptTokens": 0, "CompletionTokens": 0, "TotalTokens": 0}}`.
-- **Status Codes:** `200 OK`, `400 Bad Request`, `429 Too Many Requests` (propagated from upstream), `502 Bad Gateway`.
+  - `stream: true` (or `text/event-stream`): Upstream SSE chunks streamed with 16 KiB pooled buffers.
+  - `stream: false`: Upstream JSON response.
+- **Status Codes:** Upstream status on success/error (`429`, etc.), `400 Bad Request`, `413 Request Entity Too Large`, `502 Bad Gateway`.
 
 ### `POST /v1/feedback`
 
-Records explicit negative user feedback (`thumbs_down`), incrementing `evohelix_gateway_feedback_total` and emitting a high-priority trace event (`100%` retained by tail sampling).
+Records explicit or implicit user feedback signals (such as `thumbs_down`, `user_correction`, `retry_abandon`, or `loop_detected`), incrementing `evohelix_gateway_feedback_total` and emitting a high-priority trace event (`100%` retained by tail sampling).
 
 - **Request Body (`application/json`):**
 
@@ -85,17 +77,57 @@ Records explicit negative user feedback (`thumbs_down`), incrementing `evohelix_
   "release_id": "rel-1",
   "config_version": "v2",
   "cohort": "candidate",
-  "stage": 5
+  "stage": 5,
+  "signal_type": "user_correction",
+  "signal_value": -1.0,
+  "correction_text": "Refund should only apply to canceled orders.",
+  "loop_detected": false
 }
 ```
 
-`trace_id` is required (`400 Bad Request` if blank).
+`trace_id` is required (`400 Bad Request` if blank). `signal_type` defaults to `"thumbs_down"`.
 
-- **Status Codes:** `202 Accepted`, `400 Bad Request`.
+- **Status Codes:** `202 Accepted`, `400 Bad Request`, `413 Request Entity Too Large`.
 
 ### `GET /metrics`
 
 Exposes Prometheus metrics for gateway traffic, Go runtime/GC stats (`runtime/metrics`), trace collector/WAL, and etcd router watch health.
+
+---
+
+## 1.5 Inference Proxy (`cmd/inference-proxy` — `:8089`)
+
+Standalone OpenAI-compatible metering proxy submitting synchronous inference over Kafka (`Bus.SubmitSync`, replies routed to `llm.reply.events` partitions `[0,1]` via `inference-sync-replies`).
+
+### `POST /v1/chat/completions`
+
+Forwards a non-streaming OpenAI Chat Completions request (preserving `tools`, `tool_choice`, `tool_calls`, `tool_call_id`, `name`, `temperature`, `stream_options`, and `finish_reason`) through the fair-scheduled inference bus and meters authoritative usage in Redis.
+
+- **Optional Request Headers:**
+  - `X-EvoHelix-Lane` — `"eval"` (default) or `"online"`.
+  - `X-EvoHelix-Execution-ID` — Attempt-scoped execution ID (e.g., `task-1/2`) for authoritative Redis metering (`inference:usage:<id>`).
+  - `X-EvoHelix-Session-ID` — Kafka partition key (defaults to `X-EvoHelix-Execution-ID` or random UUID).
+  - `X-EvoHelix-Max-Cost-Micros` — Positive integer micro-dollar ceiling; returns `429 Too Many Requests` (`{"error":{"code":"budget_exceeded","message":"..."}}`) once accumulated `cost_micros >= max`.
+- **Status Codes:** `200 OK`, `400 Bad Request` (invalid request, unknown lane, or `stream: true`), `404 Not Found` (unregistered model), `429 Too Many Requests` (`budget_exceeded`), `502 Bad Gateway`.
+
+### `GET /internal/executions/{id}/usage`
+
+Returns authoritative metered `protocol.ExecutionUsage` from Redis for execution `{id}` (supports attempt-scoped IDs containing `/` such as `task-1/2` and URL-encoded `%2F`):
+
+```json
+{
+  "execution_id": "task-1/2",
+  "prompt_tokens": 1200,
+  "completion_tokens": 350,
+  "total_tokens": 1550,
+  "cost_micros": 6500,
+  "llm_turns": 3
+}
+```
+
+### `GET /metrics`
+
+Exposes inference bus poison-pill DLQ counters (`inference_poison_pill_total`).
 
 ---
 
@@ -128,7 +160,7 @@ Acquires an exclusive PostgreSQL transaction advisory lock on `{set}`, sorts all
 
 ### `GET /v2/executions/{id}/writes`
 
-Returns the ordered JSON array of `protocol.WriteIntent` records captured during replay mode for execution `{id}` (both `L1`-matched replay writes and `mock_write` intercepts; returns `[]` when none exist; bounded FIFO retention up to `4,096` execution IDs).
+Returns the ordered JSON array of `protocol.WriteIntent` records captured during replay mode for execution `{id}` (supports attempt-scoped IDs containing `/` such as `task-1/2` or URL-encoded `%2F`; captures both `L1`-matched writes and `mock_write` intercepts; returns `[]` when none exist; bounded FIFO retention up to `4,096` executions). Replay writes also populate the execution-scoped `SessionOverlay` so subsequent reads within the same `{id}` observe updated fields without mutating sealed recordings.
 
 ```json
 [
@@ -152,90 +184,55 @@ Returns the ordered JSON array of `protocol.WriteIntent` records captured during
 
 ## 3. Scheduler (`cmd/scheduler` — `:8081`)
 
-### `PUT /datasets/{version}`
+All dataset, config, and job endpoints are mounted at both `/...` and `/v2/...`.
 
-Creates an immutable evaluation dataset object at `datasets/{version}.json` in MinIO (`If-None-Match: *`).
+### `PUT /v2/datasets/{version}` *(also `PUT /datasets/{version}`)*
 
-- **Request Body (`application/json`):**
+Creates an immutable visible evaluation dataset at `datasets/visible/{version}.json` in MinIO (`If-None-Match: *`). Cases support deterministic rules (`pattern`, `schema`, `expected`), structured `rubric_items` (`essential`, `important`, `pitfall`, `veto`), `write_intents`, `prefix_history`, `budget`, and `code` (`files`, `protected_paths`, `overlay_files`, `command`, `timeout_seconds`).
 
-```json
-{
-  "judge_version": "judge-v1",
-  "cases": [
-    {
-      "case_id": "case-1",
-      "source_trace_id": "trace-abc",
-      "input": "Check order #42",
-      "input_ref": "",
-      "recording_set_id": "demo-set-1",
-      "tools": [{"name": "read", "args": {"id": "order-42"}}],
-      "oracle": {
-        "pattern": "order",
-        "schema": null,
-        "rubric": "",
-        "expected": "",
-        "model": "",
-        "threshold": 1.0
-      },
-      "code": {
-        "files": {"test_ok.py": "assert 1 + 1 == 2"},
-        "command": ["python", "test_ok.py"],
-        "timeout_seconds": 10
-      }
-    }
-  ]
-}
-```
+- **Status Codes:** `200 OK`, `400 Bad Request`, `409 Conflict`, `413 Request Entity Too Large`.
 
-**Validation Rules (`ValidateDataset`):**
-- At least 1 case; `case_id` must be non-empty and unique.
-- Each case requires `input` or `input_ref`.
-- Cases with `tools` require `recording_set_id`.
-- Each case requires at least one oracle (`pattern`, `schema`, `rubric`, `expected`) or a `code` block.
-- When `rubric` is set, `threshold` (default `1.0`) must be within `[0, 1]`.
+### `GET /v2/datasets/{version}` & `GET /v2/datasets/{version}/summary`
 
-- **Status Codes:** `200 OK` (returns dataset JSON), `400 Bad Request`, `409 Conflict` (version already exists).
+- `GET /v2/datasets/{version}` returns the visible `protocol.Dataset` JSON (never serves `datasets/sealed/*`).
+- `GET /v2/datasets/{version}/summary` returns lightweight `protocol.DatasetSummary` consumed by `release-controller`.
 
-### `GET /datasets/{version}` & `GET /datasets/{version}/summary`
+### `PUT /v2/configs/{version}` & `GET /v2/configs/{version}`
 
-- `GET /datasets/{version}` returns the full stored `protocol.Dataset` JSON.
-- `GET /datasets/{version}/summary` returns lightweight `protocol.DatasetSummary` (`version`, `case_count`, `case_ids`, `uses_tools`, `judge_version`) consumed by `release-controller` over HTTP without MinIO access.
+Creates or fetches an immutable agent-agnostic `protocol.ConfigEnvelope` at `/evohelix/config/versions/{version}` in etcd.
 
-### `PUT /configs/{version}` & `GET /configs/{version}`
+### `POST /v2/jobs` *(also `POST /jobs`)*
 
-Creates or fetches an immutable agent-agnostic `protocol.ConfigEnvelope` at `/evohelix/config/versions/{version}` in etcd (idempotent if identical JSON already exists; `400 Bad Request` if version exists with different content or invalid JSON payload).
-
-- **Request Body (`application/json`):**
+Submits a visible evaluation job (`is_sealed=false`, `status: "PENDING"`) with optional multi-trial, `prefix_fork`, and Funnel early-abort settings:
 
 ```json
 {
-  "model": "gpt4o",
-  "payload": {
-    "system": "Answer concisely using verified tool output.",
-    "few_shot": [
-      {"role": "user", "content": "Example input"},
-      {"role": "assistant", "content": "Example answer"}
-    ]
-  },
-  "meta": {"owner": "agentops"}
+  "dataset_version": "ds-1",
+  "config_version": "v2",
+  "trials_per_case": 3,
+  "mode": "full",
+  "early_abort": {
+    "min_completed": 10,
+    "min_pass_rate": 0.4,
+    "max_safety_vetos": 1
+  }
 }
 ```
 
-- **Status Codes:** `200 OK`, `400 Bad Request`, `404 Not Found` (`GET`).
-
-### `POST /jobs`
-
-Submits a standalone evaluation job (`status: "PENDING"`), which the scheduler leader expands into `eval_tasks`.
-
-- **Request Body:** `{"dataset_version": "ds-1", "config_version": "v2"}`
 - **Response (`200 OK`):** `{"job_id": "<uuid>"}`
-- **Status Codes:** `200 OK`, `400 Bad Request`, `404 Not Found` (dataset missing).
+- **Status Codes:** `200 OK`, `400 Bad Request`, `404 Not Found`.
 
-### `GET /jobs/{id}`
+### `GET /v2/jobs/{id}` *(also `GET /jobs/{id}`)*
 
-Returns the `eval_jobs` record enriched with `progress` (counts by task status) and `results` (per-case `eval_results` plus optional `code_result` JSON from the sandbox step).
+Returns the visible `eval_jobs` record with `summary` (`pass_rate`, `pass_at_k`, `pass_pow_k`, `total_cost_micros`, `safety_vetos`, `aborted_tasks`), `progress`, and per-`(case_id, trial_idx)` `results` (including `rubric_results`, `write_checks`, `cost_micros`, `artifacts_ref`, `safety_veto`).
 
-- **Status Codes:** `200 OK`, `404 Not Found`.
+- **Status Codes:** `200 OK`, `403 Forbidden` (if `is_sealed=true`), `404 Not Found`.
+
+### `POST /v2/jobs/ab-compare` & `GET /v2/jobs/compare?a=<idA>&b=<idB>`
+
+Stateless micro-evaluation comparison (zero extra PostgreSQL tables):
+- `POST /v2/jobs/ab-compare` accepts `{"dataset_version","baseline_config","candidate_config","trials_per_case","mode","early_abort"}`, submits two normal visible jobs, and returns `{"baseline_job_id","candidate_job_id"}`.
+- `GET /v2/jobs/compare?a=<idA>&b=<idB>` computes `protocol.RunComparison` (`baseline`, `candidate`, `wins`, `losses`, `ties`, `pass_rate_delta`, `pass_pow_k_delta`, `cost_micros_delta`, `p99_delta`). Returns `403 Forbidden` if either job is sealed.
 
 ### `GET /metrics`
 
@@ -245,133 +242,110 @@ Exposes scheduler fencing/reclaim counters (`evohelix_scheduler_*`) and, when `S
 
 ## 4. Release Controller (`cmd/release-controller` — `:8088`)
 
-Pure Infra release control plane (PostgreSQL + etcd + Prometheus + Scheduler HTTP summary client; zero ClickHouse or LLM dependencies).
+Release and exclusive L3 sealed-dataset control plane (PostgreSQL + etcd + MinIO `datasets/sealed/*` + Prometheus + Scheduler HTTP summary client; zero ClickHouse or LLM dependencies).
+
+### `PUT /v2/sealed-datasets/{version}`
+
+Write-only internal control-plane endpoint storing an immutable sealed holdout/red-team dataset at MinIO `datasets/sealed/{version}.json` (`If-None-Match: *`). No `GET` endpoint is exposed.
+
+- **Status Codes:** `200 OK` (`{"version":"..."}`), `400 Bad Request`, `409 Conflict`, `503 Service Unavailable`.
 
 ### `GET /releases`
 
-Looks up whether a release already exists for `(dataset_version, parent_version, config_version)` query parameters so `evolution-worker` never queries PostgreSQL directly.
+Looks up whether a release already exists for `(dataset_version, parent_version, config_version)` query parameters.
 
-- **Response (`200 OK`):** `{"exists": true, "release_id": "<uuid>"}` (or `{"exists": false, "release_id": ""}`).
+- **Response (`200 OK`):** `{"exists": true, "release_id": "<uuid>"}`.
 
 ### `POST /releases`
 
-Validates that `parent_version` and `config_version` share the same `model`, then atomically creates paired baseline & candidate evaluation jobs alongside a `GATE_PENDING` release record.
-
-- **Request Body (`application/json`):**
+Creates a paired cross-model-capable release with optional two-stage L3 sealed gating:
 
 ```json
 {
-  "dataset_version": "ds-1",
+  "dataset_version": "ds-visible-1",
+  "sealed_dataset_version": "ds-sealed-1",
   "parent_version": "stable",
-  "config_version": "v2",
-  "primary_metric": "pass_rate",
+  "config_version": "v2-qwen",
+  "primary_metric": "cost_micros",
   "options": {
+    "trials_per_case": 3,
+    "max_overfit_gap": 0.15,
     "observe_seconds": 60,
     "min_samples": 200,
     "error_tolerance": 0.01,
     "latency_tolerance": 0.10,
     "consecutive": 2,
-    "manual_at": 25
+    "manual_at": 25,
+    "semantic_min_samples": 20,
+    "semantic_score_tolerance": 0.10,
+    "semantic_score_floor": 0.70
   }
 }
 ```
 
-- `primary_metric`: One of `pass_rate` (default), `tool_error_rate`, `avg_agent_tokens`, `p99_latency_ms`.
-- `options`: Optional; omitted fields use `Defaults()` (`observe_seconds=60`, `min_samples=200`, `error_tolerance=0.01`, `latency_tolerance=0.10`, `consecutive=2`, `manual_at=0`).
-- **Response (`200 OK`):** `{"release_id": "<uuid>"}`
+- `primary_metric`: One of `pass_rate` (default), `pass_pow_k`, `pass_at_k`, `tool_error_rate`, `avg_agent_tokens`, `cost_micros`, `p99_latency_ms`.
+- **Two-Stage Gate Flow:** `GATE_PENDING` (visible jobs) → if failed, immediate `GATE_REJECTED` / `REJECTED_SAFETY` (zero sealed jobs created); if passed and `sealed_dataset_version` is set, expands `is_sealed=true` jobs (`SEALED_GATE_PENDING`) → `READY_FOR_CANARY` / `REJECTED_OVERFIT` / `REJECTED_SAFETY` / `GATE_REJECTED`.
+- **Response (`200 OK`):** `{"release_id": "<uuid>"}`.
 
 ### `GET /releases/{id}`
 
-Returns the full `config_releases` row (including `status`, `canary_ratio`, `gate_result`, `slow_hits`, `rollback_reason`) plus ordered `history` entries from `release_history`.
+Returns the `config_releases` row (with `sealed_baseline_job_id` and `sealed_candidate_job_id` stripped; `sealed_gate_result` exposes aggregate verdict & gap only, zero per-case details) plus ordered `history` entries.
 
 ### `POST /releases/{id}/promote`
 
-Manually approves promotion past a stage guarded by `options.manual_at` (e.g., approving promotion from `5%` to `25%` when `manual_at: 25`).
-
-- **Request Body:** `{"expected_stage": 5}`
-- **Response (`200 OK`):** `{"received": true}`
+Manually approves promotion past a stage guarded by `options.manual_at`.
 
 ### `POST /gateway-seconds`
 
 Internal fast-path ingestion endpoint called every second by each gateway's `ReportLoop`.
 
-- **Request Body (`gateway.Report`):**
+### `GET /metrics`
 
-```json
-{
-  "instance": "gateway",
-  "incarnation": "<uuid>",
-  "revision": 42,
-  "rows": [
-    {
-      "release_id": "rel-1",
-      "config_version": "v2",
-      "cohort": "candidate",
-      "stage": 5,
-      "unix": 1764321000,
-      "completed": 120,
-      "failed": 2
-    }
-  ]
-}
-```
-
-- **Response (`200 OK`):** `true`
+Exposes `evohelix_release_active_gateways` and `evohelix_canary_ratio{release,stable,candidate}`.
 
 ---
 
-## 5. Evolution Worker (`cmd/evolution-worker` — `:8086`)
+## 5. Benchmark Service (`cmd/benchmark-service` — `:8086`)
 
-Independent pluggable RSI service connecting to ClickHouse, MinIO, and the LLM API, submitting datasets, candidate configs, and releases strictly over HTTP to `scheduler` and `release-controller`.
+Pure benchmark, diagnostics, HITL triage, experiment audit, online semantic evaluator, and `RSIOptimizer` SPI trigger service. Compile-time AST checks forbid PostgreSQL (`pgx`) and `etcd` access.
 
-### `POST /evolution/generate`
+### `POST /v2/benchmark/mine`
 
-Mines ClickHouse badcases over `window_seconds`, redacts PII/secrets, deterministically splits ~20% examples / ~80% regression cases, generates a new versioned config via `few_shot` or `llm_diff`, writes the dataset & config, and optionally submits a canary release.
+Scans ClickHouse `traces` and `trace_evaluations` over `window_seconds`, redacts PII (email, 18-digit ID, phone, tokens/secrets), clusters failures, enqueues unannotated leads into MinIO `benchmark/triage/`, freezes an 80% held-out visible dataset via `scheduler` (`PUT /v2/datasets/{version}`), and fires `POST <OPTIMIZER_URL>/v1/optimize` when threshold or `trigger_optimizer: true` is met.
 
-- **Request Body (`evolution.Plan`):**
+### `GET /v2/jobs/{id}/diagnostics`
 
-```json
-{
-  "window_seconds": 3600,
-  "parent_version": "stable",
-  "dataset_version": "ds-evo-1",
-  "candidate_version": "v2-evo",
-  "judge_version": "judge-v1",
-  "primary_metric": "pass_rate",
-  "strategy": "few_shot",
-  "submit_release": true,
-  "annotations": {
-    "<source_trace_id>": {
-      "case_id": "case-1",
-      "oracle": {"expected": "verified order status"},
-      "example_answer": "Order #42 is complete."
-    }
-  }
-}
-```
+Aggregates visible job failure modes (`top_failed_rubrics` with verbatim Judge `evidence`, `top_write_failures`, `top_tool_errors` from `artifacts/*`, and `sample_failure_artifacts`). Propagates `403 Forbidden` if `{id}` is sealed.
 
-- `strategy`: `"few_shot"` (default) or `"llm_diff"`.
-- **Status Codes:** `200 OK` (returns `evolution.Report`), `400 Bad Request`, `422 Unprocessable Entity` (returns `{"error": "...", "report": {...}}`).
+### `POST /v2/datasets/draft-rubrics`
 
-### `GET /evolution/leads`
+Drafts structured `[]protocol.RubricItem` (`essential`/`important`/`pitfall`/`veto`) via `inference-proxy` (`X-EvoHelix-Lane: eval`) and validates each draft with `protocol.ScoreRubric`.
 
-Returns the latest periodically mined badcase leads snapshot stored in MinIO at `evolution/leads/latest.json`.
+### `GET /v2/triage`, `POST /v2/triage`, `POST /v2/triage/{id}/decision`
 
-- **Status Codes:** `200 OK`, `404 Not Found` (no leads generated yet), `502 Bad Gateway`.
+Manages the MinIO-backed HITL triage queue (`benchmark/triage/*.json`). Supports filtering via `?status=pending|approved|rejected` and recording approval/rejection decisions with curated `oracle` definitions.
+
+### `POST /v2/experiments`, `GET /v2/experiments`, `GET /v2/experiments/{id}`, `GET /v2/experiments/pareto`
+
+Immutable MinIO-backed Experiment Causal Ledger (`benchmark/experiments/*.json`, `409 Conflict` on duplicate `experiment_id`) and deterministic 4-dimensional non-dominated frontier query (`GET /v2/experiments/pareto?dataset_version=<v>`, maximizing `pass_rate` & `pass_pow_k`, minimizing `cost_micros` & `p99_latency_ms`, excluding `safety_vetos > 0` or `status == "rejected_safety"`).
 
 ### `GET /metrics`
 
-Exposes `evohelix_canary_ratio{release,stable,candidate}` in Prometheus text exposition format.
+Exposes online semantic evaluator additive Counters (`evohelix_online_eval_samples_total`, `evohelix_online_eval_score_sum`, `evohelix_online_eval_failures_total`).
 
 ---
 
-## 6. Testbed Fakes (`cmd/testbed` — `mock-llm`, `demo-tools`, `mock-agent`)
+## 6. Testbed Protocol Doubles (`cmd/testbed` — `mock-llm`, `demo-tools`, `mock-agent`, `mock-optimizer`)
 
-Unified fake runner backed by `test/fakes/{mockllm,demotools,mockagent}` (`testbed mock-llm`, `testbed demo-tools`, `testbed mock-agent`).
+Unified fake runner backed by `test/fakes/{mockllm,demotools,mockagent,mockoptimizer}` (`testbed mock-llm | demo-tools | mock-agent | mock-optimizer`).
 
 ### `mock-agent` (`:8082`)
 
-- **`POST /v1/agent`**: Testbed Target Agent downstream of `gateway`. Decodes `X-Config-Payload` / `X-Config-Model`, executes optional `tools` against `TOOL_BASE_URL` or `REPLAY_PROXY_URL`, streams completion from `mock-llm`, and emits `X-Tool-Calls`, `X-Tool-Errors`, `X-Tool-Records` headers for gateway telemetry.
+- **`POST /v1/invoke`**: Minimal Go `TargetAgent` SPI test double (see [Double-SPI Integration Reference](./spi.md)). Executes `req.Tools` against `req.Endpoints.ToolProxyURL` and calls `req.Endpoints.LLMBaseURL` while forwarding `req.InjectHeaders`.
+
+### `mock-optimizer` (`:8091`)
+
+- **`POST /v1/optimize`**: Minimal Go `RSIOptimizer` SPI test double accepting `protocol.OptimizeTriggerRequest` and returning `{"accepted": true, "run_id": "..."}`.
 
 ### `mock-llm`
 
