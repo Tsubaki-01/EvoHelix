@@ -31,7 +31,7 @@ var allowed = map[string][]string{
 	"workflow":     {"protocol", "platform"},
 
 	// Layer 2
-	"release": {"protocol", "platform", "configcenter"},
+	"release": {"protocol", "platform", "configcenter", "storage"},
 
 	// Layer 3
 	"eval":      {"protocol", "platform", "storage", "bus", "model", "configcenter", "proxy", "workflow", "sandbox", "runner"},
@@ -42,7 +42,7 @@ var allowed = map[string][]string{
 var commandDeny = map[string][]string{
 	"cmd/gateway":            {"inference", "model", "eval", "release", "workflow", "sandbox", "proxy", "runner"},
 	"cmd/inference-proxy":    {"eval", "release", "workflow", "sandbox", "proxy", "gateway", "collector", "configcenter", "runner"},
-	"cmd/release-controller": {"evolution", "model", "proxy", "sandbox", "eval", "workflow", "gateway", "collector", "inference", "runner"},
+	"cmd/release-controller": {"evolution", "model", "proxy", "sandbox", "eval", "workflow", "benchmark", "gateway", "collector", "inference", "runner"},
 	"cmd/trace-ingester":     {"model", "inference", "eval", "release", "evolution", "workflow", "sandbox", "proxy", "runner"},
 	"cmd/scheduler":          {"evolution", "release", "gateway", "collector", "runner"},
 	"cmd/evolution-worker":   {"release", "workflow", "configcenter", "gateway", "sandbox", "inference"},

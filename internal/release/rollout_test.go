@@ -2,6 +2,8 @@ package release
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -14,10 +16,13 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
+	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func TestNextStage(t *testing.T) {
@@ -55,6 +60,9 @@ func queryPool(t *testing.T, handle func(string, testRow) string) *pgxpool.Pool 
 	cfg.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
 		conn.TypeMap().RegisterDefaultPgType(protocol.RouteConfig{}, "jsonb")
 		conn.TypeMap().RegisterDefaultPgType(Observation{}, "jsonb")
+		conn.TypeMap().RegisterDefaultPgType(Options{}, "jsonb")
+		conn.TypeMap().RegisterDefaultPgType(protocol.GateResult{}, "jsonb")
+		conn.TypeMap().RegisterDefaultPgType(protocol.SealedGateResult{}, "jsonb")
 		return nil
 	}
 	cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
@@ -69,6 +77,7 @@ func queryPool(t *testing.T, handle func(string, testRow) string) *pgxpool.Pool 
 			b.Send(&pgproto3.AuthenticationOk{})
 			b.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
 			b.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
+			var sentFields bool
 			row := func(types []uint32, values ...string) {
 				fields := make([]pgproto3.FieldDescription, len(types))
 				data := make([][]byte, len(types))
@@ -76,7 +85,10 @@ func queryPool(t *testing.T, handle func(string, testRow) string) *pgxpool.Pool 
 					fields[i] = pgproto3.FieldDescription{Name: []byte("col"), DataTypeOID: oid, DataTypeSize: -1}
 					data[i] = []byte(values[i])
 				}
-				b.Send(&pgproto3.RowDescription{Fields: fields})
+				if !sentFields {
+					b.Send(&pgproto3.RowDescription{Fields: fields})
+					sentFields = true
+				}
 				b.Send(&pgproto3.DataRow{Values: data})
 			}
 			for {
@@ -92,8 +104,13 @@ func queryPool(t *testing.T, handle func(string, testRow) string) *pgxpool.Pool 
 				if !ok {
 					return
 				}
+				sentFields = false
 				tag := handle(strings.TrimSpace(query.String), row)
-				b.Send(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
+				if message, failed := strings.CutPrefix(tag, "ERROR "); failed {
+					b.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: message})
+				} else {
+					b.Send(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
+				}
 			}
 		}()
 		return client, nil
@@ -104,6 +121,256 @@ func queryPool(t *testing.T, handle func(string, testRow) string) *pgxpool.Pool 
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+const sealedBody = `{"cases":[{"case_id":"private-id","input":"private-input","oracle":{"rubric_items":[{"id":"r","level":"veto"}]}}]}`
+
+type sealedObjects struct {
+	key   string
+	data  []byte
+	reads int
+	err   error
+}
+
+func (s *sealedObjects) Get(_ context.Context, key string) ([]byte, error) {
+	s.reads++
+	if s.err != nil {
+		return nil, s.err
+	}
+	if key != s.key {
+		return nil, storage.ErrNotFound
+	}
+	return s.data, nil
+}
+
+func (s *sealedObjects) Create(_ context.Context, key string, data []byte) error {
+	if s.err != nil {
+		return s.err
+	}
+	if key == s.key {
+		return storage.ErrExists
+	}
+	s.key, s.data = key, data
+	return nil
+}
+
+func TestSealedDatasetWriteOnly(t *testing.T) {
+	objects := &sealedObjects{}
+	mux := http.NewServeMux()
+	Controller{Objects: objects}.Handle(mux)
+	request := func(h http.Handler, method, body string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, "/v2/sealed-datasets/holdout", strings.NewReader(body)))
+		if w.Code != want || strings.Contains(w.Body.String(), "private-") {
+			t.Fatalf("%s: %d %s", method, w.Code, w.Body)
+		}
+	}
+	for _, body := range []string{
+		`{}`, `{"cases":[{"case_id":"x","input":"q"}]}`,
+		`{"cases":[{"case_id":"private-id","oracle":{"expected":"ok"}}]}`,
+		`{"cases":[{"case_id":"a","input":"q","oracle":{"expected":"ok"}},{"case_id":"a","input":"q","oracle":{"expected":"ok"}}]}`,
+		strings.Replace(sealedBody, "veto", "invalid", 1),
+	} {
+		request(mux, "PUT", body, 400)
+	}
+	request(mux, "PUT", sealedBody, 200)
+	if objects.key != "datasets/sealed/holdout.json" || !strings.Contains(string(objects.data), "private-input") {
+		t.Fatalf("key=%s body=%s", objects.key, objects.data)
+	}
+	request(mux, "PUT", sealedBody, 409)
+	request(mux, "GET", "", 405)
+	if objects.reads != 0 {
+		t.Fatal("sealed dataset read over HTTP")
+	}
+	disabled := http.NewServeMux()
+	Controller{}.Handle(disabled)
+	request(disabled, "PUT", sealedBody, 503)
+}
+
+type visibleSummary struct{}
+
+func (visibleSummary) Summary(context.Context, string) (protocol.DatasetSummary, error) {
+	return protocol.DatasetSummary{CaseIDs: []string{"visible-id"}, CaseCount: 1}, nil
+}
+
+type modelConfigs struct {
+	clientv3.KV
+	keys []string
+}
+
+func (kv *modelConfigs) Get(_ context.Context, key string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	kv.keys = append(kv.keys, key)
+	return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{{Key: []byte(key), Value: []byte(`{"model":"` + key + `","payload":{}}`)}}}, nil
+}
+
+func TestCreateCrossModelRelease(t *testing.T) {
+	configs := &modelConfigs{}
+	objects := &sealedObjects{key: "datasets/sealed/holdout.json", data: []byte(sealedBody)}
+	var inserts []string
+	ctrl := Controller{Etcd: &clientv3.Client{KV: configs}, Datasets: visibleSummary{}, Objects: objects}
+	ctrl.DB = queryPool(t, func(q string, row testRow) string {
+		switch {
+		case strings.HasPrefix(q, "INSERT"):
+			inserts = append(inserts, strings.Join(strings.Fields(q), " "))
+			return "INSERT 0 1"
+		case strings.Contains(q, "to_jsonb(c)"):
+			if !strings.Contains(q, "to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id'") {
+				t.Errorf("release read: %s", q)
+			}
+			row([]uint32{pgtype.JSONBOID}, `{"sealed_gate_result":{"status":"READY_FOR_CANARY"}}`)
+			return "SELECT 1"
+		}
+		return strings.ToUpper(q)
+	})
+	mux := http.NewServeMux()
+	ctrl.Handle(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("POST", "/releases", strings.NewReader(`{"dataset_version":"visible","sealed_dataset_version":"holdout","parent_version":"old","config_version":"new","primary_metric":"cost_micros","options":{"trials_per_case":3}}`)))
+	if w.Code != 200 || len(inserts) != 3 || objects.reads != 1 || len(configs.keys) != 2 || configs.keys[0] == configs.keys[1] {
+		t.Fatalf("create: %d %s, inserts=%v configs=%v", w.Code, w.Body, inserts, configs.keys)
+	}
+	for _, q := range inserts[:2] {
+		if !strings.Contains(q, "trials_per_case, is_sealed") || !strings.Contains(q, "'3' , 'f'") || !strings.Contains(q, "'visible'") {
+			t.Errorf("visible job: %s", q)
+		}
+	}
+	if q := inserts[2]; !strings.Contains(q, "sealed_dataset_version") || !strings.Contains(q, "'holdout'") || !strings.Contains(q, `"max_overfit_gap":0.15`) {
+		t.Errorf("release: %s", q)
+	}
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/releases/id", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "sealed_gate_result") {
+		t.Fatalf("release: %d %s", w.Code, w.Body)
+	}
+
+	objects.data = []byte(`{"cases":[]}`)
+	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "holdout", "old", "new", "", Defaults()); err == nil || len(inserts) != 3 {
+		t.Fatal("invalid holdout created jobs")
+	}
+	objects.err = errors.New("MinIO offline")
+	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "holdout", "old", "new", "", Defaults()); !errors.Is(err, objects.err) || len(inserts) != 3 {
+		t.Fatalf("read failure: %v", err)
+	}
+}
+
+func TestCheckGates(t *testing.T) {
+	for _, tc := range []struct {
+		name, pending, verdict string
+		sealed, pass, veto     bool
+	}{
+		{"visible rejected", "GATE_PENDING", "GATE_REJECTED", true, false, false},
+		{"visible veto", "GATE_PENDING", "REJECTED_SAFETY", true, false, true},
+		{"visible only", "GATE_PENDING", "READY_FOR_CANARY", false, true, false},
+		{"start sealed pair", "GATE_PENDING", "SEALED_GATE_PENDING", true, true, false},
+		{"failed sealed insert", "GATE_PENDING", "ROLLBACK", true, true, false},
+		{"sealed passed", "SEALED_GATE_PENDING", "READY_FOR_CANARY", true, true, false},
+		{"overfit", "SEALED_GATE_PENDING", "REJECTED_OVERFIT", true, false, false},
+		{"sealed veto", "SEALED_GATE_PENDING", "REJECTED_SAFETY", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := &sealedObjects{key: "datasets/sealed/holdout.json", data: []byte(sealedBody)}
+			ctrl := Controller{Datasets: visibleSummary{}, Objects: objects}
+			var inserts []string
+			var update string
+			var rolledBack bool
+			ctrl.DB = queryPool(t, func(q string, row testRow) string {
+				q = strings.Join(strings.Fields(q), " ")
+				switch {
+				case strings.HasPrefix(q, "SELECT") && strings.Contains(q, "FROM config_releases"):
+					if !strings.Contains(q, "'"+tc.pending+"'") {
+						return "SELECT 0"
+					}
+					if !strings.Contains(q, "'COMPLETED'") || !strings.Contains(q, "FOR UPDATE SKIP LOCKED") {
+						t.Errorf("pending pair: %s", q)
+					}
+					if tc.pending == "GATE_PENDING" {
+						sealed := ""
+						if tc.sealed {
+							sealed = "holdout"
+						}
+						row([]uint32{25, 25, 25, 25, 25, 25, 25, 25, 20, 20, 20, 1184, 1184, 20, 3802, 1009, 25, 25, 25},
+							"release", "old", "new", "visible", "pass_rate", tc.pending, "base", "cand", "0", "0", "1", "2026-12-01 00:00:00+00", "2026-12-01 00:00:00+00", "0", `{"trials_per_case":2}`, "{}", sealed, "", "")
+					} else {
+						if !strings.Contains(q, "c.sealed_baseline_job_id") || !strings.Contains(q, "c.sealed_candidate_job_id") ||
+							!strings.Contains(q, "ORDER BY (sealed_gate_result->>'status' IS NOT NULL), release_id") {
+							t.Errorf("wrong pair: %s", q)
+						}
+						row([]uint32{25, 25, 25, 25, 3802, 3802}, "release", "holdout", "sealed-base", "sealed-cand", `{"trials_per_case":2}`, `{"candidate":{"pass_rate":1}}`)
+					}
+					return "SELECT 1"
+				case strings.Contains(q, "FROM eval_results"):
+					id, prefix := "visible-id", ""
+					if tc.pending == "SEALED_GATE_PENDING" {
+						id, prefix = "private-id", "sealed-"
+					}
+					candidate := strings.Contains(q, "'"+prefix+"cand'")
+					if !candidate && !strings.Contains(q, "'"+prefix+"base'") {
+						t.Errorf("unexpected job: %s", q)
+					}
+					if !strings.Contains(q, "trial_idx") || !strings.Contains(q, "cost_micros") || !strings.Contains(q, "safety_veto") {
+						t.Errorf("result fields: %s", q)
+					}
+					for trial := range 2 {
+						row([]uint32{25, 16, 25, 20, 20, 20, 20, 3802, 16, 701, 20, 20, 16}, id, strconv.FormatBool(trial == 0 || candidate && tc.pass), "", "10", "0", "0", "15", `{"L1":1}`, "f", "1", strconv.Itoa(trial), "5", strconv.FormatBool(candidate && tc.veto && trial == 1))
+					}
+					return "SELECT 2"
+				case strings.HasPrefix(q, "INSERT INTO eval_jobs"):
+					inserts = append(inserts, q)
+					if tc.verdict == "ROLLBACK" && len(inserts) == 2 {
+						return "ERROR candidate job insert failed"
+					}
+					return "INSERT 0 1"
+				case strings.EqualFold(q, "rollback"):
+					rolledBack = true
+					return "ROLLBACK"
+				case strings.HasPrefix(q, "UPDATE config_releases"):
+					update = q
+					return "UPDATE 1"
+				default:
+					return strings.ToUpper(q)
+				}
+			})
+			err := ctrl.CheckGates(context.Background())
+			if tc.verdict == "ROLLBACK" {
+				if err == nil || !strings.Contains(err.Error(), "candidate job insert failed") || !rolledBack || update != "" {
+					t.Fatalf("insert failure: %v rollback=%t update=%q", err, rolledBack, update)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(update, "'"+tc.verdict+"'") {
+				t.Fatalf("verdict: %s", update)
+			}
+			if tc.verdict == "SEALED_GATE_PENDING" {
+				if len(inserts) != 2 || !strings.Contains(update, "sealed_baseline_job_id") || !strings.Contains(update, "sealed_candidate_job_id") || !strings.Contains(update, "gate_result") {
+					t.Fatalf("sealed jobs: %v update: %s", inserts, update)
+				}
+				for i, config := range []string{"old", "new"} {
+					if !strings.Contains(inserts[i], "'holdout' , '"+config+"' , '1' , '2' , 't'") {
+						t.Errorf("sealed job: %s", inserts[i])
+					}
+				}
+			} else if len(inserts) != 0 {
+				t.Fatalf("unexpected jobs: %v", inserts)
+			}
+			if tc.pending == "SEALED_GATE_PENDING" {
+				if !strings.Contains(update, "sealed_gate_result") || strings.Contains(update, "private-id") || strings.Contains(update, "sealed-base") || strings.Contains(update, "sealed-cand") {
+					t.Fatalf("sealed update: %s", update)
+				}
+				_, raw, _ := strings.Cut(update, `'{`)
+				var result protocol.SealedGateResult
+				if err := json.NewDecoder(strings.NewReader("{" + raw)).Decode(&result); err != nil || result.Status != tc.verdict || result.VisiblePassRate != 1 {
+					t.Fatalf("sealed aggregate: %s, %v", update, err)
+				}
+			}
+			if (objects.reads > 0) != (tc.pending == "SEALED_GATE_PENDING" || tc.verdict == "SEALED_GATE_PENDING") {
+				t.Fatalf("sealed reads: %d", objects.reads)
+			}
+		})
+	}
 }
 
 func releasePool(t *testing.T, samples int, cleanupSQL chan<- string) *pgxpool.Pool {

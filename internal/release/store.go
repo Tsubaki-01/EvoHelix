@@ -18,7 +18,8 @@ const (
 	releaseColumns = `
 		release_id, parent_version, config_version, dataset_version, primary_metric,
 		status, baseline_job_id, candidate_job_id, canary_ratio, generation,
-		applied_revision, started_at, checked_at, slow_hits, options, gateway_instances`
+		applied_revision, started_at, checked_at, slow_hits, options, gateway_instances,
+		coalesce(sealed_dataset_version, ''), coalesce(sealed_baseline_job_id::text, ''), coalesce(sealed_candidate_job_id::text, '')`
 )
 
 type releaseStore struct {
@@ -31,57 +32,72 @@ func scanRelease(row pgx.Row) (Release, error) {
 		&r.ID, &r.Parent, &r.Candidate, &r.Dataset, &r.Primary,
 		&r.Status, &r.BaselineJob, &r.CandidateJob, &r.Ratio, &r.Generation,
 		&r.Revision, &r.Started, &r.Checked, &r.Hits, &r.Options, &r.Participants,
+		&r.SealedDataset, &r.SealedBaselineJob, &r.SealedCandidateJob,
 	)
 	return r, err
 }
 
-func (s releaseStore) createReleaseWithJobs(ctx context.Context, dataset, parent, candidate, metric string, caseCount int, opts Options, instances []string) (string, error) {
+func insertJobPair(ctx context.Context, tx pgx.Tx, dataset, parent, candidate string, caseCount, trials int, sealed bool) (string, string, error) {
+	baseJobID, candJobID := uuid.NewString(), uuid.NewString()
+	for _, pair := range []struct{ id, ver string }{{baseJobID, parent}, {candJobID, candidate}} {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO eval_jobs (job_id, dataset_version, config_version, case_count, trials_per_case, is_sealed)
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
+			pair.id, dataset, pair.ver, caseCount, max(1, trials), sealed); err != nil {
+			return "", "", err
+		}
+	}
+	return baseJobID, candJobID, nil
+}
+
+func (s releaseStore) createReleaseWithJobs(ctx context.Context, dataset, sealedDataset, parent, candidate, metric string, caseCount int, opts Options, instances []string) (string, error) {
 	releaseID := uuid.NewString()
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		baseJobID := uuid.NewString()
-		candJobID := uuid.NewString()
-		for _, pair := range []struct{ id, ver string }{{baseJobID, parent}, {candJobID, candidate}} {
-			if _, err := tx.Exec(ctx,
-				`INSERT INTO eval_jobs (job_id, dataset_version, config_version, case_count) VALUES ($1, $2, $3, $4)`,
-				pair.id, dataset, pair.ver, caseCount); err != nil {
-				return err
-			}
+		baseJobID, candJobID, err := insertJobPair(ctx, tx, dataset, parent, candidate, caseCount, opts.TrialsPerCase, false)
+		if err != nil {
+			return err
 		}
-		_, err := tx.Exec(ctx, `
+		_, err = tx.Exec(ctx, `
 			INSERT INTO config_releases (
 				release_id, parent_version, config_version, dataset_version, primary_metric,
-				status, baseline_job_id, candidate_job_id, options, gateway_instances
-			) VALUES ($1, $2, $3, $4, $5, 'GATE_PENDING', $6, $7, $8, $9)`,
-			releaseID, parent, candidate, dataset, metric, baseJobID, candJobID, opts, instances)
+				status, baseline_job_id, candidate_job_id, options, gateway_instances, sealed_dataset_version
+			) VALUES ($1, $2, $3, $4, $5, 'GATE_PENDING', $6, $7, $8, $9, $10)`,
+			releaseID, parent, candidate, dataset, metric, baseJobID, candJobID, opts, instances, sealedDataset)
 		return err
 	})
 	return releaseID, err
 }
 
-func (s releaseStore) loadJobResults(ctx context.Context, tx pgx.Tx, jobID string) ([]protocol.EvalResult, map[string]int, error) {
+func (s releaseStore) loadJobResults(ctx context.Context, tx pgx.Tx, jobID string) ([]protocol.EvalResult, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT case_id, passed, execution_error, token_usage, tool_call_count, tool_error_count,
-		       latency_ms, sources, judge_required, judge_score
+		       latency_ms, sources, judge_required, judge_score, trial_idx, cost_micros, safety_veto
 		FROM eval_results
 		WHERE job_id = $1`, jobID)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer rows.Close()
 
 	var out []protocol.EvalResult
-	sources := make(map[string]int)
 	for rows.Next() {
 		var r protocol.EvalResult
-		if err := rows.Scan(&r.CaseID, &r.Passed, &r.ExecutionError, &r.TokenUsage, &r.ToolCallCount, &r.ToolErrorCount, &r.LatencyMS, &r.Sources, &r.JudgeRequired, &r.JudgeScore); err != nil {
-			return nil, nil, err
-		}
-		for k, v := range r.Sources {
-			sources[k] += v
+		if err := rows.Scan(&r.CaseID, &r.Passed, &r.ExecutionError, &r.TokenUsage, &r.ToolCallCount, &r.ToolErrorCount,
+			&r.LatencyMS, &r.Sources, &r.JudgeRequired, &r.JudgeScore, &r.TrialIdx, &r.CostMicros, &r.SafetyVeto); err != nil {
+			return nil, err
 		}
 		out = append(out, r)
 	}
-	return out, sources, rows.Err()
+	return out, rows.Err()
+}
+
+func (s releaseStore) loadJobPair(ctx context.Context, tx pgx.Tx, baseID, candID string) ([]protocol.EvalResult, []protocol.EvalResult, error) {
+	base, err := s.loadJobResults(ctx, tx, baseID)
+	if err != nil {
+		return nil, nil, err
+	}
+	cand, err := s.loadJobResults(ctx, tx, candID)
+	return base, cand, err
 }
 
 func (s releaseStore) listActiveReleases(ctx context.Context) ([]Release, error) {

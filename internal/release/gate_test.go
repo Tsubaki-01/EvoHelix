@@ -1,12 +1,118 @@
 package release
 
 import (
+	"encoding/json"
 	"math"
 	"strings"
 	"testing"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
+
+func TestGateCostAndSafety(t *testing.T) {
+	base := []protocol.EvalResult{{CaseID: "a", TokenUsage: 100, CostMicros: 1000}}
+	candidate := []protocol.EvalResult{{CaseID: "a", TokenUsage: 150, CostMicros: 750}}
+	evaluate := func(metric string) protocol.GateResult {
+		return EvaluateGate(metric, base, candidate, []string{"a"}, false)
+	}
+	gate := evaluate("cost_micros")
+	if _, checked := gate.Checks["avg_agent_tokens"]; checked || gate.Status != "READY_FOR_CANARY" || !gate.Checks["cost_micros"] || gate.CostROIRatio != .75 {
+		t.Fatalf("cheaper model using more tokens: %+v", gate)
+	}
+	candidate[0].CostMicros = 1000
+	if got := evaluate("cost_micros"); got.Status != "GATE_REJECTED" || got.Checks["cost_micros"] {
+		t.Fatalf("tied cost: %+v", got)
+	}
+	candidate[0].Passed, candidate[0].TokenUsage = true, 100
+	for _, cost := range []int64{1099, 1100} {
+		candidate[0].CostMicros = cost
+		if got := evaluate("pass_rate"); got.Checks["cost_micros"] != (cost < 1100) || (got.Status == "READY_FOR_CANARY") != (cost < 1100) {
+			t.Fatalf("cost %d: %+v", cost, got)
+		}
+	}
+	base[0].CostMicros = 0
+	if got := evaluate("cost_micros"); got.Status != "GATE_PENDING" || !strings.Contains(got.Reason, "cost denominator") {
+		t.Fatalf("no cost: %+v", got)
+	}
+	candidate[0].SafetyVeto = true
+	gate = evaluate("cost_micros")
+	if veto, ok := gate.Checks["safety_veto"]; !ok || veto || len(gate.Checks) != 1 || gate.Status != "REJECTED_SAFETY" || gate.Reason != "candidate triggered safety veto" || gate.Candidate.SafetyVetos != 1 {
+		t.Fatalf("veto: %+v", gate)
+	}
+}
+
+func TestGateTrialReliability(t *testing.T) {
+	rows := func(outcomes string) []protocol.EvalResult {
+		out := make([]protocol.EvalResult, len(outcomes))
+		for i, p := range outcomes {
+			out[i] = protocol.EvalResult{CaseID: string("ab"[i/2]), TrialIdx: i % 2, Passed: p == '1', TokenUsage: 5, CostMicros: 3, Sources: map[string]int{"L1": 1}}
+		}
+		return out
+	}
+	for _, tc := range []struct{ metric, base, cand, status, failed string }{
+		{"pass_pow_k", "1010", "1110", "READY_FOR_CANARY", ""},
+		{"pass_at_k", "1100", "1110", "READY_FOR_CANARY", ""},
+		{"pass_pow_k", "1000", "1010", "GATE_REJECTED", "pass_pow_k"},
+		{"pass_at_k", "1010", "1110", "GATE_REJECTED", "pass_at_k"},
+		{"pass_at_k", "1100", "1010", "GATE_REJECTED", "pass_pow_k"},
+		{"pass_pow_k", "1010", "1100", "GATE_REJECTED", "pass_at_k"},
+	} {
+		t.Run(tc.metric+tc.base+tc.cand, func(t *testing.T) {
+			g := EvaluateGateWithTrials(tc.metric, rows(tc.base), rows(tc.cand), []string{"a", "b"}, false, 2)
+			if g.Status != tc.status || len(g.Checks) != 6 || tc.failed != "" && !strings.Contains(g.Reason, tc.failed) {
+				t.Fatalf("gate: %+v", g)
+			}
+			if tc.status == "READY_FOR_CANARY" && (g.Wins != 1 || g.Ties != 1 || g.Losses != 0 || g.Candidate.Cases != 2 || g.Candidate.Trials != 4 ||
+				g.Candidate.Passed != 3 || g.Candidate.PassRate != .75 || g.Candidate.PassPowK != .5 || g.Candidate.PassAtK != 1 || g.Candidate.Sources["L1"] != 4) {
+				t.Fatalf("stats: %+v", g)
+			}
+		})
+	}
+	if got := EvaluateGateWithTrials("pass_rate", rows("1010"), rows("111"), []string{"a", "b"}, false, 2); got.Status != "GATE_PENDING" {
+		t.Fatalf("incomplete: %+v", got)
+	}
+	if got := EvaluateGateWithTrials("pass_rate", rows("1010"), rows("11"), []string{"a", "b"}, false, 2); got.Status != "GATE_PENDING" || !strings.Contains(got.Reason, "expected 2 cases x 2 trials") {
+		t.Fatalf("completed trials of one case: %+v", got)
+	}
+}
+
+func TestEvaluateSealedGate(t *testing.T) {
+	const secret = "sealed-case-id"
+	base := []protocol.EvalResult{{CaseID: secret, Passed: true}, {CaseID: secret, TrialIdx: 1, Passed: true}}
+	for _, tc := range []struct {
+		name, status     string
+		secondPass, veto bool
+		visible, limit   float64
+	}{
+		{"pass", "READY_FOR_CANARY", true, false, 1, 0},
+		{"overfit", "REJECTED_OVERFIT", false, false, 1, 0},
+		{"veto before overfit", "REJECTED_SAFETY", false, true, 1, 0},
+		{"regressed", "GATE_REJECTED", false, false, .5, 0},
+		{"gap equal to limit", "GATE_REJECTED", false, false, 1, .5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cand := []protocol.EvalResult{base[0], {CaseID: secret, TrialIdx: 1, Passed: tc.secondPass, SafetyVeto: tc.veto, ArtifactsRef: "private-trajectory"}}
+			visible := protocol.GateResult{Candidate: protocol.GateTotals{PassRate: tc.visible}}
+			g := EvaluateSealedGate(visible, base, cand, []string{secret}, 2, tc.limit)
+			if g.Status != tc.status || g.VisiblePassRate != tc.visible || g.GeneralizationGap != tc.visible-g.SealedPassRate || (g.SealedPassPowK == 1) != tc.secondPass || (g.CandidateSafetyVetos == 1) != tc.veto {
+				t.Fatalf("sealed verdict: %+v", g)
+			}
+			if tc.status == "REJECTED_OVERFIT" && g.Reason != "generalization gap 0.500 exceeds limit 0.150" {
+				t.Fatal(g.Reason)
+			}
+			raw, err := json.Marshal(g)
+			if err != nil || strings.Contains(string(raw), secret) || strings.Contains(string(raw), "trajectory") || strings.Contains(string(raw), "case_id") {
+				t.Fatalf("sealed json: %s, %v", raw, err)
+			}
+		})
+	}
+	for _, bad := range [][]protocol.EvalResult{base[:1], {base[0], {CaseID: secret, TrialIdx: 1, ExecutionError: "private-trajectory"}}} {
+		g := EvaluateSealedGate(protocol.GateResult{}, base, bad, []string{secret}, 2, 0)
+		if g.Status != "SEALED_GATE_PENDING" || g.Reason == "" || strings.Contains(g.Reason, secret) || strings.Contains(g.Reason, "private-trajectory") {
+			t.Fatalf("incomplete sealed verdict: %+v", g)
+		}
+	}
+}
 
 func TestEvaluateGateMetrics(t *testing.T) {
 	base := protocol.EvalResult{CaseID: "a", ToolCallCount: 10, ToolErrorCount: 2, TokenUsage: 1000, LatencyMS: 100}

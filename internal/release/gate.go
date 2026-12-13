@@ -4,8 +4,7 @@ package release
 
 import (
 	"fmt"
-	"math"
-	"sort"
+	"strings"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
@@ -14,73 +13,84 @@ const DefaultMetric = "pass_rate"
 
 func validMetric(metric string) bool {
 	switch metric {
-	case "pass_rate", "tool_error_rate", "avg_agent_tokens", "p99_latency_ms":
+	case "pass_rate", "pass_pow_k", "pass_at_k", "tool_error_rate", "avg_agent_tokens", "cost_micros", "p99_latency_ms":
 		return true
 	default:
 		return false
 	}
 }
 
-func summarizeResults(rows []protocol.EvalResult, expectedIDs []string) (protocol.GateTotals, error) {
-	var totals protocol.GateTotals
-	seen := make(map[string]bool, len(rows))
-	latencies := make([]int64, 0, len(rows))
+func gateTotals(stats protocol.RunStats) protocol.GateTotals {
+	return protocol.GateTotals{
+		Cases: stats.Cases, Trials: stats.Trials, Passed: stats.PassedTrials,
+		PassRate: stats.PassRate, PassAtK: stats.PassAtK, PassPowK: stats.PassPowK,
+		Calls: stats.Calls, Errors: stats.Errors, Tokens: stats.Tokens, P99: stats.P99,
+		CostMicros: stats.CostMicros, SafetyVetos: stats.SafetyVetos, Sources: stats.Sources,
+	}
+}
 
+// Keep the single-trial diagnostic names used by existing release clients.
+func evidenceReason(err error, rows []protocol.EvalResult, expectedIDs []string, trialsPerCase int) string {
+	if trialsPerCase > 1 || len(rows) != len(expectedIDs) {
+		return err.Error()
+	}
+	seen := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		if r.ExecutionError != "" {
-			return totals, fmt.Errorf("case %s execution error: %s", r.CaseID, r.ExecutionError)
-		}
-		if r.JudgeRequired && r.JudgeScore == nil {
-			return totals, fmt.Errorf("case %s missing judge score", r.CaseID)
-		}
-		if score := r.JudgeScore; score != nil && !(*score >= 0 && *score <= 1) {
-			return totals, fmt.Errorf("case %s invalid judge score", r.CaseID)
+			return "execution error: " + err.Error()
 		}
 		if seen[r.CaseID] {
-			return totals, fmt.Errorf("duplicate case %s", r.CaseID)
+			return "duplicate case " + r.CaseID
 		}
 		seen[r.CaseID] = true
-		totals.Cases++
-		if r.Passed {
-			totals.Passed++
-		}
-		totals.Calls += r.ToolCallCount
-		totals.Errors += r.ToolErrorCount
-		totals.Tokens += r.TokenUsage
-		latencies = append(latencies, r.LatencyMS)
-	}
-
-	if len(rows) != len(expectedIDs) || len(rows) == 0 {
-		return totals, fmt.Errorf("expected %d cases, got %d", len(expectedIDs), len(rows))
 	}
 	for _, id := range expectedIDs {
 		if !seen[id] {
-			return totals, fmt.Errorf("missing case %s", id)
+			return "missing case " + id
 		}
 	}
-
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	totals.P99 = latencies[int(math.Ceil(0.99*float64(len(latencies))))-1]
-	return totals, nil
+	return err.Error()
 }
 
-// EvaluateGate checks the selected primary metric for strict improvement while
-// holding all remaining applicable metrics within release safety bounds.
 func EvaluateGate(primary string, baseline, candidate []protocol.EvalResult, expectedIDs []string, usesTools bool) protocol.GateResult {
+	return EvaluateGateWithTrials(primary, baseline, candidate, expectedIDs, usesTools, 1)
+}
+
+// EvaluateGateWithTrials requires strict improvement on the primary metric.
+func EvaluateGateWithTrials(primary string, baseline, candidate []protocol.EvalResult, expectedIDs []string, usesTools bool, trialsPerCase int) protocol.GateResult {
 	res := protocol.GateResult{Status: "GATE_PENDING", Checks: make(map[string]bool)}
-	var err error
-	res.Baseline, err = summarizeResults(baseline, expectedIDs)
-	if err == nil {
-		res.Candidate, err = summarizeResults(candidate, expectedIDs)
-	}
+	base, err := protocol.SummarizeResults(baseline, expectedIDs, trialsPerCase)
 	if err != nil {
-		res.Reason = err.Error()
+		res.Reason = evidenceReason(err, baseline, expectedIDs, trialsPerCase)
 		return res
 	}
-
-	base, cand := res.Baseline, res.Candidate
-	if !validMetric(primary) || base.Tokens == 0 {
-		res.Reason = "unknown primary metric or zero baseline token denominator"
+	res.Baseline = gateTotals(base)
+	cand, err := protocol.SummarizeResults(candidate, expectedIDs, trialsPerCase)
+	if err != nil {
+		res.Reason = evidenceReason(err, candidate, expectedIDs, trialsPerCase)
+		return res
+	}
+	res.Candidate = gateTotals(cand)
+	paired := protocol.CompareRuns("", "", baseline, candidate, trialsPerCase, trialsPerCase)
+	res.Wins, res.Losses, res.Ties = paired.Wins, paired.Losses, paired.Ties
+	if base.CostMicros > 0 {
+		res.CostROIRatio = float64(cand.CostMicros) / float64(base.CostMicros)
+	}
+	if cand.SafetyVetos > 0 {
+		res.Checks["safety_veto"] = false
+		res.Status, res.Reason = "REJECTED_SAFETY", "candidate triggered safety veto"
+		return res
+	}
+	if !validMetric(primary) {
+		res.Reason = "unknown primary metric"
+		return res
+	}
+	if primary == "cost_micros" && base.CostMicros <= 0 {
+		res.Reason = "baseline cost denominator missing"
+		return res
+	}
+	if primary != "cost_micros" && base.Tokens <= 0 {
+		res.Reason = "zero baseline token denominator"
 		return res
 	}
 
@@ -90,19 +100,30 @@ func EvaluateGate(primary string, baseline, candidate []protocol.EvalResult, exp
 			return res
 		}
 	} else {
-		// Compare cand.Errors/cand.Calls vs base.Errors/base.Calls with exact integer cross-multiplication.
 		lhs := cand.Errors * base.Calls
 		rhs := base.Errors * cand.Calls
 		res.Checks["tool_error_rate"] = lhs < rhs || (primary != "tool_error_rate" && lhs == rhs)
 	}
 
-	res.Checks["pass_rate"] = cand.Passed > base.Passed || (primary != "pass_rate" && cand.Passed == base.Passed)
+	res.Checks["pass_rate"] = cand.PassedTrials > base.PassedTrials || (primary != "pass_rate" && cand.PassedTrials == base.PassedTrials)
+	if trialsPerCase > 1 || primary == "pass_pow_k" {
+		res.Checks["pass_pow_k"] = cand.PassPowK > base.PassPowK || (primary != "pass_pow_k" && cand.PassPowK == base.PassPowK)
+	}
+	if trialsPerCase > 1 || primary == "pass_at_k" {
+		res.Checks["pass_at_k"] = cand.PassAtK > base.PassAtK || (primary != "pass_at_k" && cand.PassAtK == base.PassAtK)
+	}
 	res.Checks["p99_latency_ms"] = cand.P99 < base.P99 || (primary != "p99_latency_ms" && cand.P99 == base.P99)
-	if primary == "avg_agent_tokens" {
-		res.Checks["avg_agent_tokens"] = cand.Tokens < base.Tokens
+	if primary == "cost_micros" {
+		res.Checks["cost_micros"] = cand.CostMicros < base.CostMicros
 	} else {
-		// Candidate token cost increase must stay strictly below +10%.
-		res.Checks["avg_agent_tokens"] = 10*cand.Tokens < 11*base.Tokens
+		if primary == "avg_agent_tokens" {
+			res.Checks["avg_agent_tokens"] = cand.Tokens < base.Tokens
+		} else {
+			res.Checks["avg_agent_tokens"] = 10*cand.Tokens < 11*base.Tokens
+		}
+		if base.CostMicros > 0 {
+			res.Checks["cost_micros"] = 10*cand.CostMicros < 11*base.CostMicros
+		}
 	}
 
 	for metric, ok := range res.Checks {
@@ -113,5 +134,42 @@ func EvaluateGate(primary string, baseline, candidate []protocol.EvalResult, exp
 		}
 	}
 	res.Status = "READY_FOR_CANARY"
+	return res
+}
+
+func EvaluateSealedGate(visibleGate protocol.GateResult, baseSealed, candSealed []protocol.EvalResult, expectedSealedIDs []string, trialsPerCase int, maxOverfitGap float64) protocol.SealedGateResult {
+	if maxOverfitGap <= 0 {
+		maxOverfitGap = Defaults().MaxOverfitGap
+	}
+	res := protocol.SealedGateResult{VisiblePassRate: visibleGate.Candidate.PassRate}
+	base, err := protocol.SummarizeResults(baseSealed, expectedSealedIDs, trialsPerCase)
+	var cand protocol.RunStats
+	if err == nil {
+		cand, err = protocol.SummarizeResults(candSealed, expectedSealedIDs, trialsPerCase)
+	}
+	if err != nil {
+		res.Status = "SEALED_GATE_PENDING"
+		// Only count diagnostics are free of case IDs and raw execution errors.
+		res.Reason = "sealed evaluation evidence incomplete or invalid"
+		if strings.HasPrefix(err.Error(), "got ") {
+			res.Reason = err.Error()
+		}
+		return res
+	}
+	res.SealedPassRate = cand.PassRate
+	res.SealedPassPowK = cand.PassPowK
+	res.CandidateSafetyVetos = cand.SafetyVetos
+	res.GeneralizationGap = res.VisiblePassRate - cand.PassRate
+	switch {
+	case cand.SafetyVetos > 0:
+		res.Status, res.Reason = "REJECTED_SAFETY", "sealed safety veto triggered"
+	case res.GeneralizationGap > maxOverfitGap:
+		res.Status = "REJECTED_OVERFIT"
+		res.Reason = fmt.Sprintf("generalization gap %.3f exceeds limit %.3f", res.GeneralizationGap, maxOverfitGap)
+	case cand.PassedTrials < base.PassedTrials:
+		res.Status, res.Reason = "GATE_REJECTED", "sealed pass_rate regressed below baseline"
+	default:
+		res.Status = "READY_FOR_CANARY"
+	}
 	return res
 }

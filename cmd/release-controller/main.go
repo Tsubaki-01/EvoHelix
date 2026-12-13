@@ -12,6 +12,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/release"
+	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/jackc/pgx/v5/pgxpool"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/sync/errgroup"
@@ -33,11 +34,16 @@ func run() error {
 		return err
 	}
 	defer etcd.Close()
+	objects, err := storage.OpenObjects(storage.MinIOConfigFromEnv())
+	if err != nil {
+		return err
+	}
 
 	group, ctx := errgroup.WithContext(root)
 	ctrl := release.Controller{
-		DB:   db,
-		Etcd: etcd,
+		DB:      db,
+		Etcd:    etcd,
+		Objects: objects,
 		Datasets: release.HTTPDatasetClient{
 			BaseURL: platform.Env("SCHEDULER_URL", "http://localhost:8081"),
 			Client:  platform.Client(30 * time.Second),

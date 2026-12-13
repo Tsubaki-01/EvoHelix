@@ -21,10 +21,13 @@ type Options struct {
 	LatencyTolerance float64 `json:"latency_tolerance"`
 	Consecutive      int     `json:"consecutive"`
 	ManualAt         int     `json:"manual_at"`
+	TrialsPerCase    int     `json:"trials_per_case,omitempty"`
+	MaxOverfitGap    float64 `json:"max_overfit_gap,omitempty"`
 }
 
 func Defaults() Options {
-	return Options{ObserveSeconds: 60, MinSamples: 200, ErrorTolerance: .01, LatencyTolerance: .10, Consecutive: 2}
+	return Options{ObserveSeconds: 60, MinSamples: 200, ErrorTolerance: .01, LatencyTolerance: .10, Consecutive: 2,
+		TrialsPerCase: 1, MaxOverfitGap: .15}
 }
 func rate(n, d float64) float64 {
 	if d == 0 {

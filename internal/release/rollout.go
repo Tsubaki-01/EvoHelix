@@ -13,6 +13,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
+	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -20,22 +21,30 @@ import (
 
 // Release tracks the lifecycle of a paired regression gate and stepped canary rollout.
 type Release struct {
-	ID           string
-	Parent       string
-	Candidate    string
-	Dataset      string
-	Primary      string
-	Status       string
-	BaselineJob  string
-	CandidateJob string
-	Ratio        int
-	Generation   int64
-	Revision     *int64
-	Started      *time.Time
-	Checked      *time.Time
-	Participants []string
-	Hits         int
-	Options      Options
+	ID                 string
+	Parent             string
+	Candidate          string
+	Dataset            string
+	Primary            string
+	Status             string
+	BaselineJob        string
+	CandidateJob       string
+	SealedDataset      string
+	SealedBaselineJob  string
+	SealedCandidateJob string
+	Ratio              int
+	Generation         int64
+	Revision           *int64
+	Started            *time.Time
+	Checked            *time.Time
+	Participants       []string
+	Hits               int
+	Options            Options
+}
+
+type SealedStore interface {
+	Get(ctx context.Context, key string) ([]byte, error)
+	Create(ctx context.Context, key string, body []byte) error
 }
 
 // Controller drives offline regression gates, stepped canary promotion (5/25/50/100%),
@@ -44,6 +53,7 @@ type Controller struct {
 	DB        *pgxpool.Pool
 	Etcd      *clientv3.Client
 	Datasets  DatasetClient
+	Objects   SealedStore
 	Prom      Prom
 	Instances []string
 	Discovery interface{ Active() []string }
@@ -91,39 +101,98 @@ func nextStage(ratio int) int {
 	}
 }
 
-// Create reads the dataset summary and checks the config pair before creating
-// baseline & candidate eval jobs alongside a GATE_PENDING release record.
+func SealedDatasetKey(version string) string { return "datasets/sealed/" + version + ".json" }
+
+func validateSealedDataset(d protocol.Dataset) error {
+	if len(d.Cases) == 0 {
+		return errors.New("sealed dataset has no cases")
+	}
+	seen := make(map[string]bool, len(d.Cases))
+	for _, item := range d.Cases {
+		if item.ID == "" || seen[item.ID] {
+			return errors.New("empty or duplicate sealed case_id")
+		}
+		seen[item.ID] = true
+		if item.Input == "" && item.InputRef == "" {
+			return errors.New("sealed case requires input or input_ref")
+		}
+		if !item.Oracle.HasScoringRule() && item.Code == nil {
+			return errors.New("sealed case requires a scoring oracle or code check")
+		}
+		if len(item.Tools) > 0 && item.RecordingSetID == "" {
+			return errors.New("sealed case with tools requires recording_set_id")
+		}
+		if item.Oracle.HasRubric() && (item.Oracle.JudgeThreshold() < 0 || item.Oracle.JudgeThreshold() > 1) {
+			return errors.New("judge threshold must be in [0, 1]")
+		}
+		if len(item.Oracle.RubricItems) > 0 {
+			if _, err := protocol.ScoreRubric(item.Oracle.RubricItems, nil); err != nil {
+				return errors.New("invalid sealed rubric")
+			}
+		}
+	}
+	return nil
+}
+
+func (c Controller) sealedDataset(ctx context.Context, version string) (protocol.Dataset, error) {
+	var d protocol.Dataset
+	if c.Objects == nil {
+		return d, errors.New("sealed dataset store unavailable")
+	}
+	raw, err := c.Objects.Get(ctx, SealedDatasetKey(version))
+	if err != nil {
+		return d, err
+	}
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return d, err
+	}
+	return d, nil
+}
+
 func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metric string, opts Options) (string, error) {
+	return c.CreateWithSealed(ctx, dataset, "", parent, candidate, metric, opts)
+}
+
+func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset, parent, candidate, metric string, opts Options) (string, error) {
 	if metric == "" {
 		metric = DefaultMetric
 	}
 	if !validMetric(metric) || opts.MinSamples <= 0 || opts.ObserveSeconds < 1 || opts.Consecutive < 1 {
 		return "", errors.New("invalid metric, observation window, sample count, or consecutive count")
 	}
+	if sealedDataset != "" {
+		d, err := c.sealedDataset(ctx, sealedDataset)
+		if err != nil {
+			return "", err
+		}
+		if err := validateSealedDataset(d); err != nil {
+			return "", err
+		}
+	}
 	summary, err := c.Datasets.Summary(ctx, dataset)
 	if err != nil {
 		return "", err
 	}
-	parentCfg, err := configcenter.Get(ctx, c.Etcd, parent)
-	if err != nil {
-		return "", err
-	}
-	candCfg, err := configcenter.Get(ctx, c.Etcd, candidate)
-	if err != nil {
-		return "", err
-	}
-	if parentCfg.Model != candCfg.Model {
-		return "", errors.New("paired regression requires the same model")
+	for _, version := range []string{parent, candidate} {
+		if _, err := configcenter.Get(ctx, c.Etcd, version); err != nil {
+			return "", err
+		}
 	}
 	instances := c.Instances
 	if c.Discovery != nil {
 		instances = nil // The first routing decision will observe the live membership.
 	}
-	return c.store().createReleaseWithJobs(ctx, dataset, parent, candidate, metric, summary.CaseCount, opts, instances)
+	return c.store().createReleaseWithJobs(ctx, dataset, sealedDataset, parent, candidate, metric, summary.CaseCount, opts, instances)
 }
 
-// CheckGates scores one GATE_PENDING release whose baseline and candidate jobs are COMPLETED.
 func (c Controller) CheckGates(ctx context.Context) error {
+	if err := c.checkVisibleGate(ctx); err != nil {
+		return err
+	}
+	return c.checkSealedGate(ctx)
+}
+
+func (c Controller) checkVisibleGate(ctx context.Context) error {
 	return pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
 		rel, err := scanRelease(tx.QueryRow(ctx, `
 			SELECT `+releaseColumns+`
@@ -146,23 +215,73 @@ func (c Controller) CheckGates(ctx context.Context) error {
 			return err
 		}
 
-		baseRows, baseSources, err := c.store().loadJobResults(ctx, tx, rel.BaselineJob)
-		if err != nil {
-			return err
-		}
-		candRows, candSources, err := c.store().loadJobResults(ctx, tx, rel.CandidateJob)
+		baseRows, candRows, err := c.store().loadJobPair(ctx, tx, rel.BaselineJob, rel.CandidateJob)
 		if err != nil {
 			return err
 		}
 
-		gate := EvaluateGate(rel.Primary, baseRows, candRows, summary.CaseIDs, summary.UsesTools)
-		gate.Baseline.Sources = baseSources
-		gate.Candidate.Sources = candSources
+		trials := max(1, rel.Options.TrialsPerCase)
+		gate := EvaluateGateWithTrials(rel.Primary, baseRows, candRows, summary.CaseIDs, summary.UsesTools, trials)
+		if gate.Status == "READY_FOR_CANARY" && rel.SealedDataset != "" {
+			d, err := c.sealedDataset(ctx, rel.SealedDataset)
+			if err != nil {
+				return err
+			}
+			baseID, candID, err := insertJobPair(ctx, tx, rel.SealedDataset, rel.Parent, rel.Candidate, len(d.Cases), trials, true)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `
+				UPDATE config_releases
+				SET status = 'SEALED_GATE_PENDING', gate_result = $2,
+				    sealed_baseline_job_id = $3, sealed_candidate_job_id = $4
+				WHERE release_id = $1`, rel.ID, gate, baseID, candID)
+			return err
+		}
 
 		_, err = tx.Exec(ctx, `
 			UPDATE config_releases
 			SET status      = $2,
 			    gate_result = $3::jsonb || jsonb_build_object('job_pair', jsonb_build_array(baseline_job_id, candidate_job_id))
+			WHERE release_id = $1`, rel.ID, gate.Status, gate)
+		return err
+	})
+}
+
+func (c Controller) checkSealedGate(ctx context.Context) error {
+	return pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
+		var rel Release
+		var visible protocol.GateResult
+		err := tx.QueryRow(ctx, `
+			SELECT release_id, sealed_dataset_version, sealed_baseline_job_id, sealed_candidate_job_id, options, gate_result
+			FROM config_releases c
+			WHERE status = 'SEALED_GATE_PENDING'
+			  AND (SELECT count(*) FROM eval_jobs j
+			       WHERE j.job_id IN (c.sealed_baseline_job_id, c.sealed_candidate_job_id) AND j.status = 'COMPLETED') = 2
+			ORDER BY (sealed_gate_result->>'status' IS NOT NULL), release_id
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED`).Scan(&rel.ID, &rel.SealedDataset, &rel.SealedBaselineJob, &rel.SealedCandidateJob, &rel.Options, &visible)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		d, err := c.sealedDataset(ctx, rel.SealedDataset)
+		if err != nil {
+			return err
+		}
+		ids := make([]string, len(d.Cases))
+		for i, item := range d.Cases {
+			ids[i] = item.ID
+		}
+		base, cand, err := c.store().loadJobPair(ctx, tx, rel.SealedBaselineJob, rel.SealedCandidateJob)
+		if err != nil {
+			return err
+		}
+		gate := EvaluateSealedGate(visible, base, cand, ids, max(1, rel.Options.TrialsPerCase), rel.Options.MaxOverfitGap)
+		_, err = tx.Exec(ctx, `
+			UPDATE config_releases SET status = $2, sealed_gate_result = $3
 			WHERE release_id = $1`, rel.ID, gate.Status, gate)
 		return err
 	})
@@ -289,19 +408,53 @@ func (c Controller) Handle(mux *http.ServeMux) {
 		platform.WriteJSON(w, http.StatusOK, data)
 	}
 
+	mux.HandleFunc("PUT /v2/sealed-datasets/{version}", func(w http.ResponseWriter, r *http.Request) {
+		if c.Objects == nil {
+			platform.WriteError(w, http.StatusServiceUnavailable, "sealed dataset store unavailable")
+			return
+		}
+		var d protocol.Dataset
+		if err := platform.DecodeJSONLimit(r, &d, platform.LargeMaxBodyBytes); err != nil {
+			platform.WriteDecodeError(w, err, "invalid sealed dataset")
+			return
+		}
+		if err := validateSealedDataset(d); err != nil {
+			platform.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		raw, err := json.Marshal(d)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		version := r.PathValue("version")
+		err = c.Objects.Create(r.Context(), SealedDatasetKey(version), raw)
+		if errors.Is(err, storage.ErrExists) {
+			platform.WriteError(w, http.StatusConflict, "sealed dataset already exists")
+			return
+		}
+		if err != nil {
+			slog.ErrorContext(r.Context(), "release.sealed_dataset_create_failed", "error", err)
+			platform.WriteError(w, http.StatusInternalServerError, "sealed dataset write failed")
+			return
+		}
+		reply(w, map[string]string{"version": version}, nil)
+	})
+
 	mux.HandleFunc("POST /releases", func(w http.ResponseWriter, r *http.Request) {
 		req := struct {
-			Dataset   string  `json:"dataset_version"`
-			Parent    string  `json:"parent_version"`
-			Candidate string  `json:"config_version"`
-			Primary   string  `json:"primary_metric"`
-			Options   Options `json:"options"`
+			Dataset       string  `json:"dataset_version"`
+			SealedDataset string  `json:"sealed_dataset_version"`
+			Parent        string  `json:"parent_version"`
+			Candidate     string  `json:"config_version"`
+			Primary       string  `json:"primary_metric"`
+			Options       Options `json:"options"`
 		}{Options: Defaults()}
 		if err := platform.DecodeJSON(r, &req); err != nil {
 			reply(w, nil, err)
 			return
 		}
-		id, err := c.Create(r.Context(), req.Dataset, req.Parent, req.Candidate, req.Primary, req.Options)
+		id, err := c.CreateWithSealed(r.Context(), req.Dataset, req.SealedDataset, req.Parent, req.Candidate, req.Primary, req.Options)
 		reply(w, map[string]string{"release_id": id}, err)
 	})
 
@@ -318,7 +471,7 @@ func (c Controller) Handle(mux *http.ServeMux) {
 	mux.HandleFunc("GET /releases/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var row json.RawMessage
 		err := c.DB.QueryRow(r.Context(), `
-			SELECT to_jsonb(c) || jsonb_build_object(
+			SELECT to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id' || jsonb_build_object(
 				'history', coalesce((
 					SELECT jsonb_agg(to_jsonb(h) ORDER BY generation)
 					FROM release_history h
