@@ -27,31 +27,33 @@
 
 ```mermaid
 flowchart LR
-    Client["Online Clients (SSE / HTTP)"] --> GW["Gateway (x2)<br/>Session-Sticky Router<br/>Vyukov MPMC Collector + WAL"]
-    GW -->|Non-blocking Traces| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.events")]
-    GW -.->|Watch + Snapshot| Etcd[("etcd<br/>Routes & Configs")]
-    GW -.->|1s Fast Buckets| Canary["Canary Controller<br/>Offline Gate + Evolution"]
+    Client["Online Clients (SSE / HTTP)"] --> GW["Gateway (x2+)<br/>Pure SSE/HTTP Pass-Through<br/>Vyukov MPMC + Concurrent Offload + WAL"]
+    GW -->|"Forwarded + X-Config-*"| Agent["Target Agent / Testbed Mock Agent"]
+    GW -->|Non-blocking Traces| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.events / llm.dlq")]
+    GW -.->|"Watch + 6s Lease + Snapshot"| Etcd[("etcd<br/>Routes, ConfigEnvelope & Live Gateways")]
+    GW -.->|1s Fast Buckets| Rel["Release Controller<br/>Pure Infra Gate & Dynamic Quorum Breaker"]
 
-    Kafka --> Ingester["Trace Ingester"] --> CK[("ClickHouse<br/>OLAP Traces")]
-    GW -.->|>64 KiB Offload| MinIO[("MinIO<br/>Bodies / Datasets / Recordings")]
+    Kafka --> Ingester["Trace Ingester"] --> CK[("ClickHouse<br/>traces MergeTree 30d TTL")]
+    GW -.->|">64 KiB (8-way Offload)"| MinIO[("MinIO<br/>Bodies / Datasets / Recordings")]
 
-    CK -->|Badcase Mining + PII Masking| Canary
-    Canary -->|Paired Eval Jobs| PG[("PostgreSQL<br/>State Machine & Outbox")]
+    CK -->|"Badcase Mining + PII Masking"| Evo["Evolution Worker<br/>Independent RSI Plugin (HTTP Only)"]
+    Evo -->|"HTTP API"| Rel
+    Rel -->|Paired Eval Jobs| PG[("PostgreSQL<br/>Workflow State Machine & Outbox")]
 
-    Sched["Scheduler (Leader)"] <--> PG
-    Sched -->|Outbox Publish| Kafka
+    Sched["Scheduler (x2 Leader)"] <--> PG
+    Sched -->|OutboxBridge| Kafka
     Worker["Eval Workers (KEDA 0->N->0)"] <--> PG
-    Worker -->|L1/L2/L3 Replay| Proxy["Replay Proxy<br/>Redis + MinIO + PG Lock"]
-    Worker -->|Code Check| Sandbox["K8s Warm Pod Pool<br/>Hardened One-Shot Sandboxes"]
+    Worker -->|"L1/L2/L3 + Write Audit"| Proxy["Replay Proxy<br/>4-Shard LRU + O(1) Index + PG Lock"]
+    Worker -->|Code Check| Sandbox["K8s Warm Pod Pool<br/>Random Claim + gVisor/Profiles"]
 
-    Kafka --> Consumer["Model Consumer<br/>Per-Model Isolation + 9:1 Fair Slots"]
-    Consumer <--> Redis[("Redis<br/>Lua Dual RPM/TPM Buckets")]
-    Consumer --> LLM["LLM Providers / Mock LLM"]
+    Kafka --> Consumer["Model Consumer<br/>Non-Blocking Backoff + 9:1 Fair Slots + DLQ"]
+    Consumer <--> Redis[("Redis<br/>Lua Dual Buckets + 1-Conn Pub/Sub Mux")]
+    Consumer --> LLM["LLM Providers / Testbed Mock LLM"]
     Consumer -->|Replies| Kafka
 
-    GW -.->|Metrics| Prom[("Prometheus + Grafana")]
-    Canary -.->|30s Slow Window| Prom
-    Canary -->|Generation CAS| Etcd
+    GW -.->|"Metrics + OTLP"| Prom[("Prometheus + Grafana + OTLP")]
+    Rel -.->|30s Slow Window| Prom
+    Rel -->|Generation CAS| Etcd
 ```
 
 ## Quick Start (3 Minutes)
@@ -107,12 +109,12 @@ Every metric below is audited from full-scale runs of `python bench/run.py --sui
 
 | Subsystem | Key Engineering Design | Verified Result |
 | :--- | :--- | :--- |
-| **Online Gateway & Collector** | Dual lock-free Vyukov MPMC ring buffers, atomic `256 MiB` byte budget (`10%` anomaly reserve), adaptive tail sampling, `>64 KiB` MinIO offload, framed local WAL | **`17,031 QPS`** hot-path ceiling (`0` errors); **`+0.330 ms`** paired `ΔP99` at 1,235 QPS; **`100%` (1,029/1,029)** anomaly capture under 1,000 active 5s SSE streams & 10s Kafka outage |
-| **Deterministic Replay Proxy** | L1 normalized exact match, L2 business-key + Jaccard similarity, L3 read/write split (`0` live writes), PG advisory lock (`Record` vs `Seal`), sealed in-memory `sync.Map` | **`21,305 QPS`** at `c=128` (`0.077 ms` warm server L1 P50); **`100%`** prompt drift recovery; **`249.4×`** total regression speedup (`4.20 s` for 2,000 cases) |
-| **Distributed Eval Scheduler** | etcd leader election, PostgreSQL step state machine (`FOR UPDATE SKIP LOCKED`), monotonic `attempt_id` Fencing Token CAS, Transactional Outbox, two-layer leases (`6s` etcd / `30s` PG) | **`5.14 s`** leader failover; **`4.50 s`** dead-worker reclaim; **`100%`** zombie write fencing; **`0`** lost tasks on `SIGTERM` or outbox crash |
-| **Async Pull Inference Bus** | Physically isolated per-model Kafka topics, Redis Lua continuous dual RPM/TPM token buckets, `9:1` guaranteed-floor fair slot scheduler with `100%` idle borrowing | **`0 / 83,495` (`0.000%`)** HTTP 429s at `99.98%` RPM utilization; **`-0.011%`** cross-model attenuation under 90% neighbor throttling; `5.01 ns/op`, `0 allocs/op` scheduler |
-| **Hardened K8s Sandbox & KEDA** | `SharedInformer` one-shot Warm Pod Pool (`resourceVersion` CAS), non-root UID `1000`, read-only rootfs, deny-all Egress `NetworkPolicy`, KEDA PG + Kafka dual-trigger `0→N→0` | **`4.37×`** faster P50 sandbox acquire (`1,967.7 → 450.0 ms`); **`0.67 s`** orphan Pod reap; **`3.1–4.9 s`** KEDA wake from zero |
-| **Self-Evolution & Dual-Path Canary** | ClickHouse badcase mining + PII redaction, paired 4-metric offline gate (`pass_rate`, `tool_error_rate`, `avg_agent_tokens < +10%`, `p99_latency_ms`), stepped `5→25→50→100%` sticky routing, fast/slow auto-rollback | **`3.735 s`** fatal E2E rollback (`0%` false trips on 2s spike); **`0.38–0.44 s`** slow-path convergence; `100%` availability during etcd pause & `ErrCompacted` recovery |
+| **Online Gateway & Collector** | Pure SSE/HTTP pass-through, dual lock-free Vyukov MPMC rings, independent high/normal flushers with `errgroup.SetLimit(8)` MinIO offload, `256 MiB` byte budget, framed WAL with corrupt-segment `quarantine/` & `fsync`, unified `/healthz` `/readyz` & `4 MiB` `MaxBytesReader` | **`17,031 QPS`** ceiling (`+0.330 ms` `ΔP99`); **`7.93×`** concurrent offload speedup (`1,204 → 152 ms`, `100%` high-priority isolation); **`100%`** healthy WAL recovery past corrupt head |
+| **Deterministic Replay Proxy** | 4-shard bounded LRU (`32` sealed sets + `singleflight`), $O(1)$ `exact`/`biz` per-case indexes, L1/L2/L3 matching, PG advisory lock, `GET /v2/executions/{id}/writes` Write-Intent Audit + `OverlayStore` hook | **`21,305 QPS`** (`0.077 ms` L1 P50); **`249.4×`** regression speedup; **8-set thrashing `120 → 1`** read/set; **`-28.7%` L1 / `-31.7%` L2_biz** on 100-call cases |
+| **Distributed Workflow & Eval** | PostgreSQL step state machine (`internal/workflow`: `idx_eval_tasks_pending`, `FOR UPDATE SKIP LOCKED`, `attempt_id` Fencing CAS, `OutboxBridge`, `6s/30s` leases) + evaluation engine (`internal/eval`) | **`5.14 s`** leader failover; **`4.50 s`** dead-worker reclaim; **`100%`** zombie fencing; **`0`** lost tasks on `SIGTERM` or outbox crash |
+| **Async Pull Inference Bus** | Per-model Kafka topics, non-blocking per-lane quota backoff, 1-connection gateway Redis Pub/Sub mux, Kafka `llm.dlq` poison-pill isolation, Redis Lua dual RPM/TPM buckets, `9:1` fair slots (`5.01 ns/op, 0 allocs`) | **`0 / 83,495`** HTTP 429s; **`443×`** online wait reduction under eval TPM backoff (`239.8 → 0.54 ms`); **`2,000 → 1`** Redis `SUBSCRIBE`; `100%` DLQ poison-pill isolation |
+| **Cloud-Native K8s Sandbox & OTLP** | Randomized warm-pod CAS claiming, pluggable `RuntimeClassName` (`gvisor`) & multi-image `SANDBOX_PROFILES`, full 35-resource Kustomize bundle (distroless nonroot, 2× HA `scheduler`, PDB/HPA, KEDA `0→N→0`), zero-dep OTLP/HTTP JSON exporter | **`4.37×`** faster P50 sandbox acquire; **`-61.1%`** simulated 409 CAS conflicts (`6,000 → 2,332`); `kubectl kustomize` base & gVisor verified (`35` resources) |
+| **Release Control & Evolution** | Independent `release-controller` with etcd 6s-lease dynamic gateway quorum (`GatewayWatcher`), 4-metric offline gate, `5→25→50→100%` sticky rollout, 24h `gateway_seconds` GC; pluggable `evolution-worker` via HTTP APIs | **`3.735 s`** fatal E2E rollback (`0%` false trips on 2s spike); elastic join/crash quorum convergence; `100%` availability during etcd pause & `ErrCompacted` |
 
 ## Documentation
 
@@ -123,7 +125,7 @@ Every metric below is audited from full-scale runs of `python bench/run.py --sui
 | **Guides** | [Configuration & Tuning](./docs/guides/configuration.md) | Environment variables, `MODELS_CONFIG`, `TOOL_POLICIES_FILE`, and production tuning knobs |
 | | [Troubleshooting](./docs/guides/troubleshooting.md) | Diagnostics and recovery runbooks for ports, etcd, Kafka/WAL, fencing, quotas, and sandboxes |
 | **Architecture** | [System Architecture Overview](./docs/architecture/overview.md) | Deep dive into all 6 subsystems, data flows, state machines, and storage boundaries |
-| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | Engineering trade-offs behind the ring buffer, replay proxy, fencing, inference bus, sandbox pool, and canary |
+| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | Engineering trade-offs behind the ring buffer, replay proxy, fencing, inference bus, sandbox pool, canary, and production hardening |
 | **Reference** | [HTTP API Reference](./docs/reference/api.md) | Exact endpoints, headers, schemas, and status codes for every EvoHelix service |
 | | [CLI & Binaries Reference](./docs/reference/cli.md) | Service binaries, Docker build targets, `bench/run.py`, and `bench/loadgen` flags |
 | | [Metrics & Observability](./docs/reference/metrics.md) | Prometheus metrics catalog, labels, PromQL queries, and Grafana panels |

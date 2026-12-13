@@ -27,31 +27,33 @@
 
 ```mermaid
 flowchart LR
-    Client["线上请求 (SSE / HTTP)"] --> GW["在线网关 Gateway (x2)<br/>会话粘性路由<br/>Vyukov 无锁环形缓冲 + WAL"]
-    GW -->|非阻塞异步采集| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.events")]
-    GW -.->|Watch 热更新 + 本地快照| Etcd[("etcd<br/>路由与配置版本")]
-    GW -.->|1s 全量快路径上报| Canary["灰度控制器 Canary Controller<br/>离线准入门禁 + Badcase 自进化"]
+    Client["线上请求 (SSE / HTTP)"] --> GW["在线网关 Gateway (x2+)<br/>纯 SSE/HTTP 透传网关<br/>Vyukov 无锁环 + 并发卸载 + WAL"]
+    GW -->|"透传 + X-Config-*"| Agent["Target Agent / Testbed Mock Agent"]
+    GW -->|非阻塞异步采集| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.events / llm.dlq")]
+    GW -.->|"Watch + 6s 租约 + 快照"| Etcd[("etcd<br/>路由、ConfigEnvelope 与活跃网关")]
+    GW -.->|1s 全量快路径上报| Rel["发布控制器 Release Controller<br/>纯 Infra 门禁与动态 Quorum 熔断"]
 
-    Kafka --> Ingester["Trace Ingester"] --> CK[("ClickHouse<br/>OLAP 轨迹存储")]
-    GW -.->|>64 KiB 大载荷卸载| MinIO[("MinIO<br/>大对象 / 数据集 / 录制集")]
+    Kafka --> Ingester["Trace Ingester"] --> CK[("ClickHouse<br/>traces MergeTree 30天 TTL")]
+    GW -.->|">64 KiB 8并发卸载"| MinIO[("MinIO<br/>大对象 / 数据集 / 录制集")]
 
-    CK -->|Badcase 挖掘 + PII 脱敏| Canary
-    Canary -->|配对离线回归任务| PG[("PostgreSQL<br/>任务状态机 & 事务发件箱")]
+    CK -->|"Badcase 挖掘 + PII 脱敏"| Evo["进化工作器 Evolution Worker<br/>独立 RSI 插件 (纯 HTTP)"]
+    Evo -->|"HTTP API"| Rel
+    Rel -->|配对离线回归任务| PG[("PostgreSQL<br/>通用工作流状态机 & 发件箱")]
 
-    Sched["调度器 Scheduler (Leader)"] <--> PG
-    Sched -->|Outbox 补投| Kafka
+    Sched["调度器 Scheduler (x2 选主)"] <--> PG
+    Sched -->|OutboxBridge| Kafka
     Worker["评测 Worker (KEDA 0->N->0)"] <--> PG
-    Worker -->|L1/L2/L3 确定性回放| Proxy["回放代理 Replay Proxy<br/>Redis + MinIO + PG 咨询锁"]
-    Worker -->|代码安全断言| Sandbox["K8s 预热沙箱池<br/>一次性加固 Pod"]
+    Worker -->|"L1/L2/L3 + 写意图审计"| Proxy["回放代理 Replay Proxy<br/>4分片 LRU + O(1) 索引 + PG 锁"]
+    Worker -->|代码安全断言| Sandbox["K8s 预热沙箱池<br/>随机抢占 + gVisor/多 Profile"]
 
-    Kafka --> Consumer["模型消费池 Model Consumer<br/>按模型物理隔离 + 9:1 公平调度"]
-    Consumer <--> Redis[("Redis<br/>Lua 连续 RPM/TPM 双令牌桶")]
-    Consumer --> LLM["上游大模型 / Mock LLM"]
+    Kafka --> Consumer["模型消费池 Model Consumer<br/>非阻塞退避 + 9:1 公平调度 + DLQ"]
+    Consumer <--> Redis[("Redis<br/>Lua 双桶 + 单连接 Pub/Sub 复用")]
+    Consumer --> LLM["上游大模型 / Testbed Mock LLM"]
     Consumer -->|异步回包| Kafka
 
-    GW -.->|全量指标| Prom[("Prometheus + Grafana")]
-    Canary -.->|30s 慢路径滑窗| Prom
-    Canary -->|Generation CAS| Etcd
+    GW -.->|"全量指标 + OTLP"| Prom[("Prometheus + Grafana + OTLP")]
+    Rel -.->|30s 慢路径滑窗| Prom
+    Rel -->|Generation CAS| Etcd
 ```
 
 ## 3 分钟快速上手
@@ -107,12 +109,12 @@ curl -N -X POST http://localhost:8080/v1/agent \
 
 | 核心子系统 | 关键工程设计 | 实测表现 |
 | :--- | :--- | :--- |
-| **高并发在线网关与采集** | 双通道 Vyukov 无锁 MPMC 环形队列、原子级 `256 MiB` 字节预算（`10%` 异常独占）、自适应尾采样、`>64 KiB` MinIO 流式卸载、定长帧本地 WAL | **`17,031 QPS`** 闭环吞吐上限（`0` 错误）；1,235 QPS 下配对 `ΔP99 = +0.330 ms`；1,000 并发 5s SSE 与 Kafka 断网 10s 压测下异常捕获率 **`100%`（1,029/1,029）** |
-| **确定性工具回放代理** | L1 规范化精确命中、L2 业务主键 + Jaccard 相似度匹配、L3 读写分离降级（写操作 `0` 副作用）、PG 咨询锁保障录制/封板一致性、封板内存 `sync.Map` | `c=128` 下 **`21,305 QPS`**（温热服务端 L1 P50 **`0.077 ms`**）；Prompt 参数漂移恢复率 **`100%`**；2,000 用例回归从 `1,048 s` 压缩至 **`4.20 s`（`249.4×` 加速）** |
-| **分布式评测调度与状态机** | etcd 选主、PostgreSQL 步进状态机（`FOR UPDATE SKIP LOCKED`）、单调递增 `attempt_id` Fencing Token CAS、事务发件箱、etcd `6s` / PG `30s` 双层租约 | 调度器主节点切主 **`5.14 s`**；死 Worker 回收 **`4.50 s`**；僵尸写入拦截率 **`100%`**；`SIGTERM` 优雅排空与 Outbox 断连恢复 **`0` 丢失** |
-| **异步拉取推理总线** | 按模型物理隔离 Kafka Topic、Redis Lua 连续 RPM/TPM 双令牌桶（预留 1s 抖动余量）、`9:1` 保底公平槽位调度器（空闲时 `100%` 弹性借用） | **`0 / 83,495`（`0.000%`）** 上游 429 报错，稳态 RPM 利用率 `99.98%`；邻居模型限流 90% 时跨模型衰减 **`-0.011%`**；调度器微基准 `5.01 ns/op, 0 allocs/op` |
-| **K8s 安全沙箱池与 KEDA** | `SharedInformer` 一次性预热 Pod 池（`resourceVersion` CAS 抢占）、非 root UID `1000` + 只读根文件系统 + 禁出网 `NetworkPolicy`、KEDA PG+Kafka 双触发缩容至零 | 沙箱获取 P50 加速 **`4.37×`（`1,967.7 → 450.0 ms`**）；孤儿 Pod 清理 **`0.67 s`**；KEDA 从零冷唤醒 **`3.1–4.9 s`** |
-| **自进化与双路径灰度发布** | ClickHouse Badcase 挖掘与 PII 脱敏、配对四维离线门禁（通过率/工具错误率/Agent Token `< +10%`/P99）、`5→25→50→100%` 会话粘性灰度、快慢双路径自动回滚 | 致命故障端到端回滚 **`3.735 s`**（2s 短毛刺 `0%` 误触发）；慢路径收敛 **`0.38–0.44 s`**；etcd 暂停及 `ErrCompacted` 压缩重建期间 **`100%`** 可用 |
+| **高并发在线网关与采集** | 纯 SSE/HTTP 透传网关、双通道 Vyukov 无锁环、高/普通双独立 Flusher + `errgroup.SetLimit(8)` 并发卸载 MinIO、`256 MiB` 预算、定长 WAL（坏段自动 `quarantine/` 隔离 + `fsync`）、统一 `/healthz` `/readyz` 与 `4 MiB` `MaxBytesReader` | **`17,031 QPS`** 吞吐上限（`ΔP99 = +0.330 ms`）；8 并发卸载加速 **`7.93×`**（`1,204 → 152 ms`，高优异常 `100%` 隔离）；损坏队头隔离后健康段 **`100%`** 恢复 |
+| **确定性工具回放代理** | 4 分片有界 LRU（`32` 封板集 + `singleflight`）、$O(1)$ `exact`/`biz` 预建索引、L1/L2/L3 匹配、PG 咨询锁、`GET /v2/executions/{id}/writes` 写意图审计与 `OverlayStore` 钩子 | **`21,305 QPS`**（L1 P50 `0.077 ms`）；**`249.4×`** 回归加速；8 集合并发抖动从 **`120 → 1`** 次拉取；100 次工具轨迹下 L1 降 **`28.7%`** / L2_biz 降 **`31.7%`** |
+| **分布式工作流与评测** | PostgreSQL 步进状态机（`internal/workflow`：`idx_eval_tasks_pending`、`SKIP LOCKED`、`attempt_id` Fencing CAS、`OutboxBridge`、`6s/30s` 双层租约）与评测引擎（`internal/eval`） | 切主 **`5.14 s`**；死 Worker 回收 **`4.50 s`**；僵尸写入拦截 **`100%`**；`SIGTERM` 与 Outbox 恢复 **`0`** 丢失 |
+| **异步拉取推理总线** | 按模型物理隔离 Topic、非阻塞按车道配额退避、Gateway 单连接 Redis Pub/Sub 多路复用、Kafka `llm.dlq` 毒丸隔离、Redis Lua 双桶与 `9:1` 公平槽位（`5.01 ns/op, 0 allocs`） | **`0 / 83,495`** 上游 429；eval 退避期间 online 等待骤降 **`443×`**（`239.8 → 0.54 ms`）；**`2,000 → 1`** 条 Redis `SUBSCRIBE`；毒丸 **`100%`** 隔离进 DLQ |
+| **云原生 K8s 沙箱与 OTLP** | 随机起始偏移 CAS 抢占、可插拔 `RuntimeClassName`（`gvisor`）与多镜像 `SANDBOX_PROFILES`、35 资源全栈 Kustomize（Distroless 无 Shell 镜像、2 副本反亲和 `scheduler`、PDB/HPA、KEDA `0→N→0`）、零依赖 OTLP/HTTP 导出 | 沙箱获取 P50 加速 **`4.37×`**；并发 409 CAS 冲突下降 **`61.1%`**（`6,000 → 2,332`）；`kubectl kustomize` 基础包与 gVisor 覆写层全量通过 |
+| **发布控制与独立进化** | 独立 `release-controller` 基于 etcd 6s 租约动态感知活跃网关（`GatewayWatcher`）、四维离线门禁、`5→25→50→100%` 灰度、24h `gateway_seconds` 自动 GC；`evolution-worker` 仅经 HTTP API 协作 | 致命故障 **`3.735 s`** 端到端回滚（2s 毛刺 `0%` 误触发）；网关弹性扩缩/宕机动态收敛；etcd 暂停及 `ErrCompacted` 期间 **`100%`** 可用 |
 
 ## 文档导航
 
@@ -125,7 +127,7 @@ curl -N -X POST http://localhost:8080/v1/agent \
 | **操作指南 (Guides)** | [Configuration & Tuning](./docs/guides/configuration.md) | 全服务环境变量、真实大模型接入（`MODELS_CONFIG`）、工具策略配置与调优参数 |
 | | [Troubleshooting](./docs/guides/troubleshooting.md) | Windows 端口冲突、etcd 压缩重建、WAL 积压、Fencing 拒绝、429 与沙箱排查手册 |
 | **架构原理 (Architecture)** | [System Architecture Overview](./docs/architecture/overview.md) | 六大核心子系统原理、数据流图、状态机、存储边界与端到端 Trace 串联 |
-| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 6 篇关键架构决策记录：无锁采集、三级回放、Fencing 状态机、推理总线、沙箱池、双路径灰度 |
+| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 7 篇关键架构决策记录：无锁采集、三级回放、Fencing 状态机、推理总线、沙箱池、双路径灰度与高并发云原生加固 |
 | **精确参考 (Reference)** | [HTTP API Reference](./docs/reference/api.md) | 全平台 7 个 HTTP 服务的接口路径、请求头、JSON 结构与状态码 |
 | | [CLI & Binaries Reference](./docs/reference/cli.md) | 9 个 Go 服务二进制、Docker 构建参数、`bench/run.py` 与 `bench/loadgen` 命令行参考 |
 | | [Metrics & Observability](./docs/reference/metrics.md) | 全量 Prometheus 指标、标签、PromQL 查询与 Grafana 15 面板说明 |

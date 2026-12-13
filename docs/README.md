@@ -30,13 +30,14 @@ Welcome to the **EvoHelix** documentation portal. Documentation is organized fol
   - [ADR-0004: Async Pull Inference Bus, Redis Lua Dual Buckets & 9:1 Fair Slots](./architecture/adr/0004-async-pull-inference-and-fair-scheduling.md)
   - [ADR-0005: One-Shot Kubernetes Warm Pod Pool & Dual-Trigger KEDA Scaling](./architecture/adr/0005-oneshot-warm-pod-pool-and-keda.md)
   - [ADR-0006: Paired 4-Metric Offline Gate & Fast/Slow Dual-Path Canary Rollback](./architecture/adr/0006-dual-path-canary-and-offline-gate.md)
+  - [ADR-0007: High-Concurrency, High-Availability & Cloud-Native Production Hardening](./architecture/adr/0007-high-concurrency-ha-cloud-native-hardening.md)
 
 ### 4. Reference
 
 *Information-oriented specifications for exact lookups.*
 
-- [**HTTP API Reference**](./reference/api.md) — Complete endpoints, headers, JSON schemas, and status codes for `gateway`, `replay-proxy`, `scheduler`, `canary-controller`, `mock-llm`, and `demo-tools`.
-- [**CLI & Binaries Reference**](./reference/cli.md) — All 9 Go service binaries under `cmd/`, Docker build arguments, `deploy/k8s/apply.py`, `bench/run.py`, and `bench/loadgen`.
+- [**HTTP API Reference**](./reference/api.md) — Complete endpoints, headers, JSON schemas, and status codes for `gateway`, `replay-proxy`, `scheduler`, `release-controller`, `evolution-worker`, and `testbed` (`mock-llm` / `demo-tools` / `mock-agent`).
+- [**CLI & Binaries Reference**](./reference/cli.md) — All 9 Go binaries under `cmd/` (including `release-controller`, `evolution-worker`, and unified `testbed`), Docker build arguments, `deploy/k8s/apply.py`, `bench/run.py`, and `bench/loadgen`.
 - [**Metrics & Observability Reference**](./reference/metrics.md) — Full Prometheus metrics catalog across all 7 scrape jobs, PromQL queries, and Grafana 15-panel dashboard breakdown.
 
 ### 5. Benchmarks & Verification

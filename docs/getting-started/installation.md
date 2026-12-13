@@ -1,21 +1,24 @@
 # Kubernetes & KEDA Installation Guide
 
-This guide explains how to deploy EvoHelix's **sandboxed evaluation plane** (`scheduler`, KEDA-autoscaled `eval-worker`, and the hardened `evohelix-sandboxes` Warm Pod Pool) on **K3s** or any standard Kubernetes `1.30+` cluster with **KEDA `v2.16+`**.
+This guide explains how to deploy EvoHelix on **K3s** or any standard Kubernetes `1.30+` cluster with **KEDA `v2.16+`** using the full-stack Kustomize bundle under `deploy/k8s/` (35 resources: all core services, 2-replica HA `scheduler` & `release-controller`, KEDA `0→8→0` `eval-worker`, hardened `evohelix-sandboxes`, PDBs, HPAs, and an optional `gvisor` overlay).
 
 ---
 
 ## Architecture of the K8s Deployment
 
-The manifests under `deploy/k8s/` establish strict namespace, RBAC, and network boundaries:
+The Kustomize layout under `deploy/k8s/` establishes strict namespace, RBAC, network, and resilience boundaries:
 
 | File | Resource(s) | Purpose |
 | :--- | :--- | :--- |
-| `deploy/k8s/namespaces.yaml` | `Namespace/evohelix`, `Namespace/evohelix-sandboxes` | Separates control/worker workloads from untrusted code-execution pods |
-| `deploy/k8s/access.yaml` | `ServiceAccount`, `Role`, `RoleBinding` | Least-privilege RBAC: `scheduler` (`warm-pool`: `get/list/watch/create/delete` pods), `worker` (`sandbox-lease`: adds `update` + `pods/exec`) |
-| `deploy/k8s/sandbox-policy.yaml` | `NetworkPolicy/sandbox-egress`, `LimitRange/sandbox-resources` | Blocks **all** pod egress (`egress: []`) and enforces container limits (`50m/32Mi` request, `500m/128Mi` limit) in `evohelix-sandboxes` |
-| `deploy/k8s/evaluation.yaml` | `ConfigMap/eval-services`, `Deployment/scheduler`, `Service/scheduler`, `Deployment/eval-worker` | Runs `scheduler` (`replicas: 1`) and `eval-worker` (`replicas: 0`, `terminationGracePeriodSeconds: 35`, `preStop: kill -TERM 1`) with `SANDBOX_ENABLED=1` |
-| `deploy/k8s/scaler.yaml` | `ScaledObject/eval-workers` | KEDA `0 → 8 → 0` autoscaling triggered by PostgreSQL (`PENDING`/`RUNNING` count) AND Kafka (`llm.reply.events` partitions `2,3` lag) |
-| `deploy/k8s/apply.py` | Python helper | Binds running Compose middleware IPs (`postgres`, `kafka`, `etcd`, `minio`, `redis`, `replay-proxy`) into `evohelix` Service/Endpoints and applies all manifests |
+| `deploy/k8s/kustomization.yaml` | Root Kustomization | Entrypoint rendering `deploy/k8s/base` (35 Kubernetes resources) |
+| `deploy/k8s/base/namespaces.yaml` | `Namespace/evohelix`, `Namespace/evohelix-sandboxes` | Separates control/worker workloads from untrusted code-execution pods |
+| `deploy/k8s/base/access.yaml` | `ServiceAccount`, `Role`, `RoleBinding` | Least-privilege RBAC: `scheduler` (`warm-pool`: `get/list/watch/create/delete` pods), `worker` (`sandbox-lease`: adds `update` + `pods/exec`) |
+| `deploy/k8s/base/sandbox-policy.yaml` | `NetworkPolicy/sandbox-egress`, `LimitRange/sandbox-resources` | Blocks **all** pod egress (`egress: []`) and enforces container limits (`50m/32Mi` request, `500m/128Mi` limit) in `evohelix-sandboxes` |
+| `deploy/k8s/base/evaluation.yaml` | `ConfigMap/eval-services`, `Deployment/scheduler` (`replicas: 2` + anti-affinity + PDB), `Service/scheduler`, `Deployment/eval-worker` (`terminationGracePeriodSeconds: 120`, zero shell `preStop`) | HA etcd-elected evaluation scheduler and distroless-compatible KEDA workers with `/healthz` + `/readyz` probes and `resources` |
+| `deploy/k8s/base/services.yaml` | Deployments, Services, PDBs, HPAs | Production workloads for `gateway` (HPA `2..10`, Downward API `GATEWAY_ID`), `replay-proxy` (HPA `2..6`), `model-consumer`, `release-controller` (`replicas: 2` + anti-affinity), `evolution-worker`, and `trace-ingester` |
+| `deploy/k8s/base/scaler.yaml` | `ScaledObject/eval-workers` | KEDA `0 → 8 → 0` autoscaling triggered by PostgreSQL (`PENDING`/`RUNNING` count) AND Kafka (`llm.reply.events` partitions `2,3` lag) |
+| `deploy/k8s/overlays/gvisor/` | Kustomize overlay | Patches `ConfigMap/eval-services` to set `SANDBOX_RUNTIME_CLASS: gvisor` for kernel-level sandbox isolation |
+| `deploy/k8s/apply.py` | Python helper | Binds running Compose middleware IPs into `evohelix` Service/Endpoints and applies `deploy/k8s/base/` manifests |
 
 ---
 
@@ -83,14 +86,17 @@ For a full Kubernetes deployment backed by managed PostgreSQL, Kafka, Redis, etc
 
 1. Update `ConfigMap/eval-services` in `deploy/k8s/evaluation.yaml` (or replace sensitive fields with a Kubernetes `Secret`) with your cluster endpoints, credentials, and optional `MODELS_CONFIG`.
 2. Update `triggers[1].metadata.bootstrapServers` in `deploy/k8s/scaler.yaml` to match your Kafka bootstrap address.
-3. Apply the manifests directly:
+3. Apply the Kustomize bundle directly (or the `gvisor` overlay when a gVisor `RuntimeClass` is installed):
 
 ```bash
-kubectl apply -f deploy/k8s/namespaces.yaml
-kubectl apply -f deploy/k8s/access.yaml
-kubectl apply -f deploy/k8s/sandbox-policy.yaml
-kubectl apply -f deploy/k8s/evaluation.yaml
-kubectl apply -f deploy/k8s/scaler.yaml
+# Preview rendered manifests (35 resources)
+kubectl kustomize deploy/k8s
+
+# Apply full-stack base bundle
+kubectl apply -k deploy/k8s
+
+# Or apply with gVisor RuntimeClass enabled for sandbox pods
+kubectl apply -k deploy/k8s/overlays/gvisor
 ```
 
 ---

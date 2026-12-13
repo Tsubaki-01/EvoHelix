@@ -11,20 +11,22 @@ To enforce that invariant, EvoHelix splits workloads into six loosely coupled su
 ```mermaid
 flowchart TB
     subgraph Online["Online Serving & Capture Plane"]
-        Clients["Online Clients"] --> GW["Gateway Replicas<br/>SSE Pass-Through + Session-Sticky Router<br/>Dual Vyukov Rings + 256 MiB Budget + WAL"]
+        Clients["Online Clients"] --> GW["Gateway Replicas<br/>Pure SSE/HTTP Pass-Through + Session-Sticky Router<br/>Dual Vyukov Rings + 256 MiB Budget + WAL"]
+        GW -->|"Forwarded + X-Config-*"| Agent["Target Agent / Testbed Mock Agent"]
         GW -->|"prod.traces (LZ4, acks=1)"| Kafka[("Kafka")]
         GW -->|">64 KiB payloads"| MinIO[("MinIO")]
-        GW -.->|"1s fast buckets"| Canary["Canary Controller"]
+        GW -.->|"1s fast buckets"| Rel["Release Controller<br/>(Pure Infra Control Plane)"]
         GW -.->|"Watch /evohelix/config/route"| Etcd[("etcd")]
     end
 
     subgraph Storage["OLAP & Evolution Plane"]
         Kafka --> Ingester["Trace Ingester"] --> CK[("ClickHouse<br/>traces MergeTree")]
-        CK -->|"Badcase Mining + PII Mask"| Canary
+        CK -->|"Badcase Mining + PII Mask"| Evo["Evolution Worker<br/>(Independent RSI Plugin)"]
+        Evo -->|"HTTP Config / Dataset / Release APIs"| Rel
     end
 
     subgraph Eval["Distributed Evaluation & Sandbox Plane"]
-        Canary -->|"Paired Baseline & Candidate Jobs"| PG[("PostgreSQL<br/>State Machine & Outbox")]
+        Rel -->|"Paired Baseline & Candidate Jobs"| PG[("PostgreSQL<br/>State Machine & Outbox")]
         Sched["Scheduler (etcd Leader)"] <-->|"Expand / Lease Reclaim / Outbox"| PG
         Sched -->|"llm.req.eval.<model>"| Kafka
         Worker["Eval Workers (KEDA 0..8)"] <-->|"SKIP LOCKED / Fencing CAS"| PG
@@ -35,7 +37,7 @@ flowchart TB
     subgraph Inference["Async Pull Inference Plane"]
         Kafka -->|"llm.req.online + llm.req.eval.*"| Consumer["Model Consumer<br/>Per-Model Pools + 9:1 Fair Slots"]
         Consumer <-->|"Lua Dual RPM/TPM"| Redis[("Redis")]
-        Consumer --> Upstream["LLM Providers / Mock LLM"]
+        Consumer --> Upstream["LLM Providers / Testbed Mock LLM"]
         Consumer -->|"llm.reply.events [0,1]=online [2,3]=eval"| Kafka
         Kafka -.->|"eval replies"| Worker
         Kafka -.->|"online replies -> Redis Pub/Sub"| GW
@@ -46,8 +48,8 @@ flowchart TB
         Proxy -.-> Prom
         Consumer -.-> Prom
         Sched -.-> Prom
-        Canary -.->|"30s slow window"| Prom
-        Canary -->|"Generation CAS"| Etcd
+        Rel -.->|"30s slow window"| Prom
+        Rel -->|"Generation CAS"| Etcd
         Prom --> Grafana["Grafana (15 Panels)"]
     end
 ```
@@ -60,12 +62,12 @@ Each storage system owns a single class of state—no dual-write ambiguity acros
 
 | Store | Role | Key Data Structures |
 | :--- | :--- | :--- |
-| **PostgreSQL** (`deploy/sql/postgres.sql`) | Strongly consistent OLTP state machine | `eval_jobs`, `eval_tasks` (step state, `attempt_id`, `lease_expire_at`, Transactional Outbox columns), `eval_results`, `config_releases`, `release_history`, `gateway_seconds`, `gateway_current_route`, plus transaction advisory locks for `replay-proxy` |
-| **etcd** | Linearizable coordination & low-latency config distribution | `/evohelix/config/versions/<ver>` (immutable configs), `/evohelix/config/route` (canary routing pointer guarded by `generation` CAS), `/evohelix/scheduler/leader`, `/evohelix/canary/leader`, `/workers/<id>` (6s worker liveness leases) |
-| **Kafka** | Durable asynchronous streaming & physical model isolation | `prod.traces`, `llm.req.online`, `llm.req.eval.<model>` (4 partitions each), `llm.reply.events` (partitions `0,1` online / `2,3` eval) |
-| **ClickHouse** (`deploy/sql/clickhouse.sql`) | Append-only OLAP trace analytics | `traces` (`MergeTree ORDER BY (toDate(occurred_at), trace_id, event_id)`) feeding periodic badcase mining |
-| **MinIO** | Immutable object & blob storage (`If-None-Match: *`) | `bodies/<event_id>/<field>` (>64 KiB offloads), `datasets/<ver>.json`, `recordings/<b64(set)>/draft|index|live-cache`, `recording-indexes/`, `recording-objects/`, `evolution/leads/latest.json` |
-| **Redis** | Sub-millisecond coordination & hot caching | `inference:quota:<provider>:<model>` (Lua continuous RPM/TPM buckets), `inference:reply:<id>` + `inference:notify:<id>` (online Pub/Sub wakeup), `evo:record:<key>` (1h replay proxy cache) |
+| **PostgreSQL** (`deploy/sql/postgres.sql`) | Strongly consistent OLTP state machine | `eval_jobs`, `eval_tasks` (`idx_eval_tasks_pending` partial index, `attempt_id`, `lease_expire_at`, Transactional Outbox), `eval_results`, `config_releases`, `release_history`, `gateway_seconds` (`idx_gateway_seconds_unix` + 24h leader GC protecting active rollouts), `gateway_current_route`, plus transaction advisory locks for `replay-proxy` |
+| **etcd** | Linearizable coordination & low-latency config distribution | `/evohelix/config/versions/<ver>` (immutable `ConfigEnvelope`), `/evohelix/config/route` (canary routing pointer guarded by `generation` CAS), `/evohelix/scheduler/leader`, `/evohelix/release/leader`, `/evohelix/gateways/<id>` (6s dynamic gateway leases), `/workers/<id>` (6s worker liveness leases) |
+| **Kafka** | Durable asynchronous streaming & physical model isolation | `prod.traces`, `llm.req.online`, `llm.req.eval.<model>` (4 partitions each), `llm.reply.events` (partitions `0,1` online / `2,3` eval), `llm.dlq` (poison-pill dead-letter queue) |
+| **ClickHouse** (`deploy/sql/clickhouse.sql`) | Append-only OLAP trace analytics | `traces` (`MergeTree PARTITION BY toYYYYMM(occurred_at) ORDER BY (toDate(occurred_at), trace_id, event_id) TTL toDateTime(occurred_at) + INTERVAL 30 DAY DELETE`) feeding periodic badcase mining |
+| **MinIO** | Immutable object & blob storage (`If-None-Match: *`) | `bodies/<event_id>/<field>` (>64 KiB concurrent offloads), `datasets/<ver>.json`, `recordings/<b64(set)>/draft|index|live-cache`, `recording-indexes/`, `recording-objects/`, `evolution/leads/latest.json` |
+| **Redis** | Sub-millisecond coordination & hot caching | `inference:quota:<provider>:<model>` (Lua continuous RPM/TPM buckets), `inference:reply:<id>` + `inference:notify:gw:<gateway_id>` (single-connection multiplexed Pub/Sub wakeup), `evo:record:<key>` (1h replay proxy cache) |
 
 ---
 
@@ -76,7 +78,7 @@ Each storage system owns a single class of state—no dual-write ambiguity acros
 - **Hot-Path Isolation**: Requests stream through `gateway` using a `sync.Pool` of 16 KiB buffers and a shared `http.Transport` (`MaxIdleConns=4096`, `MaxIdleConnsPerHost=2048`). Full-traffic metrics (`requests`, `failed`, `latency_ms`, `ttft_ms`, `tool_calls`, `tool_errors`) are recorded **before** trace sampling so canary decisions never suffer sampling bias.
 - **Dual Lock-Free Rings & Byte Budget**: Trace capture uses two typed Vyukov bounded MPMC ring buffers (`high` and `normal`, 4,096 slots each) and a hard atomic memory budget (`COLLECTOR_BUDGET_BYTES`, default `256 MiB`). The top `10%` is reserved exclusively for high-priority anomalies (HTTP/tool errors, `latency >= SLOW_THRESHOLD`, or negative user feedback).
 - **Adaptive Tail Sampling**: At `Capture.Finish`, high-priority events are always retained (`100%`). Normal traces are deterministically hashed by `trace_id` against a piecewise retention curve: `100%` up to `60%` fill → linear drop to `20%` at `70%` → linear drop to `0%` at `90%`.
-- **Object Offload & Framed WAL**: Individual fields over `64 KiB` stream into MinIO (`bodies/...`) so Kafka records stay safely below the `900 KiB` cap. If Kafka is unreachable, failed batches spill into crash-safe length-prefixed binary WAL segments (`512 MiB` cap, `128 MiB` high reserve; high-priority appends evict queued normal segments) and replay automatically every 1 second.
+- **Object Offload & Framed WAL**: Independent `high` and `normal` drain loops parallelize `>64 KiB` MinIO offloads via `errgroup.SetLimit(8)` so slow normal uploads never stall high-priority anomalies. If Kafka is unreachable, failed batches spill into crash-safe length-prefixed binary WAL segments (`512 MiB` cap, `128 MiB` high reserve) with parent directory `fsync`; structurally corrupt head segments are atomically quarantined into `quarantine/` (`evohelix_collector_wal_corrupt_total`) so healthy trailing segments recover 100%.
 
 ### 3.2 Three-Tier Deterministic Replay Proxy (`cmd/replay-proxy`, `internal/proxy`)
 
@@ -95,9 +97,11 @@ flowchart TD
 ```
 
 - **Record vs. Seal Consistency**: `Record` acquires a shared PostgreSQL advisory lock (`pg_advisory_xact_lock_shared`) while `Seal` acquires an exclusive lock (`pg_advisory_xact_lock`) keyed by recording set name, guaranteeing zero concurrent recordings are dropped when freezing an immutable manifest.
-- **Zero-RTT Hot Cache**: Once sealed, immutable case indexes and responses are cached inside `cachedManifest` (`sync.Map`) in proxy memory, avoiding redundant Redis round trips and JSON unmarshaling (never caching mutable `draft/` or `live-cache/`).
+- **Sharded LRU Hot Cache, $O(1)$ Indexes & Write-Intent Audit**: Immutable sealed sets are cached in a 4-shard bounded LRU (32 sets + `singleflight` coalescing) with pre-built $O(1)$ `exact` and `biz` per-case lookup maps (never caching mutable `draft/` or `live-cache/`). Replay write invocations are recorded in bounded `WriteAudit` (`GET /v2/executions/{id}/writes`) alongside an optional zero-overhead `OverlayStore` hook.
 
-### 3.3 Distributed Evaluation Scheduler & Step State Machine (`cmd/scheduler`, `cmd/worker`, `internal/scheduler`, `internal/engine`)
+### 3.3 Distributed Workflow State Machine & Evaluation Engine (`cmd/scheduler`, `cmd/worker`, `internal/workflow`, `internal/eval`)
+
+The evaluation plane separates PostgreSQL step scheduling (`internal/workflow` — `FOR UPDATE SKIP LOCKED` claiming, Fencing Token CAS, `OutboxBridge`, and lease recovery) from evaluation domain orchestration (`internal/eval` — `CaseState`, `ReduceReply`, `RulesPass`, `Jobs`, `Engine`, and `Worker`).
 
 Each evaluation case executes as a durable multi-step state machine in PostgreSQL:
 
@@ -130,18 +134,19 @@ stateDiagram-v2
 - **Physical Per-Model Isolation**: Each registered model runs its own goroutine pool reading `llm.req.online` (filtered by model) and `llm.req.eval.<model>`. Throttling or slowing one model cannot fill buffers or stall another model.
 - **9:1 Guaranteed-Floor Fair Slots**: `FairSlotScheduler` enforces `MODEL_TOTAL_SLOTS` (default `100`) and `MODEL_ONLINE_MAX_SLOTS` (default `90`), guaranteeing `eval` a `10`-slot floor under sustained online pressure while allowing `eval` to borrow `100%` of slots whenever `online` is idle.
 - **Distributed Redis Lua Dual Token Buckets**: `dualTokenBucketScript` refills continuous RPM and TPM buckets using Redis `TIME` (eliminating fixed-minute boundary spikes) and reserves 1 second of burst headroom (`rpm - rpm/60`) so network transit jitter does not trigger upstream HTTP 429s.
-- **Online Reply Wakeup**: `gateway` subscribes to Redis Pub/Sub channel `inference:notify:<req_id>` *before* producing to Kafka, closing the race window with a single cache check on `inference:reply:<req_id>`.
+- **Non-Blocking Fair Scheduling & Poison-Pill Isolation**: `scheduleModel` uses per-lane non-blocking backoff timers so a TPM-throttled `eval` request never head-of-line blocks `online` admission. Malformed Kafka payloads are quarantined to `llm.dlq` (`inference_poison_pill_total`) while advancing offsets cleanly.
+- **Multiplexed Online Reply Wakeup**: Each gateway maintains a **single** persistent Redis Pub/Sub connection (`inference:notify:gw:<gateway_id>`) dispatching notifications to `sync.Map` waiters, collapsing 2,000 concurrent queued requests down to 1 connection.
 
 ### 3.5 Hardened Kubernetes Sandbox Pool & KEDA (`internal/sandbox`, `deploy/k8s/`)
 
 - **One-Shot Warm Pool**: `scheduler` reconciles `SANDBOX_CAPACITY` pre-warmed pods via a namespace/label-scoped `SharedInformer` and reaps expired/orphaned pods via `evohelix.io/lease-until` annotations.
-- **Optimistic Concurrency Leasing**: Workers select ready pods from their local Informer cache and claim exclusive ownership via a Kubernetes `Update` carrying `resourceVersion`. Conflicts (`409 Conflict`) retry seamlessly against the next warm pod.
+- **Randomized Optimistic Leasing & Multi-Profile RuntimeClass**: Workers filter ready pods by `evohelix.io/profile` (`SANDBOX_PROFILES`), start probing from a randomized offset (`math/rand/v2`) to cut 409 `resourceVersion` CAS conflicts, and optionally enforce kernel isolation via `SANDBOX_RUNTIME_CLASS` (`gvisor` / `kata`).
 - **Destroy-on-Exit**: After executing `python /opt/evohelix/run.py` over WebSocket/SPDY `pods/exec`, the worker immediately deletes the pod (`GracePeriodSeconds: 0`, UID precondition) so no state leaks across tasks.
 - **Dual-Trigger KEDA Scaling**: `deploy/k8s/scaler.yaml` scales `eval-worker` `0 → 8 → 0` when either PostgreSQL has `PENDING`/`RUNNING` tasks OR Kafka `llm.reply.events` partitions `2,3` (eval replies) have consumer lag.
 
-### 3.6 Self-Evolution & Dual-Path Canary Release (`cmd/canary-controller`, `internal/evolution`, `internal/release`)
+### 3.6 Release Control Plane & Independent Evolution Worker (`cmd/release-controller`, `cmd/evolution-worker`, `internal/release`, `internal/evolution`)
 
-- **Badcase Mining & Leak-Free Split**: `internal/evolution` queries ClickHouse for errors, slow requests, and `thumbs_down` feedback, redacts phones/API keys/JWTs/Bearer tokens via `maskPII`, and hashes normalized inputs (`crc32 % 5 == 0`) into a ~20% example set and ~80% held-out regression set. Pluggable strategies (`few_shot` or `llm_diff`) synthesize versioned candidate configs.
+- **Control-Plane Isolation**: `cmd/release-controller` connects only to PostgreSQL, etcd, Prometheus, and `scheduler` HTTP summaries—never ClickHouse, MinIO, or LLMs. `cmd/evolution-worker` runs offline ClickHouse badcase mining, PII redaction, deterministic 20/80 train/regression splitting, and pluggable strategies (`few_shot` / `llm_diff`), communicating with `scheduler` and `release-controller` exclusively over HTTP (`GET/PUT /configs/{version}`, `PUT /datasets/{version}`, `GET/POST /releases`).
 - **Paired 4-Metric Offline Gate**: Both baseline and candidate jobs execute on the identical frozen dataset and recording set. Passing requires strict improvement on `primary_metric`, zero regressions on `pass_rate`, `tool_error_rate`, and `p99_latency_ms`, and `avg_agent_tokens` strictly under `+10%` (`10 * cand < 11 * base`) with `judge_tokens` tracked independently.
 - **Stepped Rollout & Dual-Path Rollback**:
   - **Session-Sticky Routing**: Gateways hash `crc32(session_id) % 100 < canary_ratio` through `5% → 25% → 50% → 100%` (with optional `manual_at` gate).
@@ -152,7 +157,7 @@ stateDiagram-v2
 
 ## 4. End-to-End W3C Trace Linkage
 
-Every request propagates W3C `traceparent` across HTTP headers (`otelhttp`), Kafka record headers (`internal/bus`), collector WAL frames (`internal/collector/wal.go`), ClickHouse `traces`, MinIO `bodies/` offloads, replay proxy `X-Source-Trace`, and evaluation task spans (`source.trace_id`). This allows a single production `trace_id` to link an online failure all the way to its mined regression case, replay recording, and canary release.
+Every request propagates W3C `traceparent` across HTTP headers (`otelhttp`), Kafka record headers (`internal/bus`), collector WAL frames (`internal/collector/wal.go`), ClickHouse `traces`, MinIO `bodies/` offloads, replay proxy `X-Source-Trace`, and evaluation task spans (`source.trace_id`). Setting `OTEL_EXPORTER_OTLP_ENDPOINT` activates the built-in zero-dependency OTLP v1/HTTP JSON `BatchSpanProcessor` (`internal/platform/otel.go`) with graceful `ShutdownTracing` flush on `SIGTERM`, exporting full multi-service waterfalls directly to Grafana Tempo, Jaeger, or an OpenTelemetry Collector.
 
 ---
 

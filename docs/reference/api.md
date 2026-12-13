@@ -9,13 +9,19 @@ This reference documents every HTTP endpoint exposed by EvoHelix services, verif
 | `gateway` | `8080` | `8080` | `28080` |
 | `gateway-b` | `8080` | `8089` | `28089` |
 | `scheduler` | `8081` | `8081` | `28081` |
-| `demo-tools` | `8083` | `8083` | `28083` |
+| `mock-agent` (`testbed`) | `8082` | `8082` | `28082` |
+| `demo-tools` (`testbed`) | `8083` | `8083` | `28083` |
 | `replay-proxy` | `8084` | `8084` | `28084` |
+| `evolution-worker` | `8086` | `8086` | `28086` |
 | `model-consumer` | `8087` | `8087` | `28087` |
-| `canary-controller` | `8088` | `8088` | `28088` |
-| `mock-llm` | `8080` | `18080` | `18080` |
+| `release-controller` | `8088` | `8088` | `28088` |
+| `mock-llm` (`testbed`) | `8080` | `18080` | `18080` |
 
-All HTTP servers are wrapped with OpenTelemetry (`otelhttp`) and accept/propagate W3C `traceparent` headers. Standard error responses use JSON `{"error": "<message>"}`.
+All HTTP servers are wrapped with OpenTelemetry (`otelhttp`), accept/propagate W3C `traceparent` headers, enforce default `4 MiB` JSON body limits (`413 Request Entity Too Large`; `32 MiB` on bulk `PUT /datasets/{version}`), and expose built-in Kubernetes probes:
+- **`GET /healthz`**: `200 OK` `{"status":"ok"}` while the process is alive.
+- **`GET /readyz`**: `200 OK` when ready (gateway remains `200 OK` while serving from its local `STABLE_SNAPSHOT` fallback), or `503 Service Unavailable` (`{"status":"draining"}` immediately on `SIGTERM` / `{"status":"not_ready","error":"..."}` on dependency failure).
+
+Standard error responses use JSON `{"error": "<message>"}` or plain-text HTTP error messages.
 
 ---
 
@@ -120,9 +126,27 @@ Acquires an exclusive PostgreSQL transaction advisory lock on `{set}`, sorts all
 
 - **Status Codes:** `204 No Content`, `409 Conflict` (already sealed), `502 Bad Gateway`.
 
-### `GET /metrics`
+### `GET /v2/executions/{id}/writes`
 
-Exposes `evohelix_proxy_requests_total` and `evohelix_proxy_latency_ms`.
+Returns the ordered JSON array of `protocol.WriteIntent` records captured during replay mode for execution `{id}` (both `L1`-matched replay writes and `mock_write` intercepts; returns `[]` when none exist; bounded FIFO retention up to `4,096` execution IDs).
+
+```json
+[
+  {
+    "execution_id": "exec-42",
+    "recording_set": "demo-set-1",
+    "case_id": "case-1",
+    "tool": "write",
+    "args": {"id": "order-42", "amount": 100},
+    "source": "mock_write",
+    "recorded_at": "2026-12-13T10:00:00Z"
+  }
+]
+```
+
+- **Status Codes:** `200 OK`.
+
+### `GET /metrics`
 
 ---
 
@@ -172,24 +196,32 @@ Creates an immutable evaluation dataset object at `datasets/{version}.json` in M
 
 - **Status Codes:** `200 OK` (returns dataset JSON), `400 Bad Request`, `409 Conflict` (version already exists).
 
-### `PUT /configs/{version}`
+### `GET /datasets/{version}` & `GET /datasets/{version}/summary`
 
-Creates an immutable agent configuration at `/evohelix/config/versions/{version}` in etcd (idempotent if identical JSON already exists; `400 Bad Request` if version exists with different content).
+- `GET /datasets/{version}` returns the full stored `protocol.Dataset` JSON.
+- `GET /datasets/{version}/summary` returns lightweight `protocol.DatasetSummary` (`version`, `case_count`, `case_ids`, `uses_tools`, `judge_version`) consumed by `release-controller` over HTTP without MinIO access.
+
+### `PUT /configs/{version}` & `GET /configs/{version}`
+
+Creates or fetches an immutable agent-agnostic `protocol.ConfigEnvelope` at `/evohelix/config/versions/{version}` in etcd (idempotent if identical JSON already exists; `400 Bad Request` if version exists with different content or invalid JSON payload).
 
 - **Request Body (`application/json`):**
 
 ```json
 {
-  "system": "Answer concisely using verified tool output.",
   "model": "gpt4o",
-  "few_shot": [
-    {"role": "user", "content": "Example input"},
-    {"role": "assistant", "content": "Example answer"}
-  ]
+  "payload": {
+    "system": "Answer concisely using verified tool output.",
+    "few_shot": [
+      {"role": "user", "content": "Example input"},
+      {"role": "assistant", "content": "Example answer"}
+    ]
+  },
+  "meta": {"owner": "agentops"}
 }
 ```
 
-- **Status Codes:** `200 OK`, `400 Bad Request`.
+- **Status Codes:** `200 OK`, `400 Bad Request`, `404 Not Found` (`GET`).
 
 ### `POST /jobs`
 
@@ -211,7 +243,15 @@ Exposes scheduler fencing/reclaim counters (`evohelix_scheduler_*`) and, when `S
 
 ---
 
-## 4. Canary Controller & Evolution (`cmd/canary-controller` — `:8088`)
+## 4. Release Controller (`cmd/release-controller` — `:8088`)
+
+Pure Infra release control plane (PostgreSQL + etcd + Prometheus + Scheduler HTTP summary client; zero ClickHouse or LLM dependencies).
+
+### `GET /releases`
+
+Looks up whether a release already exists for `(dataset_version, parent_version, config_version)` query parameters so `evolution-worker` never queries PostgreSQL directly.
+
+- **Response (`200 OK`):** `{"exists": true, "release_id": "<uuid>"}` (or `{"exists": false, "release_id": ""}`).
 
 ### `POST /releases`
 
@@ -278,6 +318,12 @@ Internal fast-path ingestion endpoint called every second by each gateway's `Rep
 
 - **Response (`200 OK`):** `true`
 
+---
+
+## 5. Evolution Worker (`cmd/evolution-worker` — `:8086`)
+
+Independent pluggable RSI service connecting to ClickHouse, MinIO, and the LLM API, submitting datasets, candidate configs, and releases strictly over HTTP to `scheduler` and `release-controller`.
+
 ### `POST /evolution/generate`
 
 Mines ClickHouse badcases over `window_seconds`, redacts PII/secrets, deterministically splits ~20% examples / ~80% regression cases, generates a new versioned config via `few_shot` or `llm_diff`, writes the dataset & config, and optionally submits a canary release.
@@ -319,7 +365,13 @@ Exposes `evohelix_canary_ratio{release,stable,candidate}` in Prometheus text exp
 
 ---
 
-## 5. Mock LLM (`cmd/mock-llm` — `:18080`) & Demo Tools (`cmd/demo-tools` — `:8083`)
+## 6. Testbed Fakes (`cmd/testbed` — `mock-llm`, `demo-tools`, `mock-agent`)
+
+Unified fake runner backed by `test/fakes/{mockllm,demotools,mockagent}` (`testbed mock-llm`, `testbed demo-tools`, `testbed mock-agent`).
+
+### `mock-agent` (`:8082`)
+
+- **`POST /v1/agent`**: Testbed Target Agent downstream of `gateway`. Decodes `X-Config-Payload` / `X-Config-Model`, executes optional `tools` against `TOOL_BASE_URL` or `REPLAY_PROXY_URL`, streams completion from `mock-llm`, and emits `X-Tool-Calls`, `X-Tool-Errors`, `X-Tool-Records` headers for gateway telemetry.
 
 ### `mock-llm`
 

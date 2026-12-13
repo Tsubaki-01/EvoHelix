@@ -11,17 +11,23 @@ Shared across all services that connect to infrastructure backends:
 | Variable | Default | Used By | Description |
 | :--- | :--- | :--- | :--- |
 | `LOG_LEVEL` | `INFO` | All services | Structured JSON `slog` level on stderr (`DEBUG`, `INFO`, `WARN`/`WARNING`, `ERROR`) |
-| `PG_URL` | `postgres://evohelix:evohelix@localhost:15432/evohelix?sslmode=disable` | `replay-proxy`, `scheduler`, `worker`, `canary-controller` | PostgreSQL connection string (`pgxpool`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `""` *(propagation only)* | All services | Base OTLP/HTTP endpoint (e.g., `http://tempo:4318`); exports OTLP v1 JSON spans to `/v1/traces` via `BatchSpanProcessor` |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `""` | All services | Optional explicit traces URL overriding `OTEL_EXPORTER_OTLP_ENDPOINT + /v1/traces` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | `""` | All services | Optional comma-separated `key=value` headers sent on OTLP trace export requests |
+| `OTEL_SERVICE_NAME` | Binary basename | All services | OpenTelemetry `service.name` resource attribute |
+| `SHUTDOWN_DRAIN_DELAY` | `0s` (`3s` in K8s) | HTTP services | Delay between flipping `/readyz` to `503` on `SIGTERM` and closing the HTTP listener |
+| `PLATFORM_PROBE_ADDR` | `""` (`:8085` on `trace-ingester`) | Headless workers | Optional `/healthz` + `/readyz` probe listener address for processes without a main HTTP server |
+| `PG_URL` | `postgres://evohelix:evohelix@localhost:15432/evohelix?sslmode=disable` | `replay-proxy`, `scheduler`, `worker`, `release-controller` | PostgreSQL connection string (`pgxpool`) |
 | `REDIS_ADDR` | `localhost:6379` | `gateway`, `replay-proxy`, `scheduler`, `worker`, `model-consumer` | Redis `host:port` for replay cache, Lua quotas, and Pub/Sub wakeup |
-| `ETCD_ENDPOINTS` | `localhost:2379` | `gateway`, `scheduler`, `worker`, `canary-controller` | Comma-separated etcd client endpoints |
+| `ETCD_ENDPOINTS` | `localhost:2379` | `gateway`, `scheduler`, `worker`, `release-controller` | Comma-separated etcd client endpoints |
 | `KAFKA_BROKERS` | `localhost:19092` | `gateway`, `scheduler`, `worker`, `model-consumer`, `trace-ingester` | Comma-separated Kafka seed brokers |
-| `MINIO_ADDR` | `localhost:9000` | `gateway`, `replay-proxy`, `scheduler`, `worker`, `canary-controller` | MinIO / S3-compatible endpoint (`host:port`) |
+| `MINIO_ADDR` | `localhost:9000` | `gateway`, `replay-proxy`, `scheduler`, `worker`, `evolution-worker` | MinIO / S3-compatible endpoint (`host:port`) |
 | `MINIO_USER` | `evohelix` | Same as above | MinIO static access key |
 | `MINIO_PASSWORD` | `evohelix-local` | Same as above | MinIO static secret key |
 | `MINIO_BUCKET` | `evohelix` | Same as above | Bucket name for `bodies/`, `datasets/`, `recordings/`, `evolution/` |
-| `CK_URL` | `http://localhost:8123` | `trace-ingester`, `canary-controller` | ClickHouse HTTP interface URL |
-| `CK_USER` | `evohelix` | `trace-ingester`, `canary-controller` | ClickHouse HTTP basic-auth user |
-| `CK_PASSWORD` | `evohelix-local` | `trace-ingester`, `canary-controller` | ClickHouse HTTP basic-auth password |
+| `CK_URL` | `http://localhost:8123` | `trace-ingester`, `evolution-worker` | ClickHouse HTTP interface URL |
+| `CK_USER` | `evohelix` | `trace-ingester`, `evolution-worker` | ClickHouse HTTP basic-auth user |
+| `CK_PASSWORD` | `evohelix-local` | `trace-ingester`, `evolution-worker` | ClickHouse HTTP basic-auth password |
 
 ---
 
@@ -32,18 +38,15 @@ Shared across all services that connect to infrastructure backends:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `:8080` | HTTP listen address (`/v1/agent`, `/v1/feedback`, `/metrics`) |
-| `MODEL_BASE_URL` | `http://localhost:18080/v1` | Default OpenAI-compatible base URL for direct upstream calls |
-| `TOOL_BASE_URL` | `http://localhost:8083` | Direct tool backend URL (when `X-Replay-Mode` header is absent) |
-| `REPLAY_PROXY_URL` | `http://localhost:8084` | Replay proxy URL (used whenever `X-Replay-Mode` header is present) |
-| `TOOL_POLICIES_FILE` | `""` *(built-in defaults)* | Path to JSON array of `ToolPolicy` objects for client sequence keys |
+| `UPSTREAM_URL` | `http://localhost:8082/v1/agent` | Downstream Target Agent HTTP/SSE endpoint (Compose points to `http://mock-agent:8082/v1/agent`) |
 | `COLLECTOR_MODE` | `optimized` | `optimized` enables dual Vyukov ring + WAL collector; `off` disables trace capture (used for A/B baseline overhead benchmarks) |
 | `COLLECTOR_BUDGET_BYTES` | `268435456` (`256 MiB`) | Positive `int64` hard byte ceiling for in-memory trace capture; top `10%` is reserved for high-priority anomalies |
 | `WAL_DIR` | `var/gateway-wal` | Local directory for crash-safe framed binary WAL segments (`512 MiB` max, `128 MiB` high-priority reserve) |
 | `SLOW_THRESHOLD` | `1s` | Go duration above which requests are classified as high-priority anomalies (`100%` tail-sampled) |
 | `QUEUE_TRANSPORT_ENABLED` | `true` | Enable Kafka + Redis Pub/Sub online inference bus (`?transport=queue`) |
-| `ROUTING_ENABLED` | `false` (`"1"` in Compose) | Enable etcd Watch canary routing and 1-second fast-path reporting to `canary-controller` |
+| `ROUTING_ENABLED` | `false` (`"1"` in Compose) | Enable etcd Watch canary routing and 1-second fast-path reporting to `release-controller` |
 | `STABLE_SNAPSHOT` | `var/stable.json` | Local fallback snapshot file written atomically whenever the `stable` version changes |
-| `CONTROLLER_URL` | `http://localhost:8088` | `canary-controller` URL for `POST /gateway-seconds` reports |
+| `CONTROLLER_URL` | `http://localhost:8088` | `release-controller` URL for `POST /gateway-seconds` reports |
 | `GATEWAY_ID` | `gateway` | Unique gateway instance identifier included in fast-path reports (must match `GATEWAY_INSTANCES`) |
 | `PPROF_ADDR` | `""` *(disabled)* | Optional separate bind address (e.g., `:6060`) serving `net/http/pprof` |
 
@@ -64,7 +67,9 @@ Shared across all services that connect to infrastructure backends:
 | `SANDBOX_NAMESPACE` | `evohelix-sandboxes` | Target namespace for isolated sandbox pods |
 | `SANDBOX_IMAGE` | `evohelix/sandbox:local` | Container image for sandbox pods |
 | `SANDBOX_MODE` | `warm` | `warm` (pre-warmed one-shot pool) or `cold` (create-on-demand per step) |
-| `SANDBOX_CAPACITY` | `4` | Desired ready + starting warm sandbox pod count (`>= 0`) |
+| `SANDBOX_CAPACITY` | `4` | Desired ready + starting warm sandbox pod count per profile (`>= 0`) |
+| `SANDBOX_RUNTIME_CLASS` | `""` *(cluster default)* | Optional Kubernetes `RuntimeClassName` (e.g., `gvisor` or `kata`) attached to sandbox pods |
+| `SANDBOX_PROFILES` | `""` *(single `"python"` profile)* | Optional JSON map of execution profile name → container image (e.g., `{"python":"evohelix/sandbox:local","node":"..."}`) |
 
 ### `cmd/worker`
 
@@ -87,30 +92,41 @@ Shared across all services that connect to infrastructure backends:
 | `MODEL_ONLINE_MAX_SLOTS` | `90` | Upper concurrency cap for `online` lane; `MODEL_TOTAL_SLOTS - MODEL_ONLINE_MAX_SLOTS` (`10`) is guaranteed floor for `eval` |
 | `MODELS_CONFIG` | `""` *(built-in local models)* | JSON array of `model.Spec` entries (see Section 3 below) |
 
-### `cmd/canary-controller`
+### `cmd/release-controller`
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LISTEN_ADDR` | `:8088` | HTTP listen address (`/releases`, `/releases/{id}`, `/releases/{id}/promote`, `/gateway-seconds`, `/evolution/generate`, `/evolution/leads`, `/metrics`) |
-| `GATEWAY_INSTANCES` | `gateway` | Comma-separated expected gateway instance IDs participating in route convergence and fast-path quorum (Compose sets `gateway,gateway-b`) |
+| `LISTEN_ADDR` | `:8088` | HTTP listen address (`/releases`, `/releases/{id}`, `/releases/{id}/promote`, `/gateway-seconds`, `/metrics`) |
+| `SCHEDULER_URL` | `http://localhost:8081` | Scheduler HTTP base URL for `GET /datasets/{version}/summary` |
+| `GATEWAY_INSTANCES` | `gateway` | Static fallback CSV when dynamic etcd gateway discovery (`/evohelix/gateways/`) has no live entries |
 | `PROMETHEUS_URL` | `http://localhost:9090` | Prometheus HTTP API base URL queried by the 30s slow-path detector |
+
+### `cmd/evolution-worker`
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `LISTEN_ADDR` | `:8086` | HTTP listen address (`/evolution/generate`, `/evolution/leads`) |
+| `SCHEDULER_URL` | `http://localhost:8081` | Scheduler HTTP base URL for `GET/PUT /configs/{version}` and `PUT /datasets/{version}` |
+| `RELEASE_CONTROLLER_URL` | `http://localhost:8088` | Release controller HTTP base URL for `GET/POST /releases` |
 | `MODEL_BASE_URL` | `http://localhost:18080/v1` | OpenAI-compatible base URL used by `LLMPromptDiffStrategy` (`llm_diff`) |
 | `TOOL_POLICIES_FILE` | `""` | Path to JSON tool policies file for badcase tool-call sequencing |
 | `SLOW_THRESHOLD` | `1s` | Slow-request threshold (in ms) used when scanning ClickHouse traces for latency badcases |
-| `EVOLUTION_INTERVAL` | `5m` | Periodic badcase scan interval under `/evohelix/canary/leader` (must be `>= 1s`) |
+| `EVOLUTION_INTERVAL` | `5m` | Periodic badcase scan interval (must be `>= 1s`) |
 | `EVOLUTION_PLAN` | `""` *(leads-only mode)* | Optional path to a JSON `evolution.Plan` file executed periodically; when empty, scans leads into MinIO `evolution/leads/latest.json` |
 
-### `cmd/mock-llm` & `cmd/demo-tools`
+### `cmd/testbed` (`mock-llm`, `demo-tools`, `mock-agent`)
 
-| Variable | Default | Service | Description |
+| Variable | Default | Mode | Description |
 | :--- | :--- | :--- | :--- |
+| `TESTBED_MODE` | *(CLI arg 1)* | All | Subcommand fallback (`mock-llm`, `demo-tools`, `mock-agent`) |
 | `MOCK_ADDR` | `:8080` | `mock-llm` | HTTP listen address (`/v1/chat/completions`, `/metrics`) |
 | `MOCK_LOG_MESSAGES` | `false` | `mock-llm` | Log full request message arrays for debugging |
 | `MOCK_GPT4O_RPM` / `MOCK_GPT4O_TPM` | `6000` / `600000` | `mock-llm` & `model.LoadRegistryFromEnv()` | Per-minute RPM/TPM quotas for `gpt4o` (shared via `deploy/model-quotas.env`) |
 | `MOCK_VLLM_QWEN_RPM` / `MOCK_VLLM_QWEN_TPM` | `6000` / `600000` | Same as above | Per-minute RPM/TPM quotas for `vllm-qwen` |
 | `MOCK_<MODEL>_FIRST_DELAY` | `20ms` | Same as above | Simulated TTFT before first SSE chunk (`0s` for hot-path ceiling tests) |
-| `MOCK_<MODEL>_CHUNK_DELAY` | `10ms` | Same as above | Delay between subsequent chunks (total mock latency = `FirstDelay + 2 * ChunkDelay` for 3-chunk responses) |
-| `LISTEN_ADDR` | `:8083` | `demo-tools` | HTTP listen address (`/tools/{read\|write\|poll}`, `/counts`) |
+| `MOCK_<MODEL>_CHUNK_DELAY` | `10ms` | Same as above | Delay between subsequent chunks |
+| `LISTEN_ADDR` | `:8083` / `:8082` | `demo-tools` / `mock-agent` | HTTP listen address for tool backend (`:8083`) or testbed mock agent (`:8082`) |
+| `MODEL_BASE_URL` / `TOOL_BASE_URL` / `REPLAY_PROXY_URL` | `http://localhost:18080/v1` / `:8083` / `:8084` | `mock-agent` | Downstream model, direct tool, and replay-proxy URLs |
 
 ---
 

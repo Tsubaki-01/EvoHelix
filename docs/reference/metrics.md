@@ -12,7 +12,7 @@ EvoHelix exports fine-grained Prometheus metrics across 7 scrape jobs at a `1s` 
 | `replay-proxy` | `replay-proxy:8084` | `GET /metrics` |
 | `scheduler` | `scheduler:8081` | `GET /metrics` |
 | `inference` | `model-consumer:8087` | `GET /metrics` |
-| `canary` | `canary-controller:8088` | `GET /metrics` |
+| `release` | `release-controller:8088` | `GET /metrics` |
 | `mock-llm` | `mock-llm:8080` | `GET /metrics` |
 | `kafka` | `kafka-exporter:9308` | `GET /metrics` |
 
@@ -52,11 +52,13 @@ Route cohort labels: `release`, `stage`, `version`, `cohort` (`control` | `candi
 | `evohelix_collector_wal_bytes` | Gauge | — | Bytes currently buffered on disk in `WAL_DIR` |
 | `evohelix_collector_replayed_total` | Counter | — | Records successfully replayed from WAL back to Kafka |
 | `evohelix_collector_wal_dropped_total` | Counter | `priority` (`high` \| `normal`) | Records dropped or normal segments evicted at WAL capacity |
+| `evohelix_collector_wal_corrupt_total` | Counter | — | Structurally corrupt WAL segments atomically moved into `quarantine/` |
 
 ### 2.3 Config Center & etcd Router (`internal/configcenter/routing.go`)
 
 | Metric | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
+| `evohelix_config_degraded_mode` | Gauge | — | `1` while serving from local fallback snapshot or awaiting etcd reload; `0` when synced |
 | `evohelix_config_watch_compacted_total` | Counter | — | Full etcd route reloads triggered by `ErrCompacted` |
 | `evohelix_config_snapshot_write_errors_total` | Counter | — | Non-fatal errors persisting `STABLE_SNAPSHOT` on local disk |
 
@@ -67,7 +69,7 @@ Route cohort labels: `release`, `stage`, `version`, `cohort` (`control` | `candi
 | `evohelix_proxy_requests_total` | Counter | `mode` (`record` \| `replay`), `tier` (`record`, `L1`, `L2_biz`, `L2_sim`, `L3_write_mock`, `L3_live_read`, `error`) | Proxy tool calls by mode and resolved tier |
 | `evohelix_proxy_latency_ms` | Histogram | Same labels<br/>Buckets: `0.1, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000` | Server-side proxy handling latency in milliseconds |
 
-### 2.5 Scheduler & Evaluation State Machine (`internal/scheduler/store.go`)
+### 2.5 Workflow & Evaluation State Machine (`internal/workflow/store.go`)
 
 | Metric | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
@@ -84,6 +86,7 @@ Route cohort labels: `release`, `stage`, `version`, `cohort` (`control` | `candi
 | `inference_http_429_total` | Counter | `model`, `lane` | Upstream HTTP `429` responses received |
 | `inference_quota_wait_ms_total` | Counter | `model`, `lane` | Cumulative milliseconds spent waiting on Redis Lua token buckets |
 | `inference_queue_wait_ms` | Histogram | `model`, `lane`, `size_bucket` (`short` `<512` \| `long` `>=512`)<br/>Buckets: `1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000` | End-to-end wait from enqueue to upstream admission (ms) |
+| `inference_poison_pill_total` | Counter | `topic`, `group` | Malformed Kafka records quarantined to `llm.dlq` without stalling partitions |
 
 ### 2.7 Kubernetes Sandbox Pool (`internal/sandbox/pool.go`)
 
@@ -93,10 +96,11 @@ Route cohort labels: `release`, `stage`, `version`, `cohort` (`control` | `candi
 | `evohelix_sandbox_cas_conflicts_total` | Counter | — | Optimistic `resourceVersion` CAS conflicts during warm pod claims |
 | `evohelix_sandbox_acquire_ms` | Histogram | `mode` (`warm` \| `cold`), `waited` (`true` \| `false`)<br/>Buckets: `1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000` | Sandbox pod acquisition & readiness latency (ms) |
 
-### 2.8 Canary Controller & Mock LLM (`internal/release/rollout.go`, `internal/model/mock.go`)
+### 2.8 Release Controller & Testbed Mock LLM (`internal/release/rollout.go`, `test/fakes/mockllm/mock.go`)
 
 | Metric | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
+| `evohelix_release_active_gateways` | Gauge | — | Count of live gateways currently participating in release convergence & fast-path quorum |
 | `evohelix_canary_ratio` | Gauge | `release`, `stable`, `candidate` | Active canary traffic percentage (`0`, `5`, `25`, `50`, `100`) |
 | `evohelix_mock_requests_total` | Counter | `model` | Total requests received by `mock-llm` |
 | `evohelix_mock_429_total` | Counter | `model` | Total requests rejected with HTTP `429` by `mock-llm` |
