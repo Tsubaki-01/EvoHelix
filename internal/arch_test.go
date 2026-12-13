@@ -1,6 +1,7 @@
 package internal_test
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -34,6 +35,7 @@ var allowed = map[string][]string{
 	"release": {"protocol", "platform", "configcenter", "storage"},
 
 	// Layer 3
+	"benchmark": {"protocol", "platform", "storage", "bus", "model", "proxy", "collector"},
 	"eval":      {"protocol", "platform", "storage", "bus", "model", "configcenter", "proxy", "workflow", "sandbox", "runner"},
 	"evolution": {"protocol", "platform", "storage", "model", "proxy", "collector", "eval"},
 	"runner":    {"protocol", "platform", "model"},
@@ -48,8 +50,12 @@ var commandDeny = map[string][]string{
 	"cmd/evolution-worker":   {"release", "workflow", "configcenter", "gateway", "sandbox", "inference"},
 }
 
+func isBenchmark(from string) bool {
+	return from == "internal/benchmark" || from == "cmd/benchmark-service"
+}
+
 func canImport(from, path string) bool {
-	if from == "internal/evolution" || from == "cmd/evolution-worker" || from == "cmd/inference-proxy" || from == "cmd/trace-ingester" {
+	if isBenchmark(from) || from == "internal/evolution" || from == "cmd/evolution-worker" || from == "cmd/inference-proxy" || from == "cmd/trace-ingester" {
 		if strings.HasPrefix(path, "github.com/jackc/pgx") || strings.HasPrefix(path, "go.etcd.io/etcd") {
 			return false
 		}
@@ -94,10 +100,15 @@ func TestArchitectureLayerBoundaries(t *testing.T) {
 			if from == "internal" {
 				t.Errorf("unclassified production file %s", rel)
 			}
-			f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			mode := parser.ImportsOnly
+			if isBenchmark(from) {
+				mode = 0
+			}
+			f, err := parser.ParseFile(fset, path, nil, mode)
 			if err != nil {
 				return err
 			}
+			var storageName string
 			for _, spec := range f.Imports {
 				dep, err := strconv.Unquote(spec.Path.Value)
 				if err != nil {
@@ -106,6 +117,31 @@ func TestArchitectureLayerBoundaries(t *testing.T) {
 				if !canImport(from, dep) {
 					t.Errorf("%s:%d: %s must not import %s", rel, fset.Position(spec.Pos()).Line, from, dep)
 				}
+				if isBenchmark(from) && dep == module+"internal/storage" {
+					storageName = "storage"
+					if spec.Name != nil {
+						storageName = spec.Name.Name
+					}
+				}
+			}
+			if storageName != "" {
+				ast.Inspect(f, func(n ast.Node) bool {
+					var name string
+					switch x := n.(type) {
+					case *ast.SelectorExpr:
+						if pkg, ok := x.X.(*ast.Ident); ok && pkg.Name == storageName {
+							name = x.Sel.Name
+						}
+					case *ast.Ident:
+						if storageName == "." {
+							name = x.Name
+						}
+					}
+					if name == "OpenPostgres" || name == "OpenEtcd" {
+						t.Errorf("%s:%d: %s must not use storage.%s", rel, fset.Position(n.Pos()).Line, from, name)
+					}
+					return true
+				})
 			}
 			return nil
 		})

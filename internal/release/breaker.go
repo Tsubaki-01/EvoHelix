@@ -18,9 +18,42 @@ func (c Controller) shouldTripFast(ctx context.Context, rel Release, participant
 	return c.store().hasConsecutiveFatalBuckets(ctx, rel.ID, rel.Ratio, now.Unix()-fastWindowSeconds, participants)
 }
 
-// isSlowRegression checks the 30-second Prometheus sliding window for sustained
-// candidate error-rate (>=5% and above control+tolerance) or P99 latency degradation.
+func minSemanticSamples(opts Options) int {
+	if opts.SemanticMinSamples <= 0 {
+		return Defaults().SemanticMinSamples
+	}
+	return opts.SemanticMinSamples
+}
+
+func semanticFloor(opts Options) float64 {
+	if opts.SemanticScoreFloor <= 0 {
+		return Defaults().SemanticScoreFloor
+	}
+	return opts.SemanticScoreFloor
+}
+
+func semanticTolerance(opts Options) float64 {
+	if opts.SemanticScoreTolerance <= 0 {
+		return Defaults().SemanticScoreTolerance
+	}
+	return opts.SemanticScoreTolerance
+}
+
+func semanticRegression(obs Observation, opts Options) bool {
+	ctrl, cand := obs.Control, obs.Candidate
+	minSamples := float64(minSemanticSamples(opts))
+	if cand.SemanticSamples < minSamples {
+		return false
+	}
+	avg := cand.SemanticAvg()
+	return avg < semanticFloor(opts) || (ctrl.SemanticSamples >= minSamples && avg < ctrl.SemanticAvg()-semanticTolerance(opts))
+}
+
+// isSlowRegression checks error rates, latency and semantic quality over the slow window.
 func isSlowRegression(obs Observation, opts Options) bool {
+	if semanticRegression(obs, opts) {
+		return true
+	}
 	ctrl, cand := obs.Control, obs.Candidate
 	if ctrl.Completed <= 0 || cand.Completed <= 0 {
 		return false
@@ -45,5 +78,5 @@ func isStageHealthy(obs Observation, opts Options) bool {
 	}
 	errOK := rate(cand.Errors, cand.Completed) <= rate(ctrl.Errors, ctrl.Completed)+opts.ErrorTolerance
 	p99OK := cand.P99 <= ctrl.P99*(1+opts.LatencyTolerance)
-	return errOK && p99OK
+	return errOK && p99OK && !semanticRegression(obs, opts)
 }

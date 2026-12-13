@@ -6,8 +6,58 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestPromSemanticWindow(t *testing.T) {
+	for _, since := range []bool{false, true} {
+		at := time.Unix(1000, 0)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query().Get("query")
+			for _, m := range []struct{ name, signal string }{
+				{"gateway_requests_total", "requests_total"},
+				{"online_eval_samples_total", "semantic_samples"},
+				{"online_eval_score_sum", "semantic_score_sum"},
+				{"online_eval_failures_total", "semantic_failures"},
+			} {
+				raw := "evohelix_" + m.name + `{release="rollout",stage="25"}`
+				window := "increase(" + raw + "[30s])"
+				if since {
+					window = "((" + raw + " unless " + raw + " @ 970) or " + window + ")"
+				}
+				want := `label_replace(sum by (cohort) (` + window + `),"signal","` + m.signal + `","","")`
+				if !strings.Contains(q, want) {
+					t.Errorf("missing %s in %s", want, q)
+				}
+			}
+			io.WriteString(w, `{"status":"success","data":{"result":[
+				{"metric":{"cohort":"candidate","signal":"semantic_samples"},"value":[1000,"25"]},
+				{"metric":{"cohort":"candidate","signal":"semantic_score_sum"},"value":[1000,"10"]},
+				{"metric":{"cohort":"candidate","signal":"semantic_failures"},"value":[1000,"12"]},
+				{"metric":{"cohort":"control","signal":"semantic_samples"},"value":[1000,"20"]},
+				{"metric":{"cohort":"control","signal":"semantic_score_sum"},"value":[1000,"19"]},
+				{"metric":{"cohort":"candidate","signal":"requests_total"},"value":[1000,"100"]},
+				{"metric":{"cohort":"candidate","signal":"p99"},"value":[1000,"120"]}
+			]}}`)
+		}))
+		p := Prom{URL: srv.URL, Client: srv.Client()}
+		var obs Observation
+		var err error
+		if since {
+			obs, err = p.Since(context.Background(), "rollout", 25, at.Add(-30*time.Second), at)
+		} else {
+			obs, err = p.Read(context.Background(), "rollout", 25, 30*time.Second, at)
+		}
+		srv.Close()
+		c := obs.Candidate
+		if err != nil || c.SemanticSamples != 25 || c.SemanticScoreSum != 10 || c.SemanticFailures != 12 || c.SemanticAvg() != .4 ||
+			obs.Control.SemanticAvg() != .95 || c.Completed != 100 || c.P99 != 120 {
+			t.Fatalf("observation=%+v err=%v", obs, err)
+		}
+	}
+}
 
 func TestDatasetSummary(t *testing.T) {
 	mux := http.NewServeMux()

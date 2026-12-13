@@ -11,23 +11,32 @@ import (
 	"time"
 )
 
-// Cohort metrics use full-traffic counters and a histogram aggregated across gateways.
-type Cohort struct{ Completed, Errors, Calls, ToolErrors, P99 float64 }
+type Cohort struct {
+	Completed, Errors, Calls, ToolErrors, P99           float64
+	SemanticSamples, SemanticScoreSum, SemanticFailures float64
+}
+
+func (c Cohort) SemanticAvg() float64 { return rate(c.SemanticScoreSum, c.SemanticSamples) }
+
 type Observation struct{ Control, Candidate Cohort }
 type Options struct {
-	ObserveSeconds   int     `json:"observe_seconds"`
-	MinSamples       int     `json:"min_samples"`
-	ErrorTolerance   float64 `json:"error_tolerance"`
-	LatencyTolerance float64 `json:"latency_tolerance"`
-	Consecutive      int     `json:"consecutive"`
-	ManualAt         int     `json:"manual_at"`
-	TrialsPerCase    int     `json:"trials_per_case,omitempty"`
-	MaxOverfitGap    float64 `json:"max_overfit_gap,omitempty"`
+	ObserveSeconds         int     `json:"observe_seconds"`
+	MinSamples             int     `json:"min_samples"`
+	ErrorTolerance         float64 `json:"error_tolerance"`
+	LatencyTolerance       float64 `json:"latency_tolerance"`
+	Consecutive            int     `json:"consecutive"`
+	ManualAt               int     `json:"manual_at"`
+	TrialsPerCase          int     `json:"trials_per_case,omitempty"`
+	MaxOverfitGap          float64 `json:"max_overfit_gap,omitempty"`
+	SemanticMinSamples     int     `json:"semantic_min_samples,omitempty"`
+	SemanticScoreTolerance float64 `json:"semantic_score_tolerance,omitempty"`
+	SemanticScoreFloor     float64 `json:"semantic_score_floor,omitempty"`
 }
 
 func Defaults() Options {
 	return Options{ObserveSeconds: 60, MinSamples: 200, ErrorTolerance: .01, LatencyTolerance: .10, Consecutive: 2,
-		TrialsPerCase: 1, MaxOverfitGap: .15}
+		TrialsPerCase: 1, MaxOverfitGap: .15,
+		SemanticMinSamples: 20, SemanticScoreTolerance: .10, SemanticScoreFloor: .70}
 }
 func rate(n, d float64) float64 {
 	if d == 0 {
@@ -89,7 +98,7 @@ func (p Prom) read(ctx context.Context, id string, stage int, window time.Durati
 	filter := fmt.Sprintf(`{release=%q,stage="%d"}`, id, stage)
 	var query string
 	sum := func(name, group string) string {
-		term := "evohelix_gateway_" + name + filter
+		term := "evohelix_" + name + filter
 		if window > 0 {
 			raw := term
 			term = fmt.Sprintf("increase(%s[%ds])", raw, max(1, int(window.Seconds())))
@@ -100,15 +109,20 @@ func (p Prom) read(ctx context.Context, id string, stage int, window time.Durati
 		}
 		return "sum by (" + group + ") (" + term + ")"
 	}
-	for _, name := range []string{"requests_total", "failed_requests_total", "tool_calls_total", "tool_errors_total", "p99"} {
-		expr := sum(name, "cohort")
-		if name == "p99" {
-			expr = "histogram_quantile(0.99," + sum("latency_ms_bucket", "le,cohort") + ")"
-		}
+	for _, signal := range []struct{ name, expr string }{
+		{"requests_total", sum("gateway_requests_total", "cohort")},
+		{"failed_requests_total", sum("gateway_failed_requests_total", "cohort")},
+		{"tool_calls_total", sum("gateway_tool_calls_total", "cohort")},
+		{"tool_errors_total", sum("gateway_tool_errors_total", "cohort")},
+		{"p99", "histogram_quantile(0.99," + sum("gateway_latency_ms_bucket", "le,cohort") + ")"},
+		{"semantic_samples", sum("online_eval_samples_total", "cohort")},
+		{"semantic_score_sum", sum("online_eval_score_sum", "cohort")},
+		{"semantic_failures", sum("online_eval_failures_total", "cohort")},
+	} {
 		if query != "" {
 			query += " or "
 		}
-		query += fmt.Sprintf(`label_replace(%s,"signal","%s","","")`, expr, name)
+		query += fmt.Sprintf(`label_replace(%s,"signal","%s","","")`, signal.expr, signal.name)
 	}
 	m, err := p.query(ctx, query, at)
 	if err != nil {
@@ -116,7 +130,11 @@ func (p Prom) read(ctx context.Context, id string, stage int, window time.Durati
 	}
 	cohort := func(group string) Cohort {
 		get := func(k string) float64 { return m[group+"/"+k] }
-		return Cohort{get("requests_total"), get("failed_requests_total"), get("tool_calls_total"), get("tool_errors_total"), get("p99")}
+		return Cohort{
+			Completed: get("requests_total"), Errors: get("failed_requests_total"), Calls: get("tool_calls_total"),
+			ToolErrors: get("tool_errors_total"), P99: get("p99"),
+			SemanticSamples: get("semantic_samples"), SemanticScoreSum: get("semantic_score_sum"), SemanticFailures: get("semantic_failures"),
+		}
 	}
 	return Observation{cohort("control"), cohort("candidate")}, nil
 }
