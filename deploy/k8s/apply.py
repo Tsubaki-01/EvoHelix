@@ -1,4 +1,4 @@
-"""Bind Compose service IPs into K3s, then deploy the evaluation services (run from repo root)."""
+"""Bind external Compose dependencies into K3s and apply the EvoHelix Kustomization."""
 import json
 from pathlib import Path
 import subprocess
@@ -9,10 +9,6 @@ HERE = Path(__file__).resolve().parent
 
 def apply(document):
     subprocess.run(["kubectl", "apply", "-f", "-"], input=json.dumps(document), text=True, check=True)
-
-
-def apply_file(name):
-    subprocess.run(["kubectl", "apply", "-f", str(HERE / name)], check=True)
 
 
 def bind(name, port):
@@ -31,12 +27,12 @@ def bind(name, port):
 
 
 if __name__ == "__main__":
-    apply_file("namespaces.yaml")
+    subprocess.run(["kubectl", "apply", "-f", str(HERE / "base" / "namespaces.yaml")], check=True)
     for service, port in {"postgres": 5432, "kafka": 9092, "etcd": 2379, "minio": 9000, "redis": 6379,
-                          "replay-proxy": 8084}.items():
+                          "clickhouse": 8123, "prometheus": 9090, "mock-llm": 8080,
+                          "mock-agent": 8082, "demo-tools": 8083}.items():
         bind(service, port)
     # Kafka's advertised broker hostname is 'kafka', including for the KEDA operator.
     apply({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "kafka", "namespace": "keda"},
            "spec": {"type": "ExternalName", "externalName": "kafka.evohelix.svc.cluster.local"}})
-    for file in ["access.yaml", "sandbox-policy.yaml", "evaluation.yaml", "scaler.yaml"]:
-        apply_file(file)
+    subprocess.run(["kubectl", "apply", "-k", str(HERE)], check=True)

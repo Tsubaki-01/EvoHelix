@@ -23,7 +23,8 @@ func TestAcquireMetrics(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			var updates atomic.Int64
 			var execCalls atomic.Int64
-			pod := v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "test", UID: "uid", ResourceVersion: "1"}, Status: v1.PodStatus{Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}}}
+			pod := readyPod("pod", "python")
+			pod.Namespace, pod.UID = "test", "uid"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
@@ -34,7 +35,7 @@ func TestAcquireMetrics(t *testing.T) {
 					w.WriteHeader(http.StatusConflict)
 					_ = json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: "Failure", Reason: metav1.StatusReasonConflict, Code: 409})
 				case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pods"):
-					_ = json.NewEncoder(w).Encode(v1.PodList{Items: []v1.Pod{pod}})
+					_ = json.NewEncoder(w).Encode(v1.PodList{Items: []v1.Pod{*pod}})
 				case r.Method == "DELETE":
 					_ = json.NewEncoder(w).Encode(metav1.Status{Status: "Success"})
 				default:

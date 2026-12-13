@@ -252,7 +252,12 @@ class Run:
 
     def ready(self, service):
         try:
-            self.api(service, "/metrics", timeout=2)
+            try:
+                self.api(service, "/readyz", timeout=2)
+            except RuntimeError as error:
+                if service not in ("mock-llm", "demo-tools") or "HTTP 404" not in str(error):
+                    return False
+                self.api(service, "/metrics", timeout=2)
             return True
         except (urllib.error.URLError, ConnectionError, TimeoutError, RuntimeError):
             return False

@@ -57,6 +57,7 @@ services:
     depends_on: *dependencies
     environment:
       <<: *runtime
+      PLATFORM_PROBE_ADDR: ":8085"
 
   scheduler: &scheduler
     image: evohelix/scheduler:local
@@ -169,9 +170,9 @@ services:
       UPSTREAM_URL: http://mock-agent:8082/v1/agent
       ROUTING_ENABLED: "1"
       GATEWAY_ID: gateway
-      WAL_DIR: /var/evohelix/wal
-      STABLE_SNAPSHOT: /var/evohelix/stable.json
-    volumes: [gateway-data:/var/evohelix]
+      WAL_DIR: /tmp/evohelix/wal
+      STABLE_SNAPSHOT: /tmp/evohelix/stable.json
+    volumes: [gateway-data:/tmp/evohelix]
     ports: ["8080:8080"]
 
   gateway-b:
@@ -189,9 +190,9 @@ services:
       UPSTREAM_URL: http://mock-agent:8082/v1/agent
       ROUTING_ENABLED: "1"
       GATEWAY_ID: gateway-b
-      WAL_DIR: /var/evohelix/wal
-      STABLE_SNAPSHOT: /var/evohelix/stable.json
-    volumes: [gateway-b-data:/var/evohelix]
+      WAL_DIR: /tmp/evohelix/wal
+      STABLE_SNAPSHOT: /tmp/evohelix/stable.json
+    volumes: [gateway-b-data:/tmp/evohelix]
     ports: ["8089:8080"]
 
   kafka-exporter:

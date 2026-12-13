@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -15,7 +16,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -23,7 +23,7 @@ func init() {
 	level := parseLogLevel(os.Getenv("LOG_LEVEL"))
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 	otel.SetTextMapPropagator(propagation.TraceContext{})
-	otel.SetTracerProvider(sdktrace.NewTracerProvider())
+	otel.SetTracerProvider(newTracerProvider())
 }
 
 func parseLogLevel(raw string) slog.Level {
@@ -106,9 +106,22 @@ func KafkaBrokers() []string {
 	return EnvList("KAFKA_BROKERS", []string{"localhost:19092"})
 }
 
-// Signal returns a context cancelled on SIGINT or SIGTERM.
+// Signal also owns the optional probe listener for processes without an HTTP server.
 func Signal() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	addr := Env("PLATFORM_PROBE_ADDR", "")
+	if addr == "" {
+		return ctx, stop
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := ServeContext(ctx, addr, http.NotFoundHandler()); err != nil {
+			slog.Error("platform.probes", "error", err)
+			stop()
+		}
+	}()
+	return ctx, func() { stop(); <-done }
 }
 
 // TraceID extracts the active W3C trace ID from ctx.

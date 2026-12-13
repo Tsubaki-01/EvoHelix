@@ -1,0 +1,362 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gateway, namespace: evohelix}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: gateway}}
+  template:
+    metadata: {labels: {app: gateway}}
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+        fsGroup: 65532
+      volumes:
+        - name: state
+          emptyDir: {sizeLimit: 1Gi}
+      containers:
+        - name: gateway
+          image: evohelix/gateway:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: gateway}
+            - {name: ROUTING_ENABLED, value: "1"}
+            - {name: SHUTDOWN_DRAIN_DELAY, value: "3s"}
+            - {name: WAL_DIR, value: /tmp/evohelix/wal}
+            - {name: STABLE_SNAPSHOT, value: /tmp/evohelix/stable.json}
+            - name: GATEWAY_ID
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          volumeMounts:
+            - {name: state, mountPath: /tmp/evohelix}
+          ports: [{name: http, containerPort: 8080}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 250m, memory: 384Mi}
+            limits: {cpu: "2", memory: 1Gi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gateway, namespace: evohelix}
+spec:
+  selector: {app: gateway}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: gateway, namespace: evohelix}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: gateway}}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: gateway, namespace: evohelix}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: gateway}
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 70}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: replay-proxy, namespace: evohelix}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: replay-proxy}}
+  template:
+    metadata: {labels: {app: replay-proxy}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: replay-proxy
+          image: evohelix/replay-proxy:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: replay-proxy}
+          ports: [{name: http, containerPort: 8084}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 150m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: replay-proxy, namespace: evohelix}
+spec:
+  selector: {app: replay-proxy}
+  ports: [{name: http, port: 8084, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: replay-proxy, namespace: evohelix}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: replay-proxy}}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: replay-proxy, namespace: evohelix}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: replay-proxy}
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 70}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: model-consumer, namespace: evohelix}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: model-consumer}}
+  template:
+    metadata: {labels: {app: model-consumer}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: model-consumer
+          image: evohelix/model-consumer:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: model-consumer}
+          ports: [{name: http, containerPort: 8087}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 200m, memory: 128Mi}
+            limits: {cpu: "2", memory: 512Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: model-consumer, namespace: evohelix}
+spec:
+  selector: {app: model-consumer}
+  ports: [{name: http, port: 8087, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: model-consumer, namespace: evohelix}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: model-consumer}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: release-controller, namespace: evohelix}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: release-controller}}
+  template:
+    metadata: {labels: {app: release-controller}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: {matchLabels: {app: release-controller}}
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: release-controller
+          image: evohelix/release-controller:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: release-controller}
+          ports: [{name: http, containerPort: 8088}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: release-controller, namespace: evohelix}
+spec:
+  selector: {app: release-controller}
+  ports: [{name: http, port: 8088, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: release-controller, namespace: evohelix}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: release-controller}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: evolution-worker, namespace: evohelix}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: evolution-worker}}
+  template:
+    metadata: {labels: {app: evolution-worker}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: evolution-worker
+          image: evohelix/evolution-worker:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: evolution-worker}
+          ports: [{name: http, containerPort: 8086}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: evolution-worker, namespace: evohelix}
+spec:
+  selector: {app: evolution-worker}
+  ports: [{name: http, port: 8086, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: trace-ingester, namespace: evohelix}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: trace-ingester}}
+  template:
+    metadata: {labels: {app: trace-ingester}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: trace-ingester
+          image: evohelix/trace-ingester:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: trace-ingester}
+            - {name: PLATFORM_PROBE_ADDR, value: ":8085"}
+          ports: [{name: http, containerPort: 8085}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 150m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: trace-ingester, namespace: evohelix}
+spec:
+  selector: {app: trace-ingester}
+  ports: [{name: http, port: 8085, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: trace-ingester, namespace: evohelix}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: trace-ingester}}

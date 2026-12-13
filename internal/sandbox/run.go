@@ -119,7 +119,10 @@ func (p *Pool) Run(ctx context.Context, spec protocol.SandboxExecSpec) (protocol
 	var conflicts int
 	var err error
 	if p.cfg.Mode == "cold" {
-		cold := p.buildPodSpec()
+		cold, buildErr := p.buildPodSpec(spec.Profile)
+		if buildErr != nil {
+			return protocol.SandboxExecResult{}, buildErr
+		}
 		annotateLease(cold, spec, until.Add(time.Second))
 		pod, err = p.pods.Create(stepCtx, cold, metav1.CreateOptions{})
 	} else {

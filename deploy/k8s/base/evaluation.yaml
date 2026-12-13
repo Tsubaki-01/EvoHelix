@@ -1,0 +1,129 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: eval-services, namespace: evohelix}
+data:
+  PG_URL: postgres://evohelix:evohelix@postgres.evohelix.svc.cluster.local:5432/evohelix?sslmode=disable
+  REDIS_ADDR: redis:6379
+  KAFKA_BROKERS: kafka:9092
+  ETCD_ENDPOINTS: http://etcd:2379
+  MINIO_ADDR: minio:9000
+  CK_URL: http://clickhouse:8123
+  MODEL_BASE_URL: http://mock-llm:8080/v1
+  TOOLS_URL: http://demo-tools:8083
+  UPSTREAM_URL: http://mock-agent:8082/v1/agent
+  SCHEDULER_URL: http://scheduler:8081
+  CONTROLLER_URL: http://release-controller:8088
+  RELEASE_CONTROLLER_URL: http://release-controller:8088
+  PROMETHEUS_URL: http://prometheus:9090
+  REPLAY_PROXY_URL: http://replay-proxy.evohelix.svc.cluster.local:8084
+  SANDBOX_ENABLED: "1"
+  SANDBOX_CAPACITY: "4"
+  SANDBOX_IMAGE: evohelix/sandbox:local
+  WORKER_SLOTS: "4"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: scheduler, namespace: evohelix}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: scheduler}}
+  template:
+    metadata: {labels: {app: scheduler}}
+    spec:
+      serviceAccountName: scheduler
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: {matchLabels: {app: scheduler}}
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: scheduler
+          image: evohelix/scheduler:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: scheduler}
+            - {name: SHUTDOWN_DRAIN_DELAY, value: "3s"}
+          ports: [{name: http, containerPort: 8081}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: scheduler, namespace: evohelix}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: scheduler}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scheduler
+  namespace: evohelix
+spec:
+  selector: {app: scheduler}
+  ports: [{port: 8081, targetPort: 8081}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: eval-worker, namespace: evohelix}
+spec:
+  replicas: 0
+  selector: {matchLabels: {app: eval-worker}}
+  template:
+    metadata: {labels: {app: eval-worker}}
+    spec:
+      serviceAccountName: worker
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: worker
+          image: evohelix/worker:local
+          imagePullPolicy: IfNotPresent
+          envFrom: [{configMapRef: {name: eval-services}}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: eval-worker}
+            - {name: WORKER_METRICS_ADDR, value: ":8090"}
+          ports: [{name: http, containerPort: 8090}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 200m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}

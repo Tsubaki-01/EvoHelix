@@ -22,6 +22,20 @@ def call(r, set_id, case, tool, mode="replay", drift=0, occurrence=0):
     return r.api("demo-tools" if mode == "direct" else "replay-proxy", "/tools/"+tool, args, headers=headers)
 
 
+def check_write_intent(r, set_id, case_id):
+    writes_before = r.api("demo-tools", "/counts")["write"]
+    execution = r.id+"-mock-write"
+    write_args = {"id": "unrecorded-write"}
+    r.api("replay-proxy", "/tools/write", write_args, headers={
+        "X-Replay-Mode": "replay", "X-Recording-Set": set_id, "X-Case-ID": case_id, "X-Execution-ID": execution})
+    intents = r.api("replay-proxy", f"/v2/executions/{execution}/writes")
+    live_writes = r.api("demo-tools", "/counts")["write"]-writes_before
+    r.check("unrecorded_write_mocked", live_writes == 0, delta=live_writes)
+    r.check("write_intent_recorded", len(intents) == 1 and intents[0]["tool"] == "write" and
+            intents[0]["args"] == write_args and intents[0]["source"] == "mock_write" and live_writes == 0,
+            intents=intents, live_writes=live_writes)
+
+
 def run(r):
     count = 20 if r.args.quick else 2000
     ids = [f"case-{i:06d}" for i in range(count)]
@@ -71,10 +85,7 @@ def run(r):
     r.report["drift"] = {"strict_hash_hit_rate": strict_hits/(count*3), "strict_hash_reason": "raw argument equality before volatile-field normalization",
                          "normalized_hit_rate": sum(tiers[x] for x in ("L1", "L2_biz", "L2_sim"))/(count*3), "tiers": tiers}
     r.check("drift_recovered", sum(tiers[x] for x in ("L1", "L2_biz", "L2_sim")) == count*3)
-    writes_before = r.api("demo-tools", "/counts")["write"]
-    r.api("replay-proxy", "/tools/write", {"id": "unrecorded-write"}, headers={
-        "X-Replay-Mode": "replay", "X-Recording-Set": set_id, "X-Case-ID": ids[0]})
-    r.check("unrecorded_write_mocked", r.api("demo-tools", "/counts")["write"] == writes_before)
+    check_write_intent(r, set_id, ids[0])
     # Same business identity, two distinct exact families: a third query must use live read.
     ambiguous = r.id+"-ambiguous"
     for query in ("alpha", "beta"):

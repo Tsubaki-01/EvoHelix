@@ -1,9 +1,12 @@
 import contextlib
+import datetime
 import json
 import os
 from pathlib import Path
 import time
 from .common import ROOT, SERVICES, cases, histogram_percentile, metric, parse_metrics, percentiles, sql
+
+K8S = ROOT/"deploy/k8s/base"
 
 
 def run(r):
@@ -39,7 +42,7 @@ def run(r):
     r.meta["k3s_version"] = k("version", "-o", "json")
     def apply(document):
         k("apply", "-f", "-", input=json.dumps(document))
-    k("apply", "-f", ROOT/"deploy/k8s/namespaces.yaml")
+    k("apply", "-f", K8S/"namespaces.yaml")
     for name, port in {"postgres": 5432, "redis": 6379, "kafka": 9092, "etcd": 2379,
                        "minio": 9000, "replay-proxy": 8084}.items():
         container = r.compose("ps", "-q", name).strip()
@@ -49,8 +52,7 @@ def run(r):
         apply({"apiVersion": "v1", "kind": "Endpoints", "metadata": metadata,
                "subsets": [{"addresses": [{"ip": address}], "ports": [{"port": port}]}]})
     for file in ("access.yaml", "sandbox-policy.yaml", "evaluation.yaml"):
-        k("apply", "-f", ROOT/"deploy/k8s"/file)
-    k("set", "env", "deployment/eval-worker", "-n", "evohelix", "WORKER_METRICS_ADDR=:8090")
+        k("apply", "-f", K8S/file)
     r.compose("stop", "worker", "scheduler", "scheduler-peer")
     previous_port = SERVICES["scheduler"]
     try:
@@ -84,7 +86,7 @@ def sandbox_trials(r, k, forward):
         forward(mode)
         if mode == "warm":
             def warm_ready():
-                pods = json.loads(k("get", "pods", "-n", "evohelix-sandboxes", "-l", "app=evohelix-sandbox", "-o", "json"))["items"]
+                pods = json.loads(k("get", "pods", "-n", "evohelix-sandboxes", "-l", "app=evohelix-sandbox,evohelix.io/profile=python", "-o", "json"))["items"]
                 return sum(any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", [])) for p in pods) >= 4
             r.wait(warm_ready, "four ready warm pods", timeout=120)
         code = {"files": {}, "command": ["python", "-c", "print('ok')"], "timeout_seconds": 20}
@@ -161,6 +163,13 @@ print(json.dumps(dict(uid=os.getuid(),rootfs='read-only',postgres_egress='blocke
     r.check("orphan_cleanup", True, seconds=time.monotonic()-injected["monotonic"])
 
 
+def wait_request(task_id):
+    return {"lane": "eval", "request_id": task_id+"/1/0", "provider": "mock", "model_id": "gpt4o",
+            "metadata": {"task_id": task_id, "attempt_id": "1", "step": "0", "kind": "agent"},
+            "input": {"model": "gpt4o", "messages": [{"role": "user", "content": "x"}]},
+            "deadline": (datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=5)).isoformat()}
+
+
 def keda_trials(r, k, apply):
     crds = json.loads(k("get", "crd", "-o", "json"))["items"]
     installed = any(x["metadata"]["name"] == "scaledobjects.keda.sh" for x in crds)
@@ -174,7 +183,7 @@ def keda_trials(r, k, apply):
         raise RuntimeError("KEDA installed but operator pods not Running; inspect raw.json for image-pull conditions")
     apply({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "kafka", "namespace": "keda"},
            "spec": {"type": "ExternalName", "externalName": "kafka.evohelix.svc.cluster.local"}})
-    k("apply", "-f", ROOT/"deploy/k8s/scaler.yaml")
+    k("apply", "-f", K8S/"scaler.yaml")
     def replicas():
         return json.loads(k("get", "deployment/eval-worker", "-n", "evohelix", "-o", "json"))["spec"]["replicas"]
     for trigger in ("postgresql", "kafka"):
@@ -183,7 +192,7 @@ def keda_trials(r, k, apply):
         original = scaled["spec"]["triggers"]
         selected = [x for x in original if x["type"] == trigger]
         if not selected:
-            k("apply", "-f", ROOT/"deploy/k8s/scaler.yaml")
+            k("apply", "-f", K8S/"scaler.yaml")
             scaled = json.loads(k("get", "scaledobject/eval-workers", "-n", "evohelix", "-o", "json"))
             selected = [x for x in scaled["spec"]["triggers"] if x["type"] == trigger]
         k("patch", "scaledobject/eval-workers", "-n", "evohelix", "--type=merge", "-p", json.dumps({"spec": {"triggers": selected}}))
@@ -195,11 +204,7 @@ def keda_trials(r, k, apply):
             r.wait(lambda: r.pg_rows(f"SELECT task_id FROM eval_tasks WHERE job_id={sql(job_id)}"), "job expansion")
             rows = r.pg_rows(f"SELECT task_id,case_id FROM eval_tasks WHERE job_id={sql(job_id)}")
             for row in rows:
-                import datetime
-                request = {"lane": "eval", "request_id": row["task_id"]+"/1/0", "task_id": row["task_id"],
-                    "provider": "mock", "model_id": "gpt4o", "kind": "agent", "attempt_id": 1, "current_step": 0,
-                    "input": {"model": "gpt4o", "messages": [{"role": "user", "content": "x"}]},
-                    "deadline": (datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=5)).isoformat()}
+                request = wait_request(row["task_id"])
                 r.pg(f"UPDATE eval_tasks SET status='WAITING_LLM',attempt_id=1,wait_id={sql(request['request_id'])},wait_request={sql(json.dumps(request))}::jsonb,wait_deadline=now()+interval '5 minutes',lease_expire_at=now()+interval '5 minutes',published=false WHERE task_id={sql(row['task_id'])};")
         start = r.event("keda_inject", trigger=trigger)
         r.wait(lambda: replicas()>0, "KEDA "+trigger+" wake-up", timeout=120)
@@ -210,4 +215,4 @@ def keda_trials(r, k, apply):
         r.report["keda"][trigger] = {"wake_seconds": wake["monotonic"]-start["monotonic"],
                                       "cycle_seconds": down["monotonic"]-start["monotonic"]}
         r.check("keda-"+trigger, len(job["results"]) == 8 and all(not x["execution_error"] for x in job["results"]))
-    k("apply", "-f", ROOT/"deploy/k8s/scaler.yaml")
+    k("apply", "-f", K8S/"scaler.yaml")

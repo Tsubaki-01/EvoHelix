@@ -4,10 +4,12 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"sync/atomic"
 	"time"
 
@@ -29,17 +31,21 @@ import (
 )
 
 const (
-	labelSelector = "app=evohelix-sandbox"
-	leaseTaskKey  = "evohelix.io/task"
-	leaseUntilKey = "evohelix.io/lease-until"
+	labelSelector  = "app=evohelix-sandbox"
+	profileLabel   = "evohelix.io/profile"
+	defaultProfile = "python"
+	leaseTaskKey   = "evohelix.io/task"
+	leaseUntilKey  = "evohelix.io/lease-until"
 )
 
 // Config holds explicit K8s sandbox pool settings.
 type Config struct {
-	Namespace string
-	Image     string
-	Mode      string // "warm" or "cold"
-	Capacity  int
+	Namespace        string
+	Image            string
+	Mode             string // "warm" or "cold"
+	Capacity         int
+	RuntimeClassName string
+	Profiles         map[string]string
 }
 
 func ConfigFromEnv() (Config, error) {
@@ -51,12 +57,40 @@ func ConfigFromEnv() (Config, error) {
 	if mode != "warm" && mode != "cold" {
 		return Config{}, errors.New("SANDBOX_MODE must be warm or cold")
 	}
-	return Config{
-		Namespace: platform.Env("SANDBOX_NAMESPACE", "evohelix-sandboxes"),
-		Image:     platform.Env("SANDBOX_IMAGE", "evohelix/sandbox:local"),
-		Mode:      mode,
-		Capacity:  capacity,
-	}, nil
+	cfg := Config{
+		Namespace:        platform.Env("SANDBOX_NAMESPACE", "evohelix-sandboxes"),
+		Image:            platform.Env("SANDBOX_IMAGE", "evohelix/sandbox:local"),
+		Mode:             mode,
+		Capacity:         capacity,
+		RuntimeClassName: platform.Env("SANDBOX_RUNTIME_CLASS", ""),
+	}
+	if raw := platform.Env("SANDBOX_PROFILES", ""); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &cfg.Profiles); err != nil {
+			return Config{}, fmt.Errorf("SANDBOX_PROFILES: %w", err)
+		}
+	}
+	cfg.ensureDefaultProfile()
+	return cfg, nil
+}
+
+func (cfg *Config) ensureDefaultProfile() {
+	if _, ok := cfg.Profiles[defaultProfile]; ok {
+		return
+	}
+	profiles := map[string]string{defaultProfile: cfg.Image}
+	maps.Copy(profiles, cfg.Profiles)
+	cfg.Profiles = profiles
+}
+
+func (cfg Config) resolveProfile(profile string) (string, string, error) {
+	if profile == "" {
+		profile = defaultProfile
+	}
+	image, ok := cfg.Profiles[profile]
+	if !ok {
+		return "", "", fmt.Errorf("unknown sandbox profile %q", profile)
+	}
+	return profile, image, nil
 }
 
 // Pool coordinates single-use isolated sandbox Pods via a local Informer cache.
@@ -97,6 +131,7 @@ func Open(cfg Config) (*Pool, error) {
 
 // NewPool creates a Pool from an explicit Kubernetes client (real or fake).
 func NewPool(clientset kubernetes.Interface, restCfg *rest.Config, restAPI rest.Interface, cfg Config) *Pool {
+	cfg.ensureDefaultProfile()
 	if cfg.Mode == "" {
 		cfg.Mode = "warm"
 	}
@@ -161,16 +196,20 @@ func (p *Pool) listPods(ctx context.Context) ([]*v1.Pod, error) {
 	return out, nil
 }
 
-func (p *Pool) buildPodSpec() *v1.Pod {
+func (p *Pool) buildPodSpec(profile string) (*v1.Pod, error) {
+	profile, image, err := p.cfg.resolveProfile(profile)
+	if err != nil {
+		return nil, err
+	}
 	falseVal := false
 	trueVal := true
 	uid := int64(1000)
 	tmpLimit := resource.MustParse("64Mi")
 
-	return &v1.Pod{
+	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: "eval-",
-			Labels:       map[string]string{"app": "evohelix-sandbox"},
+			Labels:       map[string]string{"app": "evohelix-sandbox", profileLabel: profile},
 		},
 		Spec: v1.PodSpec{
 			RestartPolicy:                v1.RestartPolicyNever,
@@ -191,7 +230,7 @@ func (p *Pool) buildPodSpec() *v1.Pod {
 			}},
 			Containers: []v1.Container{{
 				Name:            "sandbox",
-				Image:           p.cfg.Image,
+				Image:           image,
 				ImagePullPolicy: v1.PullIfNotPresent,
 				VolumeMounts:    []v1.VolumeMount{{Name: "tmp", MountPath: "/tmp"}},
 				SecurityContext: &v1.SecurityContext{
@@ -202,6 +241,10 @@ func (p *Pool) buildPodSpec() *v1.Pod {
 			}},
 		},
 	}
+	if rc := p.cfg.RuntimeClassName; rc != "" {
+		pod.Spec.RuntimeClassName = &rc
+	}
+	return pod, nil
 }
 
 func isPodReady(pod *v1.Pod) bool {
@@ -233,6 +276,7 @@ func (p *Pool) Reconcile(ctx context.Context) error {
 	}
 
 	var ready, starting, leased, deleting int
+	idle := make(map[string]int, len(p.cfg.Profiles))
 	now := time.Now()
 	for _, pod := range pods {
 		switch {
@@ -254,19 +298,28 @@ func (p *Pool) Reconcile(ctx context.Context) error {
 			}
 			deleting++
 			slog.Info("sandbox.lease_expired", "pod_uid", pod.UID, "task_id", pod.Annotations[leaseTaskKey])
-		case isPodReady(pod):
-			ready++
 		default:
-			starting++
+			idle[pod.Labels[profileLabel]]++
+			if isPodReady(pod) {
+				ready++
+			} else {
+				starting++
+			}
 		}
 	}
 
 	if p.cfg.Mode != "cold" {
-		for ready+starting < p.cfg.Capacity {
-			if _, err := p.pods.Create(ctx, p.buildPodSpec(), metav1.CreateOptions{}); err != nil {
-				return err
+		for profile := range p.cfg.Profiles {
+			for range p.cfg.Capacity - idle[profile] {
+				pod, err := p.buildPodSpec(profile)
+				if err != nil {
+					return err
+				}
+				if _, err := p.pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+					return err
+				}
+				starting++
 			}
-			starting++
 		}
 	}
 
@@ -306,6 +359,10 @@ func annotateLease(pod *v1.Pod, spec protocol.SandboxExecSpec, until time.Time) 
 
 // acquireWarmPod claims one ready pod via resourceVersion optimistic-concurrency CAS.
 func (p *Pool) acquireWarmPod(ctx context.Context, spec protocol.SandboxExecSpec, until time.Time) (*v1.Pod, bool, int, error) {
+	profile, _, err := p.cfg.resolveProfile(spec.Profile)
+	if err != nil {
+		return nil, false, 0, err
+	}
 	waited := false
 	conflicts := 0
 	for {
@@ -313,11 +370,19 @@ func (p *Pool) acquireWarmPod(ctx context.Context, spec protocol.SandboxExecSpec
 		if err != nil {
 			return nil, waited, conflicts, err
 		}
+		eligible := make([]*v1.Pod, 0, len(pods))
 		for _, cached := range pods {
-			if cached.DeletionTimestamp != nil || cached.Annotations[leaseTaskKey] != "" || !isPodReady(cached) {
+			if cached.Labels[profileLabel] != profile || cached.DeletionTimestamp != nil || cached.Annotations[leaseTaskKey] != "" || !isPodReady(cached) {
 				continue
 			}
-			candidate := cached.DeepCopy()
+			eligible = append(eligible, cached)
+		}
+		start := 0
+		if len(eligible) > 1 {
+			start = rand.IntN(len(eligible))
+		}
+		for i := range eligible {
+			candidate := eligible[(start+i)%len(eligible)].DeepCopy()
 			annotateLease(candidate, spec, until)
 			won, err := p.pods.Update(ctx, candidate, metav1.UpdateOptions{})
 			if apierrors.IsConflict(err) {
