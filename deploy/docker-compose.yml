@@ -126,10 +126,12 @@ services:
         mc mb --ignore-existing local/evohelix
 
   mock-llm:
+    image: evohelix/testbed:local
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-      args: {COMMAND: mock-llm}
+      args: {COMMAND: testbed}
+    command: ["mock-llm"]
     ports: ["18080:8080"]
     env_file: ./model-quotas.env
     environment:

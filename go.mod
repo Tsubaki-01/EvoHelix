@@ -3,7 +3,6 @@ module github.com/Tsubaki-01/EvoHelix
 go 1.23.8
 
 require (
-	github.com/Workiva/go-datastructures v1.1.8
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.4
 	github.com/minio/minio-go/v7 v7.0.88

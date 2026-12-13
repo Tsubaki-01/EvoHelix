@@ -1,4 +1,4 @@
-package gateway
+package demotools
 
 import (
 	"net/http"
@@ -15,8 +15,8 @@ type demoToolBackend struct {
 	polls  map[string]int
 }
 
-// ToolsHandler provides a countable HTTP tool backend (read/write/poll) for local demos and benchmarks.
-func ToolsHandler() http.Handler {
+// Handler provides a countable HTTP tool backend (read/write/poll) for local demos and benchmarks.
+func Handler() http.Handler {
 	backend := &demoToolBackend{
 		counts: make(map[string]int),
 		polls:  make(map[string]int),

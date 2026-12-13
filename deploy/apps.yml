@@ -23,11 +23,12 @@ x-dependencies: &dependencies
 
 services:
   demo-tools:
-    image: evohelix/demo-tools:local
+    image: evohelix/testbed:local
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-      args: {COMMAND: demo-tools}
+      args: {COMMAND: testbed}
+    command: ["demo-tools"]
     restart: on-failure
     depends_on: *dependencies
     environment:

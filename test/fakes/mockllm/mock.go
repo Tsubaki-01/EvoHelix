@@ -1,4 +1,4 @@
-package model
+package mockllm
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -29,14 +30,14 @@ type modelBucket struct {
 // Mock is an OpenAI-compatible controllable LLM server using a dual RPM/TPM
 // token bucket matching the Redis Lua admission limiter.
 type Mock struct {
-	limits      map[string]Limits
+	limits      map[string]model.Limits
 	now         func() time.Time
 	mu          sync.Mutex
 	buckets     map[string]*modelBucket
 	LogMessages bool
 }
 
-func NewMock(limits map[string]Limits) *Mock {
+func New(limits map[string]model.Limits) *Mock {
 	now := time.Now()
 	buckets := make(map[string]*modelBucket, len(limits))
 	for name, lim := range limits {
@@ -126,7 +127,7 @@ func writeMockError(w http.ResponseWriter, status int, code, msg string) {
 	})
 }
 
-func mockAnswer(messages []Message) string {
+func mockAnswer(messages []model.Message) string {
 	last := messages[len(messages)-1].Content
 	if messages[0].Role == "system" && strings.HasPrefix(messages[0].Content, "EVOHELIX_JUDGE:") {
 		var pair struct{ Answer, Expected string }
@@ -161,8 +162,8 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 }
 
 func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
-	var req Request
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) == 0 || req.MaxTokens < 0 || req.MaxTokens > MaxOutputTokens {
+	var req model.Request
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) == 0 || req.MaxTokens < 0 || req.MaxTokens > model.MaxOutputTokens {
 		writeMockError(w, http.StatusBadRequest, "invalid_request", "supply messages and max_tokens in range 1..4096 (default 64)")
 		return
 	}
@@ -171,7 +172,11 @@ func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
 		writeMockError(w, http.StatusNotFound, "model_not_found", req.Model)
 		return
 	}
-	retrySec, seq := m.reserve(req.Model, ReserveTokens(req))
+	if req.MaxTokens == 0 {
+		req.MaxTokens = model.DefaultMaxTokens
+	}
+	cost := model.ReserveTokens(req)
+	retrySec, seq := m.reserve(req.Model, cost)
 	if retrySec > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
 		writeMockError(w, http.StatusTooManyRequests, "rate_limit", "model RPM or TPM exhausted")
@@ -182,15 +187,15 @@ func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	answer := []rune(mockAnswer(req.Messages))
-	charLimit := 4 * maxOutput(req.MaxTokens)
+	charLimit := 4 * req.MaxTokens
 	finishReason := "stop"
 	if len(answer) > charLimit {
 		answer = answer[:charLimit]
 		finishReason = "length"
 	}
-	promptTok := promptTokens(req.Messages)
+	promptTok := cost - req.MaxTokens
 	compTok := (len(answer) + 3) / 4
-	usage := Usage{PromptTokens: promptTok, CompletionTokens: compTok, TotalTokens: promptTok + compTok}
+	usage := model.Usage{PromptTokens: promptTok, CompletionTokens: compTok, TotalTokens: promptTok + compTok}
 	compID := fmt.Sprintf("chatcmpl-%s-%d", req.Model, seq)
 	width := max(1, (len(answer)+2)/3)
 
@@ -207,7 +212,7 @@ func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		msg := Message{Role: "assistant", Content: string(answer)}
+		msg := model.Message{Role: "assistant", Content: string(answer)}
 		if err := json.NewEncoder(w).Encode(map[string]any{
 			"id":      compID,
 			"object":  "chat.completion",
@@ -232,7 +237,7 @@ func (m *Mock) writeStream(
 	answer []rune,
 	width int,
 	finishReason string,
-	usage Usage,
+	usage model.Usage,
 	chunkDelay time.Duration,
 ) bool {
 	w.Header().Set("Content-Type", "text/event-stream")

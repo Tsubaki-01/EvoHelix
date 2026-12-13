@@ -1,0 +1,79 @@
+package mockllm
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/model"
+)
+
+func chat(h http.Handler, body string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+	return w
+}
+
+func TestChatCompletions(t *testing.T) {
+	h := New(map[string]model.Limits{"test": {RPM: 60, TPM: 6000}}).Handler()
+	for _, tc := range []struct{ system, input, want string }{
+		{"", "hello", "hello"},
+		{"EVOHELIX_JUDGE: match", `{"answer":"green tea","expected":"tea"}`, `{"score":1}`},
+		{"EVOHELIX_JUDGE: match", `{"answer":"coffee","expected":"tea"}`, `{"score":0}`},
+		{"EVOHELIX_EVOLVE: revise", "example", "Improved system prompt: handle tool errors gracefully and verify order state before replying."},
+	} {
+		req := model.Request{Model: "test", Messages: []model.Message{
+			{Role: "system", Content: tc.system},
+			{Role: "user", Content: tc.input},
+		}}
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := chat(h, string(body))
+		var got struct {
+			Choices []struct{ Message model.Message }
+			Usage   model.Usage
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got.Choices) != 1 {
+			t.Fatalf("chat: %d %s", w.Code, w.Body)
+		}
+		if got.Choices[0].Message != (model.Message{Role: "assistant", Content: tc.want}) ||
+			got.Usage.PromptTokens != model.ReserveTokens(req)-model.DefaultMaxTokens {
+			t.Fatalf("input %q: %s", tc.input, w.Body)
+		}
+	}
+}
+
+func TestChatStream(t *testing.T) {
+	h := New(map[string]model.Limits{"test": {RPM: 60, TPM: 6000}}).Handler()
+	w := chat(h, `{"model":"test","messages":[{"role":"user","content":"abcdef"}],"stream":true}`)
+	frames := strings.Split(strings.TrimSpace(w.Body.String()), "\n\n")
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" || len(frames) != 5 {
+		t.Fatalf("stream: %d %s", w.Code, w.Body)
+	}
+	for i, want := range []string{"ab", "cd", "ef"} {
+		if !strings.HasPrefix(frames[i], "data: ") || !strings.Contains(frames[i], `"content":"`+want+`"`) {
+			t.Fatalf("chunk %d: %s", i, frames[i])
+		}
+	}
+	if !strings.Contains(frames[3], `"finish_reason":"stop"`) || !strings.Contains(frames[3], `"total_tokens":5`) || frames[4] != "data: [DONE]" {
+		t.Fatalf("stream ending: %v", frames[3:])
+	}
+}
+
+func TestChatRateLimit(t *testing.T) {
+	const body = `{"model":"test","messages":[{"role":"user","content":"hello"}],"max_tokens":1}`
+	for _, limits := range []model.Limits{{RPM: 1, TPM: 6000}, {RPM: 60, TPM: 4}} {
+		h := New(map[string]model.Limits{"test": limits}).Handler()
+		if w := chat(h, body); w.Code != http.StatusOK {
+			t.Fatalf("first call: %d %s", w.Code, w.Body)
+		}
+		w := chat(h, body)
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), `"code":"rate_limit"`) {
+			t.Fatalf("limits %+v: %d %s", limits, w.Code, w.Body)
+		}
+	}
+}

@@ -38,8 +38,9 @@ go.work.sum
 __pycache__/
 *.py[cod]
 
-# Private local planning notes
+# Private local planning notes and agent scratch instructions
 .secrets/
+AGENTS.md
 
 # Benchmark compiled binaries and raw run artifacts (keep REPORT.md tracked)
 bench/.bin/
