@@ -16,7 +16,7 @@ This reference documents every HTTP endpoint exposed by EvoHelix services, verif
 | `model-consumer` | `8087` | `8087` | `28087` |
 | `release-controller` | `8088` | `8088` | `28088` |
 | `inference-proxy` | `8089` | `8089` | `28089` |
-| `mock-optimizer` (`testbed`) | `8091` | `8091` | `28091` |
+| `mock-optimizer` (`testbed` standalone) | `8091` | `8091` *(standalone CLI)* | `8091` *(standalone CLI)* |
 | `mock-llm` (`testbed`) | `8080` | `18080` | `18080` |
 
 All HTTP servers are wrapped with OpenTelemetry (`otelhttp`), accept/propagate W3C `traceparent` headers, enforce default `4 MiB` JSON body limits (`413 Request Entity Too Large`; `32 MiB` on bulk `PUT /datasets/{version}`), and expose built-in Kubernetes probes:
@@ -307,7 +307,7 @@ Exposes `evohelix_release_active_gateways` and `evohelix_canary_ratio{release,st
 
 ## 5. Benchmark Service (`cmd/benchmark-service` — `:8086`)
 
-Pure benchmark, diagnostics, HITL triage, experiment audit, online semantic evaluator, and `RSIOptimizer` SPI trigger service. Compile-time AST checks forbid PostgreSQL (`pgx`) and `etcd` access.
+Pure benchmark, diagnostics, HITL triage, experiment audit, online semantic evaluator, and `RSIOptimizer` SPI trigger service (see [Double-SPI Integration Reference](./spi.md) for the full webhook payload and callback contract). Compile-time AST checks forbid PostgreSQL (`pgx`) and `etcd` access.
 
 ### `POST /v2/benchmark/mine`
 
@@ -351,7 +351,7 @@ Unified fake runner backed by `test/fakes/{mockllm,demotools,mockagent,mockoptim
 
 - **`POST /v1/chat/completions`**: OpenAI-compatible chat completions endpoint (both JSON and `stream: true` 3-chunk SSE) guarded by an in-memory continuous dual RPM/TPM token bucket. Special system prompt prefixes:
   - `EVOHELIX_JUDGE:` returns `{"score":1}` when `answer` contains `expected`, else `{"score":0}`.
-  - `EVOHELIX_EVOLVE:` returns a deterministic improved system prompt for `llm_diff` testing.
+  - `EVOHELIX_EVOLVE:` returns a deterministic improved system prompt for prompt-rewrite / optimizer tests.
   - Status codes: `200 OK`, `400 Bad Request` (`max_tokens` outside `0..4096` or empty messages), `404 Not Found` (unregistered model), `429 Too Many Requests` (with `Retry-After` header).
 - **`GET /metrics`**: Exposes `evohelix_mock_requests_total`, `evohelix_mock_429_total`, `evohelix_mock_completed_total`, and `evohelix_mock_actual_tokens_total`.
 

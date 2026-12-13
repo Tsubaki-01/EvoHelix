@@ -44,10 +44,10 @@ python deploy/k8s/apply.py
 ```
 
 Run from the repository root while the Docker Compose middleware stack is active. It:
-1. Applies `deploy/k8s/namespaces.yaml`.
-2. Inspects container IPs on Docker network `evohelix_default` for `postgres:5432`, `kafka:9092`, `etcd:2379`, `minio:9000`, `redis:6379`, and `replay-proxy:8084` and creates matching `Service` + `Endpoints` in namespace `evohelix`.
+1. Applies `deploy/k8s/base/namespaces.yaml`.
+2. Inspects container IPs on Docker network `evohelix_default` for `postgres:5432`, `kafka:9092`, `etcd:2379`, `minio:9000`, `redis:6379`, `clickhouse:8123`, `prometheus:9090`, `mock-llm:8080`, `mock-agent:8082`, and `demo-tools:8083` and creates matching `Service` + `Endpoints` in namespace `evohelix`.
 3. Creates `Service/kafka` (`ExternalName`) in namespace `keda` so the KEDA operator resolves Kafka's advertised broker name `kafka`.
-4. Applies `access.yaml`, `sandbox-policy.yaml`, `evaluation.yaml`, and `scaler.yaml`.
+4. Applies the full 39-resource root Kustomization (`kubectl apply -k deploy/k8s`).
 
 ---
 
@@ -85,7 +85,7 @@ Exit code is `0` only if every executed suite reports `passed == true` (all chec
 | `m4` | `m4_inference` | Per-model physical isolation under 90% throttling, Redis Lua dual buckets (0% 429), 9:1 fairness, 100% idle borrowing, 4-quadrant wait |
 | `m5` | `m5_scheduler_chaos` | Scheduler `kill -9` leader failover, worker `kill -9` reclaim, 35s stuck step + Fencing CAS, Transactional Outbox crash gap, `SIGTERM` drain |
 | `m6` | `m6_k3s_sandbox` | K3s warm vs cold pod pool, UID/rootfs/egress/OOM hardening, orphan pod TTL reap, KEDA PG + Kafka dual-trigger `0→N→0` |
-| `m7` | `m7_canary_gate` | Paired 4-metric offline gate & token ROI, session stickiness, `manual_at`/`min_samples`, fast/slow auto-rollback, 2s false-trip spike, etcd pause & `ErrCompacted` |
+| `m7` | `m7_canary_gate` | Paired offline gate & token ROI, session stickiness, `manual_at`/`min_samples`, fast/slow auto-rollback, 2s false-trip spike, etcd pause & `ErrCompacted` |
 | `m8` | `m8_otel_trace` | End-to-end W3C `trace_id` linkage across Gateway → ClickHouse → MinIO → Replay → Eval Job → Canary, Prometheus & Grafana health |
 
 ---

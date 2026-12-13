@@ -1,6 +1,6 @@
 # Kubernetes & KEDA Installation Guide
 
-This guide explains how to deploy EvoHelix on **K3s** or any standard Kubernetes `1.30+` cluster with **KEDA `v2.16+`** using the full-stack Kustomize bundle under `deploy/k8s/` (35 resources: all core services, 2-replica HA `scheduler` & `release-controller`, KEDA `0→8→0` `eval-worker`, hardened `evohelix-sandboxes`, PDBs, HPAs, and an optional `gvisor` overlay).
+This guide explains how to deploy EvoHelix on **K3s** or any standard Kubernetes `1.30+` cluster with **KEDA `v2.16+`** using the full-stack Kustomize bundle under `deploy/k8s/` (39 resources: 9 Deployments including 2-replica HA `scheduler` & `release-controller`, KEDA `0→8→0` `eval-worker`, hardened `evohelix-sandboxes`, 7 PDBs, 3 HPAs, and an optional `gvisor` overlay).
 
 ---
 
@@ -10,15 +10,15 @@ The Kustomize layout under `deploy/k8s/` establishes strict namespace, RBAC, net
 
 | File | Resource(s) | Purpose |
 | :--- | :--- | :--- |
-| `deploy/k8s/kustomization.yaml` | Root Kustomization | Entrypoint rendering `deploy/k8s/base` (35 Kubernetes resources) |
+| `deploy/k8s/kustomization.yaml` | Root Kustomization | Entrypoint rendering `deploy/k8s/base` (39 Kubernetes resources) |
 | `deploy/k8s/base/namespaces.yaml` | `Namespace/evohelix`, `Namespace/evohelix-sandboxes` | Separates control/worker workloads from untrusted code-execution pods |
 | `deploy/k8s/base/access.yaml` | `ServiceAccount`, `Role`, `RoleBinding` | Least-privilege RBAC: `scheduler` (`warm-pool`: `get/list/watch/create/delete` pods), `worker` (`sandbox-lease`: adds `update` + `pods/exec`) |
 | `deploy/k8s/base/sandbox-policy.yaml` | `NetworkPolicy/sandbox-egress`, `LimitRange/sandbox-resources` | Blocks **all** pod egress (`egress: []`) and enforces container limits (`50m/32Mi` request, `500m/128Mi` limit) in `evohelix-sandboxes` |
-| `deploy/k8s/base/evaluation.yaml` | `ConfigMap/eval-services`, `Deployment/scheduler` (`replicas: 2` + anti-affinity + PDB), `Service/scheduler`, `Deployment/eval-worker` (`terminationGracePeriodSeconds: 120`, zero shell `preStop`) | HA etcd-elected evaluation scheduler and distroless-compatible KEDA workers with `/healthz` + `/readyz` probes and `resources` |
-| `deploy/k8s/base/services.yaml` | Deployments, Services, PDBs, HPAs | Production workloads for `gateway` (HPA `2..10`, Downward API `GATEWAY_ID`), `replay-proxy` (HPA `2..6`), `model-consumer`, `release-controller` (`replicas: 2` + anti-affinity), `evolution-worker`, and `trace-ingester` |
+| `deploy/k8s/base/evaluation.yaml` | `ConfigMap/eval-services`, `Deployment/scheduler` (`replicas: 2` + anti-affinity + PDB), `Service/scheduler`, `Deployment/eval-worker` (`terminationGracePeriodSeconds: 120`, `WORKER_DRAIN_TIMEOUT=90s`, zero shell `preStop`) | HA etcd-elected evaluation scheduler and distroless-compatible KEDA workers with `/healthz` + `/readyz` probes and `resources` |
+| `deploy/k8s/base/services.yaml` | 7 Deployments, 7 Services, 6 PDBs, 3 HPAs | Production workloads for `gateway` (HPA `2..10`, Downward API `GATEWAY_ID`), `replay-proxy` (HPA `2..6`), `inference-proxy` (HPA `2..6`), `model-consumer`, `release-controller` (`replicas: 2` + anti-affinity), `benchmark-service`, and `trace-ingester` |
 | `deploy/k8s/base/scaler.yaml` | `ScaledObject/eval-workers` | KEDA `0 → 8 → 0` autoscaling triggered by PostgreSQL (`PENDING`/`RUNNING` count) AND Kafka (`llm.reply.events` partitions `2,3` lag) |
 | `deploy/k8s/overlays/gvisor/` | Kustomize overlay | Patches `ConfigMap/eval-services` to set `SANDBOX_RUNTIME_CLASS: gvisor` for kernel-level sandbox isolation |
-| `deploy/k8s/apply.py` | Python helper | Binds running Compose middleware IPs into `evohelix` Service/Endpoints and applies `deploy/k8s/base/` manifests |
+| `deploy/k8s/apply.py` | Python helper | Binds running Compose middleware & testbed IPs into `evohelix` Service/Endpoints and applies `kubectl apply -k deploy/k8s` |
 
 ---
 
@@ -41,12 +41,13 @@ kubectl -n keda rollout status deploy/keda-metrics-apiserver
 
 ## Step 1: Build & Load Images
 
-Build the Go evaluation images (`scheduler`, `worker`) and the Python code sandbox image (`evohelix/sandbox:local`):
+Build all Go service images (`gateway`, `inference-proxy`, `replay-proxy`, `scheduler`, `worker`, `model-consumer`, `release-controller`, `benchmark-service`, `trace-ingester`) and the Python code sandbox image (`evohelix/sandbox:local`):
 
 ```bash
-# Build scheduler & worker images
-docker build -f deploy/Dockerfile --build-arg COMMAND=scheduler -t evohelix/scheduler:local .
-docker build -f deploy/Dockerfile --build-arg COMMAND=worker    -t evohelix/worker:local .
+# Build all 9 runtime Go distroless service images
+for svc in gateway inference-proxy replay-proxy scheduler worker model-consumer release-controller benchmark-service trace-ingester; do
+  docker build -f deploy/Dockerfile --build-arg COMMAND="$svc" -t "evohelix/$svc:local" .
+done
 
 # Build hardened non-root Python 3.12 sandbox image (UID 1000)
 docker build -t evohelix/sandbox:local deploy/k8s/sandbox
@@ -54,14 +55,16 @@ docker build -t evohelix/sandbox:local deploy/k8s/sandbox
 
 ### Importing Local Images into K3s / k3d
 
-Because `deploy/k8s/evaluation.yaml` and `internal/sandbox/pool.go` set `ImagePullPolicy: IfNotPresent`, import local images into your cluster's containerd runtime (or push them to a private registry and update `image:` / `SANDBOX_IMAGE`):
+Because `deploy/k8s/base/evaluation.yaml`, `deploy/k8s/base/services.yaml`, and `internal/sandbox/pool.go` set `ImagePullPolicy: IfNotPresent`, import local images into your cluster's containerd runtime (or push them to a private registry and update `image:` / `SANDBOX_IMAGE`):
 
 ```bash
+IMAGES="evohelix/gateway:local evohelix/inference-proxy:local evohelix/replay-proxy:local evohelix/scheduler:local evohelix/worker:local evohelix/model-consumer:local evohelix/release-controller:local evohelix/benchmark-service:local evohelix/trace-ingester:local evohelix/sandbox:local"
+
 # If using k3d (replace <cluster-name> with your cluster name):
-k3d image import evohelix/scheduler:local evohelix/worker:local evohelix/sandbox:local -c <cluster-name>
+k3d image import $IMAGES -c <cluster-name>
 
 # If using native K3s on Linux:
-docker save evohelix/scheduler:local evohelix/worker:local evohelix/sandbox:local | sudo k3s ctr images import -
+docker save $IMAGES | sudo k3s ctr images import -
 ```
 
 ---
@@ -84,12 +87,12 @@ python deploy/k8s/apply.py
 
 For a full Kubernetes deployment backed by managed PostgreSQL, Kafka, Redis, etcd, and MinIO:
 
-1. Update `ConfigMap/eval-services` in `deploy/k8s/evaluation.yaml` (or replace sensitive fields with a Kubernetes `Secret`) with your cluster endpoints, credentials, and optional `MODELS_CONFIG`.
-2. Update `triggers[1].metadata.bootstrapServers` in `deploy/k8s/scaler.yaml` to match your Kafka bootstrap address.
+1. Update `ConfigMap/eval-services` in `deploy/k8s/base/evaluation.yaml` (or replace sensitive fields with a Kubernetes `Secret`) with your cluster endpoints, credentials, `TARGET_AGENT_URL`, `UPSTREAM_URL`, and optional `MODELS_CONFIG`.
+2. Update `triggers[1].metadata.bootstrapServers` in `deploy/k8s/base/scaler.yaml` to match your Kafka bootstrap address.
 3. Apply the Kustomize bundle directly (or the `gvisor` overlay when a gVisor `RuntimeClass` is installed):
 
 ```bash
-# Preview rendered manifests (35 resources)
+# Preview rendered manifests (39 resources)
 kubectl kustomize deploy/k8s
 
 # Apply full-stack base bundle
@@ -128,6 +131,6 @@ When idle, `eval-worker` sits at `0` replicas (`minReplicaCount: 0`). Submitting
 Before exposing EvoHelix to production workloads, review these operational controls:
 
 - **Secrets & TLS**: Replace plaintext credentials in `ConfigMap/eval-services` with Kubernetes `Secret` objects, enable TLS on PostgreSQL (`sslmode=require`), Kafka, etcd, Redis, and MinIO, and authenticate internal HTTP APIs via ingress / service mesh mTLS.
-- **Stronger Sandbox Runtime (Optional)**: `deploy/k8s/sandbox-policy.yaml` and `internal/sandbox/pool.go` enforce UID `1000`, read-only rootfs, dropped `ALL` Linux capabilities, `RuntimeDefault` seccomp, `64 MiB` `/tmp` `emptyDir`, `128 MiB / 500m` `LimitRange`, and zero egress. For multi-tenant untrusted code, pair this namespace with a microVM / kernel-isolated `RuntimeClass` (e.g., gVisor `runsc` or Kata Containers).
-- **Multi-Replica Scheduler HA**: Increase `Deployment/scheduler` to `replicas: 2` for sub-6s leader failover via etcd election.
-- **Graceful Worker Termination**: Keep `terminationGracePeriodSeconds >= 35` so `eval-worker` finishes its 20-second in-flight step drain and 4-second PG lease release cleanly during KEDA scale-down or rolling deploys.
+- **Stronger Sandbox Runtime (Optional)**: `deploy/k8s/base/sandbox-policy.yaml`, `deploy/k8s/sandbox/run.py`, and `internal/sandbox/pool.go` enforce UID `1000`, read-only rootfs, dropped `ALL` Linux capabilities, `RuntimeDefault` seccomp, `64 MiB` `/tmp` `emptyDir`, `128 MiB / 500m` `LimitRange`, zero egress, `ProtectedPaths` stripping, and read-only `overlay_files` (`0444`). For multi-tenant untrusted code, deploy `deploy/k8s/overlays/gvisor` (`SANDBOX_RUNTIME_CLASS: gvisor`) or Kata Containers.
+- **Multi-Replica Control-Plane HA**: Keep `Deployment/scheduler` and `Deployment/release-controller` at `replicas: 2` with pod anti-affinity and PDBs (`minAvailable: 1`) for sub-6s etcd leader failover.
+- **Graceful Worker Termination**: Keep `terminationGracePeriodSeconds: 120` aligned with `WORKER_DRAIN_TIMEOUT: "90s"` so `eval-worker` finishes draining in-flight `TargetAgent`/sandbox invocations and its 4-second PG lease release cleanly during KEDA scale-down or rolling deploys.

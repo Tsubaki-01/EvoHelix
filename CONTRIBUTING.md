@@ -13,18 +13,19 @@ Thank you for your interest in contributing to **EvoHelix**! This guide covers l
 
 ```text
 EvoHelix/
-├── cmd/           # 9 service entrypoints (gateway, replay-proxy, scheduler, worker, ...)
-├── internal/      # Core domain packages (collector, configcenter, engine, evolution, gateway, inference, model, platform, proxy, release, sandbox, scheduler, storage)
-├── deploy/        # Docker Compose stacks, SQL schemas, Prometheus/Grafana configs, K8s/KEDA manifests
+├── cmd/           # 10 service entrypoints (gateway, inference-proxy, replay-proxy, scheduler, worker, model-consumer, release-controller, benchmark-service, trace-ingester, testbed)
+├── internal/      # Layered domain packages (benchmark, bus, collector, configcenter, eval, gateway, inference, model, platform, protocol, proxy, release, runner, sandbox, storage, workflow) + arch_test.go
+├── test/          # Protocol test doubles (test/fakes/*) and Double-SPI E2E integration tests
+├── deploy/        # Docker Compose stacks, SQL schemas, Prometheus/Grafana configs, K8s/KEDA Kustomize manifests & sandbox runtime
 ├── bench/         # Go loadgen + Python M0-M8 benchmark & chaos verification harness
-└── docs/          # Diataxis-aligned documentation & ADRs
+└── docs/          # Diataxis-aligned documentation, SPI/API references & ADRs
 ```
 
 ## Development Workflow
 
 ### 1. Fork & Branch
 
-Create a topic branch from `main`:
+Create a topic branch from `master`:
 
 ```bash
 git checkout -b feat/short-description
@@ -36,8 +37,11 @@ git checkout -b feat/short-description
 Every PR must pass the full Go test suite before review:
 
 ```bash
-# Run all unit tests (add -race on Linux/macOS or CGO-enabled environments)
-go test ./...
+# Run all Go unit & Double-SPI integration tests (add -race on Linux/macOS or CGO-enabled environments)
+go test -count=1 ./...
+
+# Run sandbox tamper-guard Python unit tests
+python -m unittest discover -s deploy/k8s/sandbox -p "test_*.py" -v
 
 # Run core microbenchmarks (M0 targets)
 go test -run=^$ -bench=. -benchmem ./internal/collector ./internal/inference ./internal/proxy
@@ -51,7 +55,7 @@ Start the local Compose stack:
 # Linux / macOS
 docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 
-# Windows (avoids WinNAT reserved ports 8080-8089)
+# Windows (avoids WinNAT reserved ports 8080-8090)
 docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
 ```
 

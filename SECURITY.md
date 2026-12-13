@@ -2,29 +2,31 @@
 
 ## Supported Versions
 
-EvoHelix is currently in active pre-1.0 development on the `main` branch. Security fixes are applied to `main` and included in the next release tag.
+EvoHelix is currently in active pre-1.0 development on the `master` branch. Security fixes are applied to `master` and included in the next release tag.
 
 | Version / Branch | Supported |
 | :--- | :---: |
-| `main` (latest) | Yes |
+| `master` (latest) | Yes |
 | Older snapshots | No |
 
 ## Security Scope
 
 We particularly welcome responsible reports affecting EvoHelix's core trust boundaries:
 
-1. **Kubernetes Code Sandbox Isolation (`internal/sandbox`, `deploy/k8s/sandbox-policy.yaml`, `deploy/k8s/access.yaml`)**:
-   - Container escape, privilege escalation, RBAC over-permissioning, network egress bypasses, or resource-limit / TTL reaping bypasses.
+1. **Kubernetes Code Sandbox Isolation & Tamper Guards (`internal/sandbox`, `deploy/k8s/base/sandbox-policy.yaml`, `deploy/k8s/base/access.yaml`, `deploy/k8s/sandbox/run.py`)**:
+   - Container escape, privilege escalation, RBAC over-permissioning, network egress bypasses, resource-limit / TTL reaping bypasses, or bypasses of `ProtectedPaths` stripping / read-only `overlay_files` (`0444`).
 2. **Replay Proxy Side-Effect Protection (`internal/proxy`)**:
-   - Any bug allowing non-read-only (`read_only: false`) tool calls to leak to live downstream backends during `replay` mode.
-3. **PII & Secret Redaction (`internal/evolution`)**:
-   - Failures in `maskPII` redaction when mining badcases from ClickHouse into datasets or candidate prompts.
-4. **Control-Plane Integrity (`internal/configcenter`, `internal/release`, `internal/scheduler`)**:
-   - Out-of-order route injection bypassing etcd `generation` CAS, or stale worker writes bypassing PostgreSQL `attempt_id` Fencing Token CAS.
-5. **Denial of Service on the Online Hot Path (`cmd/gateway`, `internal/collector`)**:
-   - Unbounded memory allocation bypassing `COLLECTOR_BUDGET_BYTES` or WAL disk limits.
+   - Any bug allowing non-read-only (`read_only: false`) tool calls to leak to live downstream backends during `replay` mode, or cross-attempt `SessionOverlay` state leakage across distinct `execution_id`s.
+3. **L3 Sealed Holdout Isolation (`internal/release`, `internal/eval`, `internal/benchmark`, `internal/arch_test.go`)**:
+   - Any leakage of `datasets/sealed/*` payloads, sealed job IDs, per-case sealed results, or sealed MinIO artifacts through `scheduler`, `benchmark-service`, or `release-controller` HTTP endpoints.
+4. **PII & Secret Redaction (`internal/benchmark`)**:
+   - Failures in `maskPII` redaction (emails, IDs, phones, tokens/secrets) when mining badcases from ClickHouse into visible datasets or triage queues.
+5. **Control-Plane Integrity (`internal/configcenter`, `internal/release`, `internal/workflow`, `internal/eval`, `internal/runner`)**:
+   - Out-of-order route injection bypassing etcd `generation` CAS, or stale worker writes bypassing PostgreSQL `attempt_id` Fencing Token CAS / `RenewLease`.
+6. **Denial of Service on the Online Hot Path & Metered Proxy (`cmd/gateway`, `cmd/inference-proxy`, `internal/collector`)**:
+   - Unbounded memory allocation bypassing `COLLECTOR_BUDGET_BYTES`, HTTP body size limits (`413`), WAL disk limits, or `X-EvoHelix-Max-Cost-Micros` budget ceilings.
 
-> **Note on local development defaults:** `deploy/docker-compose.yml` and `deploy/apps.yml` ship with hardcoded local credentials (e.g., `evohelix` / `evohelix-local`) and plaintext internal connections for zero-friction local benchmarking. Production deployments must override all credentials, enable TLS/mTLS, and place internal control-plane APIs (`scheduler`, `replay-proxy`, `canary-controller`, `model-consumer`, `PPROF_ADDR`) behind private networks and authentication proxies.
+> **Note on local development defaults:** `deploy/docker-compose.yml` and `deploy/apps.yml` ship with hardcoded local credentials (e.g., `evohelix` / `evohelix-local`) and plaintext internal connections for zero-friction local benchmarking. Production deployments must override all credentials, enable TLS/mTLS, and place internal control-plane APIs (`scheduler`, `replay-proxy`, `inference-proxy`, `release-controller`, `benchmark-service`, `model-consumer`, `PPROF_ADDR`) behind private networks and authentication proxies.
 
 ## Reporting a Vulnerability
 

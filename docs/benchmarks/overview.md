@@ -2,7 +2,7 @@
 
 EvoHelix validates every architectural claim—throughput, latency overhead, memory safety, determinism, rate-limit precision, crash recovery, container hardening, autoscaling, and trace linkage—through an automated **9-suite benchmark & chaos harness** (`bench/run.py`).
 
-All figures summarized here are directly audited from full-scale (`full_scale: true`, non-`--quick`) archived runs. For raw artifact links, exact JSON paths, and `pprof` dumps, see the [Audited Benchmark & Chaos Report (`M0–M8`)](../../bench/results/REPORT.md).
+All figures summarized here are directly audited from full-scale (`full_scale: true`, non-`--quick`) archived runs of the infrastructure baseline (`M0–M8`). Double-SPI interoperability (`TargetAgent` & `RSIOptimizer`), `SessionOverlay`, structured Rubrics, Write-Intent assertions, two-stage L3 sealed isolation, compile-time package boundaries, and sandbox tamper guards are additionally verified via `go test -count=1 ./...` (`test/spi_integration_test.go`, `internal/arch_test.go`) and `python -m unittest discover -s deploy/k8s/sandbox`. For raw artifact links, exact JSON paths, and `pprof` dumps, see the [Audited Benchmark & Chaos Report (`M0–M8`)](../../bench/results/REPORT.md).
 
 ---
 
@@ -81,8 +81,9 @@ Running full-scale stress suites uncovered four genuine production bottlenecks, 
 # 1. Start the full stack (add -f deploy/compose.windows.yml on Windows)
 docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 
-# 2. Verify Go unit tests
-go test ./...
+# 2. Verify Go unit, AST architecture, Double-SPI integration, and sandbox tamper-guard tests
+go test -count=1 ./...
+python -m unittest discover -s deploy/k8s/sandbox -p "test_*.py" -v
 
 # 3. Run individual full-scale suites (append --quick for fast smoke checks)
 python bench/run.py --suite m0

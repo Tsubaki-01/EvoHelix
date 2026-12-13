@@ -88,28 +88,31 @@ docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d
 > docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
 > ```
 
-### 2. 发起一条带工具调用的 SSE 请求
+### 2. 验证计量推理代理与 `TargetAgent` SPI
 
 ```bash
-# 若使用 deploy/compose.windows.yml，请将 8080 替换为 28080
-curl -N -X POST http://localhost:8080/v1/agent \
+# 若使用 deploy/compose.windows.yml，请将 8089 替换为 28089
+# 1) 通过独立计量推理代理（Kafka SubmitSync）发起 OpenAI 兼容推理请求
+curl -s -X POST http://localhost:8089/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{
-    "session_id": "demo-session-1",
-    "input": "Check order #42 status",
-    "stream": true,
-    "tools": [{"name": "read", "args": {"id": "order-42"}}]
-  }'
+  -H "X-EvoHelix-Lane: eval" \
+  -H "X-EvoHelix-Execution-ID: demo-task/1" \
+  -d '{"model":"gpt4o","messages":[{"role":"user","content":"Check order #42 status"}]}'
+
+# 2) 查询 Redis 权威 Token 与微美元用量账单
+curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 ```
+
+*（线上流式流量接入 `gateway` 的 `POST :8080/v1/agent` 时，将 `UPSTREAM_URL` 指向你的外部线上 Agent 服务；离线回放评测时，`cmd/worker` 通过 `POST /v1/invoke` 调用任意外部 Agent，本地默认连接到最小协议替身 `testbed mock-agent`。）*
 
 ### 3. 查看监控面板与运行单元测试
 
 - **Grafana（预置 15 面板 `EvoHelix` 看板）：** `http://localhost:3000`（账号密码：`admin` / `admin`）
-- **Prometheus（1s 采集粒度）：** `http://localhost:9090`
+- **Prometheus（1s 采集粒度，9 个目标）：** `http://localhost:9090`
 - **MinIO 控制台：** `http://localhost:9001`（`evohelix` / `evohelix-local`）
-- **Go 单元测试：** `go test ./...`
+- **Go 单元测试与双 SPI 集成测试：** `go test -count=1 ./...`
 
-完整端到端演练（录制 → 封板 → 回放 → 评测 → 灰度发布）请查看 [快速上手教程](./docs/getting-started/quickstart.md)。
+完整端到端演练（录制 → 封板 → 双 SPI 确定性回放评测 → 五维门禁灰度发布）请查看 [快速上手教程](./docs/getting-started/quickstart.md)。
 
 ## 核心特性与实测指标
 

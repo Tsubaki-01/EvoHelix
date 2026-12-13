@@ -38,7 +38,7 @@ Shared across all services that connect to infrastructure backends:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `:8080` | HTTP listen address (`/v1/agent`, `/v1/feedback`, `/metrics`) |
-| `UPSTREAM_URL` | `http://localhost:8082/v1/agent` | Downstream Target Agent HTTP/SSE endpoint (Compose points to `http://mock-agent:8082/v1/agent`) |
+| `UPSTREAM_URL` | `http://localhost:8082/v1/agent` | Downstream external online Agent HTTP/SSE endpoint (point to your external online agent; note local `testbed mock-agent` serves offline `TargetAgent` SPI `/v1/invoke`) |
 | `COLLECTOR_MODE` | `optimized` | `optimized` enables dual Vyukov ring + WAL collector; `off` disables trace capture (used for A/B baseline overhead benchmarks) |
 | `COLLECTOR_BUDGET_BYTES` | `268435456` (`256 MiB`) | Positive `int64` hard byte ceiling for in-memory trace capture; top `10%` is reserved for high-priority anomalies |
 | `WAL_DIR` | `var/gateway-wal` | Local directory for crash-safe framed binary WAL segments (`512 MiB` max, `128 MiB` high-priority reserve) |
@@ -46,7 +46,7 @@ Shared across all services that connect to infrastructure backends:
 | `ROUTING_ENABLED` | `false` (`"1"` in Compose) | Enable etcd Watch canary routing and 1-second fast-path reporting to `release-controller` |
 | `STABLE_SNAPSHOT` | `var/stable.json` | Local fallback snapshot file written atomically whenever the `stable` version changes |
 | `CONTROLLER_URL` | `http://localhost:8088` | `release-controller` URL for `POST /gateway-seconds` reports |
-| `GATEWAY_ID` | `gateway` | Unique gateway instance identifier included in fast-path reports (must match `GATEWAY_INSTANCES`) |
+| `GATEWAY_ID` | `gateway` | Unique gateway instance identifier registered under `/evohelix/gateways/<id>` (6s etcd lease) and included in fast-path reports (also used with static `GATEWAY_INSTANCES` fallback) |
 | `PPROF_ADDR` | `""` *(disabled)* | Optional separate bind address (e.g., `:6060`) serving `net/http/pprof` |
 
 ### `cmd/inference-proxy`
@@ -126,6 +126,7 @@ Shared across all services that connect to infrastructure backends:
 | `BENCHMARK_MIN_TRIGGER_COUNT` | `10` | Minimum mined badcases required to fire the `RSIOptimizer` webhook automatically |
 | `PARENT_VERSION` / `SEALED_DATASET_REF` | `""` | Optional parent config version and opaque sealed dataset reference passed in periodic webhook triggers |
 | `SLOW_THRESHOLD` | `1s` | Latency threshold (ms) used for ClickHouse slow-trace mining and online semantic health scoring |
+| `TOOL_POLICIES_FILE` | `""` *(built-in defaults)* | Optional JSON tool policy file used to recognize registered tool names during badcase mining |
 | `ONLINE_EVAL_ENABLED` | `false` | Enable independent Kafka consumer group `evohelix-online-eval` on `prod.traces` |
 | `ONLINE_EVAL_SAMPLE_RATE` | `0.05` | Deterministic trace sampling fraction in `[0, 1]` for online semantic evaluation |
 | `ONLINE_EVAL_JUDGE_MODEL` | `gpt4o` | Judge model ID for optional domain static Rubric evaluation on sampled online traces |
@@ -182,7 +183,7 @@ By default, `model.LoadRegistryFromEnv()` registers two local mock models (`gpt4
 
 ## 4. Configuring Tool Replay Policies (`TOOL_POLICIES_FILE`)
 
-Point `TOOL_POLICIES_FILE` on `replay-proxy`, `gateway`, `worker`, and `canary-controller` to a JSON array of `ToolPolicy` definitions:
+Point `TOOL_POLICIES_FILE` on `replay-proxy` and `benchmark-service` to a JSON array of `ToolPolicy` definitions:
 
 ```json
 [

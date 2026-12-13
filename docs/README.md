@@ -8,7 +8,7 @@ Welcome to the **EvoHelix** documentation portal. Documentation is organized fol
 
 *Learning-oriented walkthroughs to take you from zero to a running platform.*
 
-- [**Quickstart Guide**](./getting-started/quickstart.md) — Start the full local Docker Compose stack and run an end-to-end flow: SSE request → ClickHouse trace → tool recording & sealing → deterministic replay evaluation → canary release.
+- [**Quickstart Guide**](./getting-started/quickstart.md) — Start the full local Docker Compose stack and run an end-to-end flow: tool recording & sealing → `ConfigEnvelope` & visible dataset → Double-SPI replay evaluation → paired 5-dim Pareto canary release.
 - [**Kubernetes & KEDA Installation**](./getting-started/installation.md) — Deploy the hardened `evohelix-sandboxes` Warm Pod Pool, RBAC/NetworkPolicy guardrails, and KEDA `0→N→0` autoscaled evaluation workers on K3s or Kubernetes.
 
 ### 2. Guides (How-To)

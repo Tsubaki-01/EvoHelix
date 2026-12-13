@@ -88,28 +88,31 @@ docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d
 > docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
 > ```
 
-### 2. Send a Streaming Agent Request
+### 2. Verify the Metered Inference Proxy & `TargetAgent` SPI
 
 ```bash
-# Replace 8080 with 28080 if using deploy/compose.windows.yml
-curl -N -X POST http://localhost:8080/v1/agent \
+# Replace 8089 / 8082 with 28089 / 28082 if using deploy/compose.windows.yml
+# 1) Call standalone metered inference-proxy over Kafka SubmitSync
+curl -s -X POST http://localhost:8089/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{
-    "session_id": "demo-session-1",
-    "input": "Check order #42 status",
-    "stream": true,
-    "tools": [{"name": "read", "args": {"id": "order-42"}}]
-  }'
+  -H "X-EvoHelix-Lane: eval" \
+  -H "X-EvoHelix-Execution-ID: demo-task/1" \
+  -d '{"model":"gpt4o","messages":[{"role":"user","content":"Check order #42 status"}]}'
+
+# 2) Inspect authoritative Redis token & micro-dollar usage
+curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 ```
+
+*(For live online SSE traffic through `gateway` at `POST :8080/v1/agent`, point `UPSTREAM_URL` to your external online Agent HTTP/SSE service; for offline replay evaluation, `cmd/worker` invokes any external Agent exposing `POST /v1/invoke`—defaulting locally to the minimal `testbed mock-agent` test double.)*
 
 ### 3. Open Dashboards & Run Tests
 
 - **Grafana (`EvoHelix` 15-panel dashboard):** `http://localhost:3000` (`admin` / `admin`)
-- **Prometheus (1s scrape):** `http://localhost:9090`
+- **Prometheus (1s scrape across 9 targets):** `http://localhost:9090`
 - **MinIO Console:** `http://localhost:9001` (`evohelix` / `evohelix-local`)
-- **Go unit tests:** `go test ./...`
+- **Go unit & Double-SPI integration tests:** `go test -count=1 ./...`
 
-Continue with the [Quickstart Guide](./docs/getting-started/quickstart.md) for a full record → seal → replay → evaluate → canary walkthrough.
+Continue with the [Quickstart Guide](./docs/getting-started/quickstart.md) for a full record → seal → Double-SPI evaluation → paired 5-dim release walkthrough.
 
 ## Core Capabilities & Verified Benchmarks
 

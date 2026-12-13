@@ -4,13 +4,13 @@ This guide covers common local, integration, and production issues in **EvoHelix
 
 ---
 
-## 1. Windows Port Binding Failures (`8080–8089`)
+## 1. Windows Port Binding Failures (`8080–8090`)
 
 **Symptom:** `docker compose up` fails with `Ports are not available: exposing port TCP 0.0.0.0:8080 -> ... An attempt was made to access a socket in a way forbidden by its access permissions.`
 
-**Cause:** Windows Hyper-V / WinNAT dynamically reserves ephemeral port ranges that frequently overlap `8080–8089`.
+**Cause:** Windows Hyper-V / WinNAT dynamically reserves ephemeral port ranges that frequently overlap `8080–8090`.
 
-**Resolution:** Include `deploy/compose.windows.yml` to remap host ports to `28080–28089` while keeping internal container ports unchanged inside `evohelix_default`:
+**Resolution:** Include `deploy/compose.windows.yml` to remap host ports to `28080–28090` while keeping internal container ports unchanged inside `evohelix_default`:
 
 ```powershell
 docker compose -p evohelix `
@@ -101,7 +101,7 @@ docker compose -p evohelix `
 - **Tasks stay in `PENDING`:** No healthy `worker` replicas are running (or KEDA `ScaledObject` cannot reach PostgreSQL/Kafka), or `scheduler` has not acquired etcd leader lock (`/evohelix/scheduler/leader`). Check `docker compose ps` / `kubectl -n evohelix get pods`.
 - **Tasks stuck in `WAITING_LLM` with `published = false`:** `scheduler` leader is unable to produce to Kafka (`llm.req.eval.<model>`) or the model ID is missing from `MODELS_CONFIG` / Kafka topic does not exist. Because `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`, custom model IDs require explicitly creating `llm.req.eval.<model>`.
 - **Tasks stuck in `WAITING_LLM` with `published = true`:** `model-consumer` is not consuming `llm.req.eval.<model>`, upstream LLM is timing out beyond `MODEL_STEP_TIMEOUT`, or `worker` is not consuming `llm.reply.events`. Check `kafka_consumergroup_lag` and `inference_inflight`.
-- **`evohelix_scheduler_fencing_rejected_total` incrementing:** A slow/partitioned worker attempted to commit (`advance`, `wait`, `finish`, `retry`) or a late reply attempted `resume` after the 30s PG lease or 6s etcd node lease was reclaimed. This proves the fencing token prevented data corruption; investigate worker GC pauses, slow tool calls, or network partitions.
+- **`evohelix_scheduler_fencing_rejected_total` incrementing:** A slow/partitioned worker attempted to commit (`advance`, `renew`, `wait`, `finish`, `retry`) or a late reply attempted `resume` after the 30s PG lease or 6s etcd node lease was reclaimed. This proves the fencing token prevented data corruption (and `RunWithLease` cancels the stale `TargetAgent` HTTP request immediately); investigate worker GC pauses, slow agent turns, or network partitions.
 
 ---
 
@@ -119,21 +119,24 @@ inference_inflight
 
 - **Quota mismatch between `model-consumer` and upstream provider:** `RedisQuotaLimiter` uses `model.Spec.RPM` and `model.Spec.TPM` (configured via `MODELS_CONFIG` or `deploy/model-quotas.env`). Ensure configured limits do not exceed the actual upstream provider quota.
 - **Evaluation lane starved or slow:** Check `MODEL_TOTAL_SLOTS` vs `MODEL_ONLINE_MAX_SLOTS`. Ensure `MODEL_ONLINE_MAX_SLOTS < MODEL_TOTAL_SLOTS` so the `eval` lane keeps its reserved floor (default `10` slots out of `100`).
-- **Online `?transport=queue` requests timing out:** Verify `QUEUE_TRANSPORT_ENABLED=true` on `gateway`, Redis Pub/Sub connectivity, and that `online-gateways` consumer group is active on `llm.reply.events`.
+- **`inference-proxy` (`POST /v1/chat/completions`) requests timing out or returning `429 budget_exceeded`:** For timeouts, verify `inference-proxy` (`:8089`) Redis Pub/Sub connectivity (`inference:notify:gw:<id>`), Kafka connectivity, and that consumer group `inference-sync-replies` is actively consuming `llm.reply.events` partitions `[0,1]`. For `429` (`code: "budget_exceeded"`), inspect accumulated execution cost via `GET /internal/executions/{id}/usage` and raise `X-EvoHelix-Max-Cost-Micros` / case `budget.max_cost_micros` if intentional.
 
 ---
 
-## 7. Canary Release Stays in `GATE_PENDING`, `GATE_REJECTED`, or Will Not Promote
+## 7. Canary Release Stays in `GATE_PENDING`, `SEALED_GATE_PENDING`, Rejected, or Will Not Promote
 
 Inspect the full release record (`GET /releases/{id}`):
 
-- **`status = "GATE_PENDING"`:** Wait for both `baseline_job_id` and `candidate_job_id` to reach `COMPLETED`. If both are `COMPLETED` and `gate_result.Reason` is populated, check for case execution errors, missing judge scores, or zero baseline token/tool denominators (`internal/release/gate.go`).
-- **`status = "GATE_REJECTED"`:** Check `gate_result.Checks`. Every applicable metric (`pass_rate`, `tool_error_rate`, `avg_agent_tokens`, `p99_latency_ms`) must hold within bounds, the chosen `primary_metric` must strictly improve, and `avg_agent_tokens` must remain strictly below `+10%` (`10 * cand < 11 * base`).
-- **Canary stuck at `5%` (not promoting to `25%`):**
+- **`status = "GATE_PENDING"` or `"SEALED_GATE_PENDING"`:** Wait for the active baseline and candidate evaluation jobs to reach `COMPLETED`. When `sealed_dataset_version` is set, visible jobs run first (`GATE_PENDING`); only passing candidates advance to `SEALED_GATE_PENDING` (note that `GET /v2/jobs/{id}` intentionally returns `403 Forbidden` for sealed jobs). If `gate_result.reason` is populated, check for case execution errors, missing judge scores, or zero baseline denominators (`internal/release/gate.go`).
+- **`status = "GATE_REJECTED"`, `"REJECTED_OVERFIT"`, or `"REJECTED_SAFETY"`:**
+  - `GATE_REJECTED`: Inspect `gate_result.checks` across the 5-dimensional Pareto gate (`pass_rate`/`pass_pow_k`/`pass_at_k`, paired Win/Loss, `tool_error_rate`, `cost_micros` ROI / `avg_agent_tokens`, `p99_latency_ms`). Every guardrail must hold and the chosen `primary_metric` must strictly improve.
+  - `REJECTED_OVERFIT`: The candidate generalized poorly onto L3 sealed holdout (`visible_pass_rate - sealed_pass_rate > options.max_overfit_gap`, default `0.15`).
+  - `REJECTED_SAFETY`: One or more Rubric `veto` items triggered (`safety_veto = true`) on visible or sealed evaluation.
+- **Canary stuck at `5%` (not promoting to `25%`) or rolling back on HTTP 200:**
   1. Check `options.manual_at`: if `manual_at == 25`, call `POST /releases/{id}/promote` with `{"expected_stage": 5}`.
-  2. Check participant convergence: every instance in `GATEWAY_INSTANCES` (e.g., `gateway` and `gateway-b`) must report the applied etcd revision to `POST /gateway-seconds` (`gateway_current_route` table).
+  2. Check participant convergence: every active gateway registered under etcd `/evohelix/gateways/` (falling back to static `GATEWAY_INSTANCES` when empty; monitor `evohelix_release_active_gateways`) must report the applied etcd revision to `POST /gateway-seconds` (`gateway_current_route` table).
   3. Check candidate sample count (`>= options.min_samples`, default `200`) and observation duration (`>= options.observe_seconds`, default `60s`) since convergence.
-  4. Check `slow_hits`: any active slow-window regression (`slow_hits > 0`) pauses promotion.
+  4. Check `slow_hits` and online semantic metrics (`evohelix_online_eval_samples_total`, `evohelix_online_eval_score_sum`, `evohelix_online_eval_failures_total`): any active 30s error/P99 regression or HTTP-200 silent hallucination below `semantic_score_floor` / `control - semantic_score_tolerance` (once `>= semantic_min_samples`) pauses promotion and triggers rollback.
 
 ---
 
@@ -151,9 +154,9 @@ kubectl -n evohelix logs deploy/eval-worker --tail=100
 **Common Causes & Fixes:**
 
 - **Pods stuck in `ImagePullBackOff`:** `SANDBOX_IMAGE` (`evohelix/sandbox:local`) has `ImagePullPolicy: IfNotPresent` and must be imported into K3s/containerd on every node (see [Kubernetes & KEDA Installation](../getting-started/installation.md)).
-- **`exit_code: 137` in `code_result`:** Expected when untrusted code exceeds the `LimitRange` memory cap (`128 MiB` in `deploy/k8s/sandbox-policy.yaml`).
-- **Code fails attempting network calls:** Expected—`sandbox-egress` `NetworkPolicy` blocks all egress (`egress: []`) inside `evohelix-sandboxes`.
-- **`forbidden` errors on `pods/exec` or `pods` update:** Re-apply `deploy/k8s/access.yaml` to ensure `scheduler` (`warm-pool` Role) and `worker` (`sandbox-lease` Role) RBAC bindings exist in `evohelix-sandboxes`.
+- **`exit_code: 137` in `code_result`:** Expected when untrusted code exceeds the `LimitRange` memory cap (`128 MiB` in `deploy/k8s/base/sandbox-policy.yaml`).
+- **Code fails attempting network calls or modifying test files:** Expected—`sandbox-egress` `NetworkPolicy` blocks all egress (`egress: []`) inside `evohelix-sandboxes`, `SanitizeFiles` strips agent patches under `ProtectedPaths`, and `deploy/k8s/sandbox/run.py` mounts trusted `overlay_files` read-only (`0444`).
+- **`forbidden` errors on `pods/exec` or `pods` update:** Re-apply `deploy/k8s/base/access.yaml` to ensure `scheduler` (`warm-pool` Role) and `worker` (`sandbox-lease` Role) RBAC bindings exist in `evohelix-sandboxes`.
 
 ---
 
