@@ -118,16 +118,19 @@ func (c *Consumer) runModel(parent context.Context, spec model.Spec) error {
 	defer stop()
 
 	group, ctx := errgroup.WithContext(lifeCtx)
-	var queues [2]chan *workItem
-	for lane := range queues {
-		l := lane
-		reader, err := openLane(ctx, c.bus, spec.ID, l)
+	var readers [2]*laneReader
+	for lane := range readers {
+		reader, err := openLane(ctx, c.bus, spec.ID, lane)
 		if err != nil {
 			return err
 		}
 		defer reader.client.CloseAllowingRebalance()
-		queues[l] = make(chan *workItem, lanePrefetch)
-		group.Go(func() error { return reader.run(ctx, queues[l]) })
+		readers[lane] = reader
+	}
+	var queues [2]chan *workItem
+	for lane, reader := range readers {
+		queues[lane] = make(chan *workItem, lanePrefetch)
+		group.Go(func() error { return reader.run(ctx, queues[lane]) })
 	}
 
 	group.Go(func() error { return c.scheduleModel(ctx, spec, queues, stop) })

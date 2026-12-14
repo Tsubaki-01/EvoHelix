@@ -12,6 +12,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -96,7 +97,15 @@ func (s *Service) Handler() http.Handler {
 		items, err := s.ListTriage(r.Context(), r.URL.Query().Get("status"))
 		writeResult(w, items, err)
 	})
-	mux.HandleFunc("POST /v2/triage", post(s.UpsertTriage))
+	mux.HandleFunc("POST /v2/triage", func(w http.ResponseWriter, r *http.Request) {
+		item := protocol.TriageItem{ID: uuid.NewString()}
+		if err := platform.DecodeJSONLimit(r, &item, platform.LargeMaxBodyBytes); err != nil {
+			platform.WriteDecodeError(w, err, err.Error())
+			return
+		}
+		item, err := s.UpsertTriage(r.Context(), item)
+		writeResult(w, item, err)
+	})
 	mux.HandleFunc("POST /v2/triage/{id}/decision", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Status string           `json:"status"`

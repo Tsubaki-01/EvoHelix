@@ -25,6 +25,32 @@ class SandboxRunTests(unittest.TestCase):
         )
         self.assertEqual(output, "original")
 
+    def test_deleted_overlay(self):
+        output = self.execute(
+            "import os; os.chmod('check.py', 0o644); os.unlink('check.py'); print('done')",
+            files={},
+            overlay_files={"check.py": "fixture"},
+        )
+        self.assertEqual(output, "done")
+
+    def test_large_output(self):
+        output = self.execute(
+            "import sys; print('begin', flush=True); sys.stderr.write('x' * 1000000)",
+            files={},
+        )
+        self.assertTrue(output.startswith("begin"))
+        self.assertLessEqual(len(output.encode()), 256 * 1024)
+        self.assertTrue(output.endswith("[truncated]"))
+
+    def test_truncated_utf8_output(self):
+        output = self.execute("import sys; sys.stdout.buffer.write('中'.encode() * 100000)")
+        self.assertLessEqual(len(output.encode()), 256 * 1024)
+        self.assertTrue(output.endswith("[truncated]"))
+
+    def test_optional_files(self):
+        self.assertEqual(self.execute("print(1)"), "1")
+        self.assertEqual(self.execute("print(2)", files=None), "2")
+
     def test_overlay_replaces_tampered_file(self):
         output = self.execute(
             "print(open('tests/check.py').read(), open('data/input').read())",

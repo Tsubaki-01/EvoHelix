@@ -31,15 +31,15 @@ func parseInvocation(r *http.Request, tool string, args json.RawMessage) (Invoca
 	}
 	if raw := r.Header.Get("X-Occurrence"); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 0 {
-			return in, fmt.Errorf("invalid X-Occurrence %q", raw)
+		if err != nil {
+			return in, fmt.Errorf("%w: invalid X-Occurrence %q", ErrInvalidRequest, raw)
 		}
 		in.Occurrence = n
 	}
 	if raw := r.Header.Get("X-Business-Occurrence"); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 0 {
-			return in, fmt.Errorf("invalid X-Business-Occurrence %q", raw)
+		if err != nil {
+			return in, fmt.Errorf("%w: invalid X-Business-Occurrence %q", ErrInvalidRequest, raw)
 		}
 		in.BusinessOccurrence = &n
 	}
@@ -52,6 +52,8 @@ func parseInvocation(r *http.Request, tool string, args json.RawMessage) (Invoca
 func writeProxyError(w http.ResponseWriter, err error) {
 	code := http.StatusBadGateway
 	switch {
+	case errors.Is(err, ErrInvalidRequest):
+		code = http.StatusBadRequest
 	case errors.Is(err, storage.ErrExists):
 		code = http.StatusConflict
 	case errors.Is(err, storage.ErrNotFound):
@@ -126,14 +128,14 @@ func HTTPHandler(service *Service, upstreamURL string, client *http.Client) http
 			http.NotFound(w, r)
 			return
 		}
-		var args json.RawMessage
-		if err := json.NewDecoder(r.Body).Decode(&args); err != nil || len(args) == 0 || args[0] != '{' {
-			platform.WriteError(w, http.StatusBadRequest, "expected tool arguments as a JSON object")
+		args, err := platform.ReadBodyLimit(w, r, platform.DefaultMaxBodyBytes)
+		if err != nil {
+			platform.WriteDecodeError(w, err, "failed to read tool arguments")
 			return
 		}
 		in, err := parseInvocation(r, name, args)
 		if err != nil {
-			platform.WriteError(w, http.StatusBadRequest, err.Error())
+			writeProxyError(w, err)
 			return
 		}
 		resp, err := service.Call(r.Context(), in, live)

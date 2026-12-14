@@ -46,7 +46,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := configcenter.Put(ctx, etcd, "stable", stable); err != nil {
+	if err := configcenter.EnsureDefault(ctx, etcd, "stable", stable); err != nil {
 		return err
 	}
 

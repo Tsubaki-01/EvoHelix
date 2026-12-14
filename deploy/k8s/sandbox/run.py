@@ -5,7 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+OUTPUT_LIMIT = 256 * 1024
+TRUNCATED = b"\n[truncated]"
 
 
 def _apply_child_limits():
@@ -33,11 +37,17 @@ def _write_file(root, name, content):
     return destination
 
 
+def _capture(stream, output):
+    with stream:
+        while chunk := stream.read1(64 * 1024):
+            output.extend(chunk[:OUTPUT_LIMIT + 1 - len(output)])
+
+
 def main():
     case = json.load(sys.stdin)
     with tempfile.TemporaryDirectory(dir="/tmp" if os.name == "posix" else None) as directory:
         root = Path(directory)
-        for name, content in case["files"].items():
+        for name, content in (case.get("files") or {}).items():
             _write_file(root, name, content)
         overlays = [
             _write_file(root, name, content)
@@ -48,23 +58,36 @@ def main():
                 path.chmod(0o444)
             started = time.time_ns() // 1_000_000
             begin = time.monotonic_ns()
-            proc = subprocess.run(
+            output = bytearray()
+            proc = subprocess.Popen(
                 case["command"],
                 cwd=root,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                timeout=case["seconds"],
                 preexec_fn=_apply_child_limits if os.name == "posix" else None,
             )
-            code, output, timed_out = proc.returncode, proc.stdout, False
-        except subprocess.TimeoutExpired as err:
-            code, output, timed_out = -1, err.stdout or b"", True
+            reader = threading.Thread(target=_capture, args=(proc.stdout, output), daemon=True)
+            reader.start()
+            try:
+                code = proc.wait(timeout=case["seconds"])
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                code, timed_out = -1, True
+            reader.join(timeout=1.0)
         finally:
             for path in overlays:
-                path.chmod(0o644)
+                try:
+                    path.chmod(0o644)
+                except OSError:
+                    pass
+        output = output.decode(errors="replace").encode()
+        if len(output) > OUTPUT_LIMIT:
+            output = output[:OUTPUT_LIMIT - len(TRUNCATED)] + TRUNCATED
         print(json.dumps({
             "exit_code": code,
-            "output": output.decode(errors="replace"),
+            "output": output.decode(errors="ignore"),
             "timed_out": timed_out,
             "started_unix_ms": started,
             "duration_ms": (time.monotonic_ns() - begin) // 1_000_000,

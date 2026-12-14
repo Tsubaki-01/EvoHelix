@@ -51,7 +51,18 @@ func campaignOnce(ctx context.Context, etcd *clientv3.Client, prefix, nodeID str
 	if err != nil {
 		return err
 	}
-	defer func() { _ = session.Close() }()
+	defer func() {
+		if ctx.Err() == nil {
+			_ = session.Close()
+			return
+		}
+		session.Orphan()
+		cleanup, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if _, err := etcd.Revoke(cleanup, session.Lease()); err != nil {
+			slog.Warn("leader.revoke_failed", "prefix", prefix, "error", err)
+		}
+	}()
 
 	election := concurrency.NewElection(session, prefix)
 	if err := election.Campaign(ctx, nodeID); err != nil {

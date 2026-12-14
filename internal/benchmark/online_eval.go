@@ -201,17 +201,11 @@ func (e *OnlineEvaluator) EvaluateEvent(ctx context.Context, ev collector.Event)
 		row.SemanticFail = 1
 	}
 	row.EvaluatedAt = time.Now().UTC().Format("2006-01-02 15:04:05.000")
-	labels := []string{ev.ReleaseID, strconv.Itoa(ev.Stage), ev.Cohort}
-	e.samples.WithLabelValues(labels...).Inc()
-	e.scoreSum.WithLabelValues(labels...).Add(row.SemanticScore)
-	failures := e.failures.WithLabelValues(labels...)
-	if row.SemanticFail == 1 {
-		failures.Inc()
-	}
 	return row, true, nil
 }
 
 func (e *OnlineEvaluator) ProcessBatch(ctx context.Context, records []*kgo.Record) error {
+	var rows []OnlineEvalRecord
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, r := range records {
@@ -222,9 +216,11 @@ func (e *OnlineEvaluator) ProcessBatch(ctx context.Context, records []*kgo.Recor
 		}
 		row, sampled, err := e.EvaluateEvent(ctx, ev)
 		if err != nil {
-			return err
+			slog.WarnContext(ctx, "online_eval.judge_failed", "trace_id", ev.TraceID, "error", err)
+			continue
 		}
 		if sampled {
+			rows = append(rows, row)
 			if err := enc.Encode(row); err != nil {
 				return err
 			}
@@ -233,7 +229,19 @@ func (e *OnlineEvaluator) ProcessBatch(ctx context.Context, records []*kgo.Recor
 	if buf.Len() == 0 {
 		return nil
 	}
-	return e.ClickHouse.InsertJSONEachRow(ctx, "trace_evaluations", &buf)
+	if err := e.ClickHouse.InsertJSONEachRow(ctx, "trace_evaluations", &buf); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		labels := []string{row.ReleaseID, strconv.Itoa(row.Stage), row.Cohort}
+		e.samples.WithLabelValues(labels...).Inc()
+		e.scoreSum.WithLabelValues(labels...).Add(row.SemanticScore)
+		failures := e.failures.WithLabelValues(labels...)
+		if row.SemanticFail == 1 {
+			failures.Inc()
+		}
+	}
+	return nil
 }
 
 func (e *OnlineEvaluator) Run(ctx context.Context) error {
@@ -248,11 +256,27 @@ func (e *OnlineEvaluator) Run(ctx context.Context) error {
 			return err
 		}
 		records := fetches.Records()
-		if err := e.ProcessBatch(ctx, records); err != nil {
-			return err
-		}
-		if err := client.CommitRecords(ctx, records...); err != nil {
-			return err
+		inserted := false
+		for {
+			if !inserted {
+				err = e.ProcessBatch(ctx, records)
+				inserted = err == nil
+			}
+			if inserted {
+				err = client.CommitRecords(ctx, records...)
+			}
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			slog.WarnContext(ctx, "online_eval.retry", "inserted", inserted, "error", err)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
 		}
 		client.AllowRebalance()
 	}

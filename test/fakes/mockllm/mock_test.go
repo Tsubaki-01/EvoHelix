@@ -23,7 +23,8 @@ func TestChatCompletions(t *testing.T) {
 		{"", "hello", "hello"},
 		{"EVOHELIX_JUDGE: match", `{"answer":"green tea","expected":"tea"}`, `{"score":1}`},
 		{"EVOHELIX_JUDGE: match", `{"answer":"coffee","expected":"tea"}`, `{"score":0}`},
-		{"EVOHELIX_EVOLVE: revise", "example", "Improved system prompt: handle tool errors gracefully and verify order state before replying."},
+		{"EVOHELIX_JUDGE: match", `{"output":"green tea","expected":"tea"}`, `{"score":1}`},
+		{"EVOHELIX_JUDGE: match", `{"output":"coffee","answer":"tea","expected":"tea"}`, `{"score":0}`},
 	} {
 		req := model.Request{Model: "test", Messages: []model.Message{
 			{Role: "system", Content: tc.system},

@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -109,19 +110,26 @@ func KafkaBrokers() []string {
 // Signal also owns the optional probe listener for processes without an HTTP server.
 func Signal() (context.Context, context.CancelFunc) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	addr := Env("PLATFORM_PROBE_ADDR", "")
-	if addr == "" {
-		return ctx, stop
+	var probes sync.WaitGroup
+	if addr := Env("PLATFORM_PROBE_ADDR", ""); addr != "" {
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			if err := ServeContext(ctx, addr, http.NotFoundHandler()); err != nil {
+				slog.Error("platform.probes", "error", err)
+				stop()
+			}
+		}()
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if err := ServeContext(ctx, addr, http.NotFoundHandler()); err != nil {
-			slog.Error("platform.probes", "error", err)
-			stop()
+	return ctx, sync.OnceFunc(func() {
+		stop()
+		probes.Wait()
+		flush, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := ShutdownTracing(flush); err != nil {
+			slog.Warn("platform.tracing_shutdown", "error", err)
 		}
-	}()
-	return ctx, func() { stop(); <-done }
+	})
 }
 
 // TraceID extracts the active W3C trace ID from ctx.

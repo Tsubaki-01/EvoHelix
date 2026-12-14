@@ -73,8 +73,10 @@ func run() error {
 	}
 
 	if pprofAddr := os.Getenv("PPROF_ADDR"); pprofAddr != "" {
+		srv := &http.Server{Addr: pprofAddr, Handler: http.DefaultServeMux, ReadHeaderTimeout: 10 * time.Second}
+		context.AfterFunc(ctx, func() { _ = srv.Shutdown(context.Background()) })
 		go func() {
-			if err := platform.ServeContext(ctx, pprofAddr, http.DefaultServeMux); err != nil {
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				slog.Warn("gateway.pprof", "error", err)
 			}
 		}()
@@ -91,10 +93,11 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		registrationCtx, stopRegistration := context.WithCancel(ctx)
 		registrationDone := make(chan error, 1)
-		go func() { registrationDone <- configcenter.RegisterGateway(ctx, etcd, gatewayID, 6) }()
+		go func() { registrationDone <- configcenter.RegisterGateway(registrationCtx, etcd, gatewayID, 6) }()
 		defer func() {
-			cancel()
+			stopRegistration()
 			if err := <-registrationDone; err != nil {
 				slog.Warn("gateway.revoke_failed", "gateway", gatewayID, "error", err)
 			}

@@ -6,20 +6,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
+	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/google/uuid"
 )
 
 const experimentPrefix = "benchmark/experiments/"
 
 func experimentKey(id string) (string, error) {
-	if id == "" || id == "pareto" || strings.Contains(id, "/") || strings.Contains(id, "..") {
+	key, err := storage.JSONKey(experimentPrefix, id)
+	if err != nil || id == "pareto" {
 		return "", invalidInput("invalid experiment_id")
 	}
-	return experimentPrefix + id + ".json", nil
+	return key, nil
 }
 
 func (s *Service) RecordExperiment(ctx context.Context, rec protocol.ExperimentRecord) (protocol.ExperimentRecord, error) {

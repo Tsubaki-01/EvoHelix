@@ -273,6 +273,32 @@ func sendEvalRows(b *pgproto3.Backend, types []uint32, rows ...[]string) {
 	b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 }
 
+func TestCorruptTaskRetriedAndFailed(t *testing.T) {
+	const state = `{"artifacts_ref":"partial","agent_tokens":"invalid"}`
+	var writes []string
+	store := evalStore(t, func(q string, b *pgproto3.Backend) {
+		switch {
+		case strings.HasPrefix(q, "SELECT"):
+			sendEvalRows(b, []uint32{25, 25, 25, 25, 25, 20, 20, 20, 3802, 3802, 20, 25, 16},
+				[]string{"task", "job", "case", "stable", "w", "3", "0", "2", "{}", state, "0", "full", "f"})
+			return
+		case strings.HasPrefix(q, "UPDATE"):
+			sendEvalRows(b, []uint32{20}, []string{"42"})
+			return
+		case strings.HasPrefix(q, "INSERT"), strings.EqualFold(q, "commit"):
+			writes = append(writes, q)
+		}
+		b.Send(&pgproto3.CommandComplete{CommandTag: []byte(strings.ToUpper(strings.Fields(q)[0]))})
+	})
+	store.OnTerminalFail = TerminalFailHook
+	e := Engine{Store: &store}
+	e.Run(context.Background(), workflow.Task{ID: "task", WorkerID: "w", Attempt: 3, SpecJSON: json.RawMessage(`{}`), StateJSON: json.RawMessage(state)})
+	if len(writes) != 2 || !strings.Contains(writes[0], "INSERT INTO eval_results") || !strings.Contains(writes[0], "decode task:") ||
+		strings.Contains(writes[0], "partial") || !strings.EqualFold(writes[1], "commit") {
+		t.Fatalf("expected committed failure with empty state: %v", writes)
+	}
+}
+
 func TestLostLeaseStopsExecution(t *testing.T) {
 	store := evalStore(t, func(query string, b *pgproto3.Backend) {
 		if !strings.Contains(query, "make_interval") || !strings.Contains(query, "'30'") {

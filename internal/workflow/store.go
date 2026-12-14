@@ -385,6 +385,7 @@ func (s Store) recover(ctx context.Context, deadWorker string) error {
 			); err != nil {
 				return err
 			}
+			taskReason := reason
 			if status == TaskWaitingLLM {
 				cmd, err := tx.Exec(ctx, `
 					UPDATE eval_tasks
@@ -396,9 +397,9 @@ func (s Store) recover(ctx context.Context, deadWorker string) error {
 				if cmd.RowsAffected() == 1 {
 					return tx.Commit(ctx)
 				}
-				reason = "model reply deadline exceeded"
+				taskReason = "model reply deadline exceeded"
 			}
-			if err := s.retryLocked(ctx, tx, task, reason); err != nil {
+			if err := s.retryLocked(ctx, tx, task, taskReason); err != nil {
 				return err
 			}
 			if err := tx.Commit(ctx); err != nil {

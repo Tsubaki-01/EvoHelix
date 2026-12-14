@@ -153,7 +153,10 @@ func UpsertResult(ctx context.Context, tx pgx.Tx, r protocol.EvalResult) error {
 func TerminalFailHook(ctx context.Context, tx pgx.Tx, task workflow.Task, latencyMS int64, reason string) error {
 	x, err := decodeTask(task)
 	if err != nil {
-		return err
+		x.State = CaseState{}
+		if detail := fmt.Sprintf("decode task: %v", err); reason != detail {
+			reason += "; " + detail
+		}
 	}
 	return UpsertResult(ctx, tx, x.State.result(task, latencyMS, false, x.Case.Oracle.HasRubric(), reason))
 }

@@ -23,6 +23,8 @@ import (
 
 const sealLockNamespace = 171902
 
+var ErrInvalidRequest = errors.New("invalid replay request")
+
 // Invocation represents one logical tool call routed through the proxy.
 type Invocation struct {
 	Mode               string
@@ -222,20 +224,24 @@ func (s *Service) storeEntry(ctx context.Context, prefix string, row recordedEnt
 // Call executes one tool invocation in "record" or "replay" mode.
 func (s *Service) Call(ctx context.Context, in Invocation, live Downstream) (resp Response, err error) {
 	start := time.Now()
+	mode := in.Mode
+	if mode != "record" && mode != "replay" {
+		mode = "unknown"
+	}
 	tier := "error"
 	defer func() {
 		if err != nil {
 			tier = "error"
 		}
-		s.requests.WithLabelValues(in.Mode, tier).Inc()
-		s.latencyMS.WithLabelValues(in.Mode, tier).Observe(float64(time.Since(start)) / float64(time.Millisecond))
+		s.requests.WithLabelValues(mode, tier).Inc()
+		s.latencyMS.WithLabelValues(mode, tier).Observe(float64(time.Since(start)) / float64(time.Millisecond))
 	}()
 	exact, semantic, tokens, err := s.policies.Fingerprint(in.Tool, in.Args)
 	if err != nil {
-		return Response{}, err
+		return Response{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	if in.Set == "" || in.Case == "" || in.Occurrence < 0 {
-		return Response{}, errors.New("recording set, case ID, and nonnegative occurrence required")
+	if in.Set == "" || in.Case == "" || in.Occurrence < 0 || (in.BusinessOccurrence != nil && *in.BusinessOccurrence < 0) {
+		return Response{}, fmt.Errorf("%w: recording set, case ID, and nonnegative occurrence required", ErrInvalidRequest)
 	}
 
 	row := recordedEntry{
@@ -256,7 +262,7 @@ func (s *Service) Call(ctx context.Context, in Invocation, live Downstream) (res
 	case "replay":
 		return s.replay(ctx, in, row, live, &tier)
 	default:
-		return Response{}, fmt.Errorf("unknown replay mode %q", in.Mode)
+		return Response{}, fmt.Errorf("%w: unknown replay mode %q", ErrInvalidRequest, in.Mode)
 	}
 }
 

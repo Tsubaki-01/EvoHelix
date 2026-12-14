@@ -15,7 +15,13 @@ import (
 
 const triagePrefix = "benchmark/triage/"
 
-func triageKey(id string) string { return triagePrefix + id + ".json" }
+func triageKey(id string) (string, error) {
+	key, err := storage.JSONKey(triagePrefix, id)
+	if err != nil {
+		return "", invalidInput("invalid triage ID")
+	}
+	return key, nil
+}
 
 func (s *Service) readTriage(ctx context.Context, key string) (protocol.TriageItem, error) {
 	raw, err := s.Objects.Get(ctx, key)
@@ -26,7 +32,7 @@ func (s *Service) readTriage(ctx context.Context, key string) (protocol.TriageIt
 	if err := json.Unmarshal(raw, &item); err != nil {
 		return item, fmt.Errorf("%s: %w", key, err)
 	}
-	if item.ID == "" || triageKey(item.ID) != key {
+	if expected, err := triageKey(item.ID); err != nil || expected != key {
 		return item, fmt.Errorf("invalid triage object %s", key)
 	}
 	return item, nil
@@ -62,14 +68,18 @@ func (s *Service) enqueue(ctx context.Context, b Badcase) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	err = s.Objects.Create(ctx, triageKey(id), raw)
+	key, err := triageKey(id)
+	if err != nil {
+		return false, err
+	}
+	err = s.Objects.Create(ctx, key, raw)
 	if errors.Is(err, storage.ErrExists) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-func (s *Service) saveTriage(ctx context.Context, item protocol.TriageItem) (protocol.TriageItem, error) {
+func (s *Service) saveTriage(ctx context.Context, key string, item protocol.TriageItem) (protocol.TriageItem, error) {
 	item.UpdatedAt = time.Now().UTC()
 	if item.CreatedAt.IsZero() {
 		item.CreatedAt = item.UpdatedAt
@@ -78,7 +88,7 @@ func (s *Service) saveTriage(ctx context.Context, item protocol.TriageItem) (pro
 	if err != nil {
 		return item, err
 	}
-	return item, s.Objects.Put(ctx, triageKey(item.ID), raw)
+	return item, s.Objects.Put(ctx, key, raw)
 }
 
 func (s *Service) UpsertTriage(ctx context.Context, item protocol.TriageItem) (protocol.TriageItem, error) {
@@ -91,33 +101,37 @@ func (s *Service) UpsertTriage(ctx context.Context, item protocol.TriageItem) (p
 	if item.Status != "pending" && item.Status != "approved" && item.Status != "rejected" {
 		return item, invalidInput("invalid triage status")
 	}
+	key, err := triageKey(item.ID)
+	if err != nil {
+		return item, err
+	}
 	item.Input = MaskPII(item.Input)
 	item.CorrectionText = MaskPII(item.CorrectionText)
 	s.triageMu.Lock()
 	defer s.triageMu.Unlock()
-	if item.ID == "" {
-		item.ID = uuid.NewString()
-	} else {
-		old, err := s.readTriage(ctx, triageKey(item.ID))
-		if err != nil && !errors.Is(err, storage.ErrNotFound) {
-			return item, err
-		}
-		item.CreatedAt = old.CreatedAt
+	old, err := s.readTriage(ctx, key)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return item, err
 	}
-	return s.saveTriage(ctx, item)
+	item.CreatedAt = old.CreatedAt
+	return s.saveTriage(ctx, key, item)
 }
 
 func (s *Service) DecideTriage(ctx context.Context, id, status string, oracle *protocol.Oracle) (protocol.TriageItem, error) {
 	if status != "approved" && status != "rejected" {
 		return protocol.TriageItem{}, invalidInput("status must be approved or rejected")
 	}
+	key, err := triageKey(id)
+	if err != nil {
+		return protocol.TriageItem{}, err
+	}
 	s.triageMu.Lock()
 	defer s.triageMu.Unlock()
-	item, err := s.readTriage(ctx, triageKey(id))
+	item, err := s.readTriage(ctx, key)
 	if err != nil {
 		return item, err
 	}
 	item.Status = status
 	item.Oracle = oracle
-	return s.saveTriage(ctx, item)
+	return s.saveTriage(ctx, key, item)
 }

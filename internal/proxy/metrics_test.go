@@ -4,10 +4,62 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+func TestInvalidReplayRequests(t *testing.T) {
+	svc := NewService(memoryObjects{}, nil, nil, nil)
+	h := HTTPHandler(svc, "", nil)
+	reg := prometheus.NewRegistry()
+	svc.RegisterMetrics(reg)
+	for _, tc := range []struct {
+		mode, set, id, occurrence, body string
+		want                            int
+	}{
+		{"bogus", "s", "c", "", "{}", 400},
+		{"other", "s", "c", "", "{}", 400},
+		{"replay", "", "c", "", "{}", 400},
+		{"record", "s", "", "", "{}", 400},
+		{"record", "s", "c", "-1", "{}", 400},
+		{"record", "s", "c", "bad", "{}", 400},
+		{"record", "s", "c", "", "[]", 400},
+		{"replay", "s", "c", "", "{} {}", 400},
+		{"record", "s", "c", "", strings.Repeat(" ", int(platform.DefaultMaxBodyBytes)+1), 413},
+	} {
+		req := httptest.NewRequest("POST", "/tools/read", strings.NewReader(tc.body))
+		req.Header.Set("X-Replay-Mode", tc.mode)
+		req.Header.Set("X-Recording-Set", tc.set)
+		req.Header.Set("X-Case-ID", tc.id)
+		req.Header.Set("X-Occurrence", tc.occurrence)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Errorf("mode %q: got %d, want %d: %s", tc.mode, w.Code, tc.want, w.Body)
+		}
+	}
+	families, err := reg.Gather()
+	if err != nil || len(families) != 2 {
+		t.Fatalf("metrics: %v %v", families, err)
+	}
+	for _, f := range families {
+		var unknown uint64
+		for _, m := range f.Metric {
+			for _, l := range m.Label {
+				if l.GetName() == "mode" && l.GetValue() == "unknown" {
+					unknown += uint64(m.GetCounter().GetValue()) + m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+		if unknown != 2 || len(f.Metric) != 3 {
+			t.Errorf("unexpected mode labels: %v", f)
+		}
+	}
+}
 
 func TestCallMetricsTiersAndSources(t *testing.T) {
 	svc, in := replayFixture(t)

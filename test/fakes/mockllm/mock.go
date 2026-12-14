@@ -1,6 +1,7 @@
 package mockllm
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -130,14 +131,11 @@ func writeMockError(w http.ResponseWriter, status int, code, msg string) {
 func mockAnswer(messages []model.Message) string {
 	last := messages[len(messages)-1].Content
 	if messages[0].Role == "system" && strings.HasPrefix(messages[0].Content, "EVOHELIX_JUDGE:") {
-		var pair struct{ Answer, Expected string }
-		if json.Unmarshal([]byte(last), &pair) == nil && pair.Expected != "" && strings.Contains(pair.Answer, pair.Expected) {
+		var pair struct{ Output, Answer, Expected string }
+		if json.Unmarshal([]byte(last), &pair) == nil && pair.Expected != "" && strings.Contains(cmp.Or(pair.Output, pair.Answer), pair.Expected) {
 			return `{"score":1}`
 		}
 		return `{"score":0}`
-	}
-	if messages[0].Role == "system" && strings.HasPrefix(messages[0].Content, "EVOHELIX_EVOLVE:") {
-		return "Improved system prompt: handle tool errors gracefully and verify order state before replying."
 	}
 	for i := len(messages) - 3; i >= 0; i-- {
 		if messages[i].Role == "user" && messages[i].Content == last && messages[i+1].Role == "assistant" {

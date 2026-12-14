@@ -111,9 +111,7 @@ func ServeContextWithReady(ctx context.Context, addr string, h http.Handler, rea
 	err = srv.ListenAndServe()
 	if errors.Is(err, http.ErrServerClosed) {
 		<-done
-		flush, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return ShutdownTracing(flush)
+		return nil
 	}
 	return err
 }

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"log/slog"
 	"time"
@@ -32,21 +33,24 @@ func run() error {
 	proxy := &inference.Proxy{Bus: infBus, Models: models, Cache: cache, Registry: reg}
 
 	ctx, cancel := platform.Signal()
+	defer cancel()
+	syncCtx, stopSync := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for ctx.Err() == nil {
-			if err := infBus.SyncReplies(ctx); err != nil && ctx.Err() == nil {
+		for syncCtx.Err() == nil {
+			if err := infBus.SyncReplies(syncCtx); err != nil && syncCtx.Err() == nil {
 				slog.Warn("inference.sync_replies", "error", err)
-				select {
-				case <-ctx.Done():
-				case <-time.After(time.Second):
-				}
+			}
+			select {
+			case <-syncCtx.Done():
+				return
+			case <-time.After(time.Second):
 			}
 		}
 	}()
 	defer func() {
-		cancel()
+		stopSync()
 		<-done
 	}()
 	return platform.ServeContextWithReady(ctx, platform.Env("LISTEN_ADDR", ":8089"), proxy.Handler(), proxy.Ready)

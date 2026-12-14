@@ -48,8 +48,25 @@ func TestValidateDataset(t *testing.T) {
 	}
 }
 
+func TestRejectInvalidDatasetVersion(t *testing.T) {
+	h := (Jobs{Objects: datasetObjects(t)}).Handler()
+	for _, tc := range []struct{ method, path, body string }{
+		{"PUT", "/datasets/a%2Fb", `{"cases":[{"case_id":"a","input":"hi","oracle":{"expected":"yes"}}]}`},
+		{"POST", "/jobs", `{"dataset_version":"../experiments/evil"}`},
+		{"GET", "/datasets/a%20b", ""},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+		if w.Code != 400 {
+			t.Errorf("%s %s: %d", tc.method, tc.path, w.Code)
+		}
+	}
+}
+
 func TestDatasetOraclesAndKeys(t *testing.T) {
-	if DatasetKey("v") != "datasets/visible/v.json" || SealedDatasetKey("v") != "datasets/sealed/v.json" {
+	visible, err := DatasetKey("v")
+	sealed, sealedErr := SealedDatasetKey("v")
+	if err != nil || sealedErr != nil || visible != "datasets/visible/v.json" || sealed != "datasets/sealed/v.json" {
 		t.Fatal("dataset prefixes")
 	}
 	item := protocol.RubricItem{ID: "a", Level: "veto"}
@@ -83,6 +100,40 @@ func TestShouldEarlyAbort(t *testing.T) {
 	}
 	if ShouldEarlyAbort(protocol.EarlyAbortPolicy{}, 10, 0, 1) {
 		t.Fatal("empty policy triggered")
+	}
+}
+
+func TestReconcileContinuesAfterJobErrors(t *testing.T) {
+	updated := make(chan string, 3)
+	store := evalStore(t, func(q string, b *pgproto3.Backend) {
+		q = strings.Join(strings.Fields(q), " ")
+		switch {
+		case strings.HasPrefix(q, "SELECT job_id, dataset_version"):
+			sendEvalRows(b, []uint32{25, 25, 20, 16}, []string{"bad", "broken", "1", "f"}, []string{"expand", "v", "1", "f"})
+		case strings.Contains(q, "early_abort"):
+			const policy = `{"max_safety_vetos":1}`
+			sendEvalRows(b, []uint32{25, 3802, 20, 20, 20}, []string{"bad", policy, "1", "0", "1"}, []string{"reap", policy, "1", "0", "1"})
+		case strings.Contains(q, "NOT EXISTS"):
+			sendEvalRows(b, []uint32{25, 20, 20}, []string{"bad", "1", "0"}, []string{"finish", "1", "0"})
+		case strings.Contains(q, "'bad'"):
+			b.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: "broken job"})
+		case strings.HasPrefix(q, "SELECT to_jsonb(r)"):
+			sendEvalRows(b, []uint32{3802})
+		default:
+			if strings.HasPrefix(q, "UPDATE") {
+				updated <- q
+			}
+			b.Send(&pgproto3.CommandComplete{CommandTag: []byte(strings.ToUpper(strings.Fields(q)[0]))})
+		}
+	})
+	err := (Jobs{Store: store, Objects: datasetObjects(t)}).ReconcileJobs(context.Background())
+	if err == nil || strings.Count(err.Error(), "broken job") != 2 || !strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("joined job errors: %v", err)
+	}
+	for _, id := range []string{"expand", "reap", "finish"} {
+		if len(updated) == 0 || !strings.Contains(<-updated, "'"+id+"'") {
+			t.Fatalf("missing update for %s", id)
+		}
 	}
 }
 
@@ -235,6 +286,8 @@ func datasetObjects(t *testing.T) *storage.Objects {
 		case strings.HasPrefix(r.URL.Path, "/datasets/datasets/"):
 			w.Header().Set("Last-Modified", "Mon, 14 Dec 2026 00:00:00 GMT")
 			switch r.URL.Path {
+			case "/datasets/datasets/visible/broken.json":
+				io.WriteString(w, "broken")
 			case "/datasets/datasets/visible/v.json":
 				io.WriteString(w, `{"cases":[{"case_id":"open","input":"hi","oracle":{"expected":"ok"}}]}`)
 			case "/datasets/datasets/sealed/v.json":

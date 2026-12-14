@@ -3,16 +3,17 @@ package benchmark
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/Tsubaki-01/EvoHelix/internal/collector"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 type memoryObjects map[string][]byte
@@ -52,6 +53,28 @@ func call(t *testing.T, h http.Handler, method, path, body string, status int) s
 		t.Fatalf("%s %s: got %d, want %d: %s", method, path, w.Code, status, w.Body)
 	}
 	return w.Body.String()
+}
+
+func TestInvalidObjectIDs(t *testing.T) {
+	objects := memoryObjects{}
+	s := &Service{Objects: objects}
+	ctx := context.Background()
+	for _, id := range []string{"", "../experiments/evil", "a/b", `a\b`, "a..b", "a b", "a\tb", "\x00", "\x1f", "\x7f"} {
+		var invalid invalidInput
+		if _, err := s.UpsertTriage(ctx, protocol.TriageItem{ID: id, TraceID: "t"}); !errors.As(err, &invalid) {
+			t.Errorf("upsert %q: %v", id, err)
+		}
+		if _, err := s.DecideTriage(ctx, id, "approved", nil); !errors.As(err, &invalid) {
+			t.Errorf("decide %q: %v", id, err)
+		}
+		if _, err := experimentKey(id); !errors.As(err, &invalid) {
+			t.Errorf("experiment %q: %v", id, err)
+		}
+	}
+	call(t, s.Handler(), "POST", "/v2/triage", `{"id":"","trace_id":"t"}`, 400)
+	if len(objects) != 0 {
+		t.Fatal("invalid IDs persisted")
+	}
 }
 
 func TestTriage(t *testing.T) {
@@ -163,8 +186,10 @@ func TestDraftRubrics(t *testing.T) {
 }
 
 func TestOnlineMetrics(t *testing.T) {
-	e := NewOnlineEvaluator(nil, nil, nil, OnlineEvalConfig{SampleRate: 1})
-	if _, _, err := e.EvaluateEvent(context.Background(), collector.Event{TraceID: "id", EventType: "request_finished"}); err != nil {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	e := NewOnlineEvaluator(nil, storage.NewClickHouse(storage.ClickHouseConfig{URL: srv.URL}, srv.Client()), nil, OnlineEvalConfig{SampleRate: 1})
+	if err := e.ProcessBatch(context.Background(), []*kgo.Record{{Value: []byte(`{"trace_id":"id","event_type":"request_finished"}`)}}); err != nil {
 		t.Fatal(err)
 	}
 	s := &Service{OnlineEval: e}

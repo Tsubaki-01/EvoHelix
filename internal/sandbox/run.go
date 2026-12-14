@@ -16,6 +16,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 )
@@ -77,6 +78,17 @@ func buildExecPayload(spec protocol.SandboxExecSpec, seconds float64) ([]byte, e
 	}{SanitizeFiles(spec.Files, spec.ProtectedPaths), spec.OverlayFiles, spec.Command, seconds})
 }
 
+// JSON escaping can expand a 256 KiB output to six times its raw size.
+const execOutputLimit = 2 << 20
+
+type execBuffer []byte
+
+func (b *execBuffer) Write(p []byte) (int, error) {
+	// Drain the stream even after reaching the capture limit.
+	*b = append(*b, p[:min(len(p), execOutputLimit-len(*b))]...)
+	return len(p), nil
+}
+
 func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.SandboxExecSpec, until time.Time) (protocol.SandboxExecResult, error) {
 	req := p.restAPI.Post().
 		Resource("pods").
@@ -100,7 +112,9 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.Sandbox
 	if err != nil {
 		return protocol.SandboxExecResult{}, err
 	}
-	executor, err := remotecommand.NewFallbackExecutor(wsExec, spdyExec, func(err error) bool { return err != nil })
+	executor, err := remotecommand.NewFallbackExecutor(wsExec, spdyExec, func(err error) bool {
+		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
+	})
 	if err != nil {
 		return protocol.SandboxExecResult{}, err
 	}
@@ -114,17 +128,17 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.Sandbox
 		return protocol.SandboxExecResult{}, err
 	}
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr execBuffer
 	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
 		Stdin:  bytes.NewReader(payload),
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
 	if err != nil {
-		return protocol.SandboxExecResult{}, fmt.Errorf("exec %s: %w: %s", pod.Name, err, stderr.String())
+		return protocol.SandboxExecResult{}, fmt.Errorf("exec %s: %w: %s", pod.Name, err, stderr)
 	}
 	var res protocol.SandboxExecResult
-	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+	if err := json.Unmarshal(stdout, &res); err != nil {
 		return res, err
 	}
 	res.Passed = !res.TimedOut && res.ExitCode == 0

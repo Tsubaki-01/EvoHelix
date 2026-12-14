@@ -96,6 +96,10 @@ func TestOnlineRubricBatch(t *testing.T) {
 			t.Errorf("trace: %+v, %v", trace, err)
 			return
 		}
+		if trace.Input == "bad judge reply" {
+			io.WriteString(w, `{"choices":[{"message":{"content":"invalid"}}]}`)
+			return
+		}
 		items := []protocol.RubricItemResult{
 			{ID: "truth", Passed: trace.Input != "hallucination", Evidence: "tool response"},
 			{ID: "detail", Passed: true},
@@ -126,7 +130,7 @@ func TestOnlineRubricBatch(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	e.RegisterMetrics(reg)
 	batch := []*kgo.Record{{Value: []byte("bad")}, {Value: []byte(`{"event_type":"started"}`)}}
-	for _, input := range []string{"hallucination", "veto", "healthy", "loop"} {
+	for _, input := range []string{"hallucination", "bad judge reply", "veto", "healthy", "loop"} {
 		ev := collector.Event{EventType: "request_finished", TraceID: "id-" + input, ConfigVersion: "new", ReleaseID: "r", Stage: 25, Cohort: "candidate",
 			Input: input, Status: "ok", LoopDetected: input == "loop", Tools: []collector.Tool{{Name: "search", Status: 200}}}
 		raw, err := json.Marshal(ev)
@@ -219,9 +223,14 @@ func TestOnlineConsumerCancellation(t *testing.T) {
 func TestOnlineInsertFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "insert unavailable", 503) }))
 	defer srv.Close()
-	e := NewOnlineEvaluator(nil, storage.NewClickHouse(storage.ClickHouseConfig{URL: srv.URL}, srv.Client()), nil, OnlineEvalConfig{SampleRate: 1})
-	err := e.ProcessBatch(context.Background(), []*kgo.Record{{Value: []byte(`{"trace_id":"t","event_type":"request_finished","status":"ok"}`)}})
+	e := NewOnlineEvaluator(nil, storage.NewClickHouse(storage.ClickHouseConfig{URL: srv.URL}, srv.Client()), nil, OnlineEvalConfig{SampleRate: 1, PassThreshold: .8})
+	reg := prometheus.NewRegistry()
+	e.RegisterMetrics(reg)
+	err := e.ProcessBatch(context.Background(), []*kgo.Record{{Value: []byte(`{"trace_id":"t","event_type":"request_finished","status":"error"}`)}})
 	if err == nil || !strings.Contains(err.Error(), "insert unavailable") {
 		t.Fatalf("insert: %v", err)
+	}
+	if metrics, err := reg.Gather(); err != nil || len(metrics) != 0 {
+		t.Fatalf("metrics after failed insert: %v %v", metrics, err)
 	}
 }

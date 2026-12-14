@@ -101,7 +101,9 @@ func nextStage(ratio int) int {
 	}
 }
 
-func SealedDatasetKey(version string) string { return "datasets/sealed/" + version + ".json" }
+func SealedDatasetKey(version string) (string, error) {
+	return storage.JSONKey("datasets/sealed/", version)
+}
 
 func validateSealedDataset(d protocol.Dataset) error {
 	if len(d.Cases) == 0 {
@@ -139,7 +141,11 @@ func (c Controller) sealedDataset(ctx context.Context, version string) (protocol
 	if c.Objects == nil {
 		return d, errors.New("sealed dataset store unavailable")
 	}
-	raw, err := c.Objects.Get(ctx, SealedDatasetKey(version))
+	key, err := SealedDatasetKey(version)
+	if err != nil {
+		return d, err
+	}
+	raw, err := c.Objects.Get(ctx, key)
 	if err != nil {
 		return d, err
 	}
@@ -193,24 +199,36 @@ func (c Controller) CheckGates(ctx context.Context) error {
 }
 
 func (c Controller) checkVisibleGate(ctx context.Context) error {
+	const pending = `
+		FROM config_releases c
+		WHERE status = 'GATE_PENDING'
+		  AND gate_result->'job_pair' IS DISTINCT FROM jsonb_build_array(baseline_job_id, candidate_job_id)
+		  AND (SELECT count(*) FROM eval_jobs j WHERE j.job_id IN (c.baseline_job_id, c.candidate_job_id) AND j.status = 'COMPLETED') = 2`
+	var id, dataset, sealed string
+	err := c.DB.QueryRow(ctx, `SELECT release_id, dataset_version, coalesce(sealed_dataset_version, '')`+pending+`
+		ORDER BY release_id LIMIT 1`).Scan(&id, &dataset, &sealed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	summary, err := c.Datasets.Summary(ctx, dataset)
+	if err != nil {
+		return err
+	}
+	var holdout protocol.Dataset
+	var holdoutErr error
+	if sealed != "" {
+		holdout, holdoutErr = c.sealedDataset(ctx, sealed)
+	}
+
 	return pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
-		rel, err := scanRelease(tx.QueryRow(ctx, `
-			SELECT `+releaseColumns+`
-			FROM config_releases c
-			WHERE status = 'GATE_PENDING'
-			  AND gate_result->'job_pair' IS DISTINCT FROM jsonb_build_array(baseline_job_id, candidate_job_id)
-			  AND (SELECT count(*) FROM eval_jobs j WHERE j.job_id IN (c.baseline_job_id, c.candidate_job_id) AND j.status = 'COMPLETED') = 2
-			ORDER BY release_id
-			LIMIT 1
-			FOR UPDATE SKIP LOCKED`))
+		rel, err := scanRelease(tx.QueryRow(ctx, `SELECT `+releaseColumns+pending+`
+			AND release_id = $1 FOR UPDATE SKIP LOCKED`, id))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
-		if err != nil {
-			return err
-		}
-
-		summary, err := c.Datasets.Summary(ctx, rel.Dataset)
 		if err != nil {
 			return err
 		}
@@ -223,11 +241,10 @@ func (c Controller) checkVisibleGate(ctx context.Context) error {
 		trials := max(1, rel.Options.TrialsPerCase)
 		gate := EvaluateGateWithTrials(rel.Primary, baseRows, candRows, summary.CaseIDs, summary.UsesTools, trials)
 		if gate.Status == "READY_FOR_CANARY" && rel.SealedDataset != "" {
-			d, err := c.sealedDataset(ctx, rel.SealedDataset)
-			if err != nil {
-				return err
+			if holdoutErr != nil {
+				return holdoutErr
 			}
-			baseID, candID, err := insertJobPair(ctx, tx, rel.SealedDataset, rel.Parent, rel.Candidate, len(d.Cases), trials, true)
+			baseID, candID, err := insertJobPair(ctx, tx, rel.SealedDataset, rel.Parent, rel.Candidate, len(holdout.Cases), trials, true)
 			if err != nil {
 				return err
 			}
@@ -249,31 +266,41 @@ func (c Controller) checkVisibleGate(ctx context.Context) error {
 }
 
 func (c Controller) checkSealedGate(ctx context.Context) error {
+	const pending = `
+		FROM config_releases c
+		WHERE status = 'SEALED_GATE_PENDING'
+		  AND sealed_gate_result->'job_pair' IS DISTINCT FROM jsonb_build_array(sealed_baseline_job_id, sealed_candidate_job_id)
+		  AND (SELECT count(*) FROM eval_jobs j
+		       WHERE j.job_id IN (c.sealed_baseline_job_id, c.sealed_candidate_job_id) AND j.status = 'COMPLETED') = 2`
+	var id, sealed string
+	err := c.DB.QueryRow(ctx, `SELECT release_id, sealed_dataset_version`+pending+`
+		ORDER BY (sealed_gate_result->>'status' IS NOT NULL), release_id LIMIT 1`).Scan(&id, &sealed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	d, err := c.sealedDataset(ctx, sealed)
+	if err != nil {
+		return err
+	}
+	ids := make([]string, len(d.Cases))
+	for i, item := range d.Cases {
+		ids[i] = item.ID
+	}
+
 	return pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
 		var rel Release
 		var visible protocol.GateResult
 		err := tx.QueryRow(ctx, `
-			SELECT release_id, sealed_dataset_version, sealed_baseline_job_id, sealed_candidate_job_id, options, gate_result
-			FROM config_releases c
-			WHERE status = 'SEALED_GATE_PENDING'
-			  AND (SELECT count(*) FROM eval_jobs j
-			       WHERE j.job_id IN (c.sealed_baseline_job_id, c.sealed_candidate_job_id) AND j.status = 'COMPLETED') = 2
-			ORDER BY (sealed_gate_result->>'status' IS NOT NULL), release_id
-			LIMIT 1
-			FOR UPDATE SKIP LOCKED`).Scan(&rel.ID, &rel.SealedDataset, &rel.SealedBaselineJob, &rel.SealedCandidateJob, &rel.Options, &visible)
+			SELECT release_id, sealed_dataset_version, sealed_baseline_job_id, sealed_candidate_job_id, options, gate_result`+pending+`
+			AND release_id = $1 FOR UPDATE SKIP LOCKED`, id).Scan(&rel.ID, &rel.SealedDataset, &rel.SealedBaselineJob, &rel.SealedCandidateJob, &rel.Options, &visible)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
-		}
-		d, err := c.sealedDataset(ctx, rel.SealedDataset)
-		if err != nil {
-			return err
-		}
-		ids := make([]string, len(d.Cases))
-		for i, item := range d.Cases {
-			ids[i] = item.ID
 		}
 		base, cand, err := c.store().loadJobPair(ctx, tx, rel.SealedBaselineJob, rel.SealedCandidateJob)
 		if err != nil {
@@ -281,7 +308,9 @@ func (c Controller) checkSealedGate(ctx context.Context) error {
 		}
 		gate := EvaluateSealedGate(visible, base, cand, ids, max(1, rel.Options.TrialsPerCase), rel.Options.MaxOverfitGap)
 		_, err = tx.Exec(ctx, `
-			UPDATE config_releases SET status = $2, sealed_gate_result = $3
+			UPDATE config_releases
+			SET status = $2,
+			    sealed_gate_result = $3::jsonb || jsonb_build_object('job_pair', jsonb_build_array(sealed_baseline_job_id, sealed_candidate_job_id))
 			WHERE release_id = $1`, rel.ID, gate.Status, gate)
 		return err
 	})
@@ -428,7 +457,12 @@ func (c Controller) Handle(mux *http.ServeMux) {
 			return
 		}
 		version := r.PathValue("version")
-		err = c.Objects.Create(r.Context(), SealedDatasetKey(version), raw)
+		key, err := SealedDatasetKey(version)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		err = c.Objects.Create(r.Context(), key, raw)
 		if errors.Is(err, storage.ErrExists) {
 			platform.WriteError(w, http.StatusConflict, "sealed dataset already exists")
 			return
@@ -471,7 +505,8 @@ func (c Controller) Handle(mux *http.ServeMux) {
 	mux.HandleFunc("GET /releases/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var row json.RawMessage
 		err := c.DB.QueryRow(r.Context(), `
-			SELECT to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id' || jsonb_build_object(
+			SELECT to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id'
+				#- '{sealed_gate_result,job_pair}' || jsonb_build_object(
 				'history', coalesce((
 					SELECT jsonb_agg(to_jsonb(h) ORDER BY generation)
 					FROM release_history h

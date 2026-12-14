@@ -24,9 +24,13 @@ type Jobs struct {
 	Etcd    *clientv3.Client
 }
 
-func DatasetKey(version string) string { return "datasets/visible/" + version + ".json" }
+func DatasetKey(version string) (string, error) {
+	return storage.JSONKey("datasets/visible/", version)
+}
 
-func SealedDatasetKey(version string) string { return "datasets/sealed/" + version + ".json" }
+func SealedDatasetKey(version string) (string, error) {
+	return storage.JSONKey("datasets/sealed/", version)
+}
 
 func SummarizeDataset(version string, d protocol.Dataset) protocol.DatasetSummary {
 	summary := protocol.DatasetSummary{
@@ -78,9 +82,13 @@ func (j Jobs) Dataset(ctx context.Context, version string) (protocol.Dataset, er
 }
 
 func (j Jobs) dataset(ctx context.Context, version string, sealed bool) (protocol.Dataset, error) {
-	key := DatasetKey(version)
+	keyFor := DatasetKey
 	if sealed {
-		key = SealedDatasetKey(version)
+		keyFor = SealedDatasetKey
+	}
+	key, err := keyFor(version)
+	if err != nil {
+		return protocol.Dataset{}, err
 	}
 	raw, err := j.Objects.Get(ctx, key)
 	if err != nil {
@@ -149,13 +157,7 @@ func (j Jobs) submit(ctx context.Context, datasetVersion string, opts SubmitOpti
 }
 
 func (j Jobs) ReconcileJobs(ctx context.Context) error {
-	if err := j.expandPending(ctx); err != nil {
-		return err
-	}
-	if err := j.reapPending(ctx); err != nil {
-		return err
-	}
-	return j.finalizeJobs(ctx)
+	return errors.Join(j.expandPending(ctx), j.reapPending(ctx), j.finalizeJobs(ctx))
 }
 
 func (j Jobs) expandPending(ctx context.Context) error {
@@ -173,10 +175,12 @@ func (j Jobs) expandPending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, job := range pending {
 		d, err := j.dataset(ctx, job.Dataset, job.Sealed)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("load dataset for job %s: %w", job.ID, err))
+			continue
 		}
 		err = pgx.BeginFunc(ctx, j.Store.DB, func(tx pgx.Tx) error {
 			batch := &pgx.Batch{}
@@ -195,11 +199,10 @@ func (j Jobs) expandPending(ctx context.Context) error {
 			return err
 		})
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("expand job %s: %w", job.ID, err))
 		}
 	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 func ShouldEarlyAbort(policy protocol.EarlyAbortPolicy, completed, passed, vetos int) bool {
@@ -227,14 +230,15 @@ func (j Jobs) reapPending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, job := range jobs {
 		if ShouldEarlyAbort(job.Policy, job.Completed, job.Passed, job.Vetos) {
 			if _, err := j.Store.AbortPendingTasks(ctx, job.ID); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("abort job %s: %w", job.ID, err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (j Jobs) results(ctx context.Context, id string) ([]protocol.EvalResult, error) {
@@ -264,10 +268,12 @@ func (j Jobs) finalizeJobs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, job := range jobs {
 		results, err := j.results(ctx, job.ID)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("load results for job %s: %w", job.ID, err))
+			continue
 		}
 		stats := protocol.SummarizeJobResults(results, job.Trials)
 		summary := protocol.JobSummary{
@@ -280,10 +286,10 @@ func (j Jobs) finalizeJobs(ctx context.Context) error {
 			status = workflow.JobAborted
 		}
 		if _, err := j.Store.DB.Exec(ctx, `UPDATE eval_jobs SET status = $2, summary = $3 WHERE job_id = $1 AND status = 'RUNNING'`, job.ID, status, summary); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("finalize job %s: %w", job.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 var errSealedJob = errors.New("sealed job")
@@ -344,8 +350,13 @@ func writeResult(w http.ResponseWriter, body any, err error) {
 func (j Jobs) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /datasets/{version}", func(w http.ResponseWriter, r *http.Request) {
+		key, err := DatasetKey(r.PathValue("version"))
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
 		var d protocol.Dataset
-		err := platform.DecodeJSONLimit(r, &d, platform.LargeMaxBodyBytes)
+		err = platform.DecodeJSONLimit(r, &d, platform.LargeMaxBodyBytes)
 		if err == nil {
 			err = ValidateDataset(d)
 		}
@@ -354,7 +365,7 @@ func (j Jobs) Handler() http.Handler {
 			if mErr != nil {
 				err = mErr
 			} else {
-				err = j.Objects.Create(r.Context(), DatasetKey(r.PathValue("version")), raw)
+				err = j.Objects.Create(r.Context(), key, raw)
 			}
 		}
 		writeResult(w, d, err)

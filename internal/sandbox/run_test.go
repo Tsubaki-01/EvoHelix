@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -8,6 +9,18 @@ import (
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
+
+func TestExecOutputLimit(t *testing.T) {
+	var out execBuffer
+	for _, chunk := range [][]byte{[]byte("prefix"), bytes.Repeat([]byte("x"), execOutputLimit), []byte("more")} {
+		if n, err := out.Write(chunk); n != len(chunk) || err != nil {
+			t.Fatalf("write: %d %v", n, err)
+		}
+	}
+	if len(out) != execOutputLimit || !bytes.HasPrefix(out, []byte("prefix")) {
+		t.Fatalf("captured %d bytes", len(out))
+	}
+}
 
 func TestBuildExecPayload(t *testing.T) {
 	spec := protocol.SandboxExecSpec{

@@ -328,7 +328,9 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 func (e *Engine) Run(ctx context.Context, raw workflow.Task) {
 	task, err := decodeTask(raw)
 	if err != nil {
-		slog.ErrorContext(ctx, "eval.decode_failed", "task_id", raw.ID, "error", err)
+		if retryErr := e.Store.Retry(ctx, raw, fmt.Sprintf("decode task: %v", err)); retryErr != nil {
+			slog.ErrorContext(ctx, "eval.retry_failed", "task_id", raw.ID, "error", retryErr)
+		}
 		return
 	}
 	ctx, span := otel.Tracer("evohelix/worker").Start(ctx, "eval.case", trace.WithAttributes(

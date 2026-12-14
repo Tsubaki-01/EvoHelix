@@ -101,7 +101,9 @@ func (l Leader) watchWorkers(ctx context.Context) error {
 		}
 	}
 
-	watchCh := l.Etcd.Watch(ctx, WorkerKeyPrefix, clientv3.WithPrefix(), clientv3.WithRev(snapshot.Header.Revision+1))
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	watchCh := l.Etcd.Watch(watchCtx, WorkerKeyPrefix, clientv3.WithPrefix(), clientv3.WithRev(snapshot.Header.Revision+1))
 	for resp := range watchCh {
 		if err := resp.Err(); err != nil {
 			return err

@@ -32,7 +32,7 @@ type Tool struct {
 type Event struct {
 	EventID        string    `json:"event_id"`
 	TraceID        string    `json:"trace_id"`
-	Traceparent    string    `json:"traceparent,omitempty"`
+	Traceparent    string    `json:"-"`
 	OccurredAt     time.Time `json:"occurred_at"`
 	EventType      string    `json:"event_type"`
 	SessionID      string    `json:"session_id"`

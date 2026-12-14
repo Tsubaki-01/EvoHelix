@@ -14,6 +14,32 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+func TestTracingOutlivesAuxiliaryServer(t *testing.T) {
+	t.Setenv("PLATFORM_PROBE_ADDR", "")
+	t.Setenv("SHUTDOWN_DRAIN_DELAY", "0s")
+	prev := otel.GetTracerProvider()
+	defer otel.SetTracerProvider(prev)
+	otel.SetTracerProvider(newTracerProvider())
+	_, stop := Signal()
+	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := ServeContext(ctx, "127.0.0.1:0", http.NotFoundHandler()); err != nil {
+		t.Fatal(err)
+	}
+	_, span := otel.Tracer("main").Start(context.Background(), "draining")
+	if !span.IsRecording() {
+		t.Error("auxiliary server shut down tracing")
+	}
+	span.End()
+	stop()
+	_, span = otel.Tracer("main").Start(context.Background(), "after shutdown")
+	defer span.End()
+	if span.IsRecording() {
+		t.Error("process cleanup left tracing active")
+	}
+}
+
 func TestOTLPHTTPExport(t *testing.T) {
 	type field struct {
 		Key   string
@@ -72,7 +98,7 @@ func TestOTLPHTTPExport(t *testing.T) {
 	parent.End()
 	timeout, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stop() // The probe server must flush both spans before returning.
+	stop()
 	var p payload
 	select {
 	case p = <-received:

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/minio/minio-go/v7"
@@ -17,6 +18,15 @@ var (
 	ErrExists   = errors.New("object already exists")
 	ErrNotFound = errors.New("object not found")
 )
+
+// JSONKey builds an object key from a trusted prefix and a single external ID.
+func JSONKey(prefix, id string) (string, error) {
+	if id == "" || strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) ||
+		strings.IndexFunc(id, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
+		return "", errors.New("invalid object ID")
+	}
+	return prefix + id + ".json", nil
+}
 
 type MinIOConfig struct {
 	Addr     string

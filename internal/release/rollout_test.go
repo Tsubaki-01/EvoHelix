@@ -126,14 +126,18 @@ func queryPool(t *testing.T, handle func(string, testRow) string) *pgxpool.Pool 
 const sealedBody = `{"cases":[{"case_id":"private-id","input":"private-input","oracle":{"rubric_items":[{"id":"r","level":"veto"}]}}]}`
 
 type sealedObjects struct {
-	key   string
-	data  []byte
-	reads int
-	err   error
+	key    string
+	data   []byte
+	reads  int
+	onRead func()
+	err    error
 }
 
 func (s *sealedObjects) Get(_ context.Context, key string) ([]byte, error) {
 	s.reads++
+	if s.onRead != nil {
+		s.onRead()
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -152,6 +156,21 @@ func (s *sealedObjects) Create(_ context.Context, key string, data []byte) error
 	}
 	s.key, s.data = key, data
 	return nil
+}
+
+func TestInvalidSealedDatasetID(t *testing.T) {
+	objects := &sealedObjects{}
+	ctrl := Controller{Objects: objects}
+	mux := http.NewServeMux()
+	ctrl.Handle(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("PUT", "/v2/sealed-datasets/..%2Fexperiments%2Fevil", strings.NewReader(sealedBody)))
+	if w.Code != 400 || objects.key != "" {
+		t.Fatalf("status=%d key=%q", w.Code, objects.key)
+	}
+	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "../experiments/evil", "old", "new", "", Defaults()); err == nil || objects.reads != 0 {
+		t.Fatalf("invalid sealed dataset read: %d, %v", objects.reads, err)
+	}
 }
 
 func TestSealedDatasetWriteOnly(t *testing.T) {
@@ -188,9 +207,12 @@ func TestSealedDatasetWriteOnly(t *testing.T) {
 	request(disabled, "PUT", sealedBody, 503)
 }
 
-type visibleSummary struct{}
+type visibleSummary struct{ onRead func() }
 
-func (visibleSummary) Summary(context.Context, string) (protocol.DatasetSummary, error) {
+func (s visibleSummary) Summary(context.Context, string) (protocol.DatasetSummary, error) {
+	if s.onRead != nil {
+		s.onRead()
+	}
 	return protocol.DatasetSummary{CaseIDs: []string{"visible-id"}, CaseCount: 1}, nil
 }
 
@@ -215,7 +237,8 @@ func TestCreateCrossModelRelease(t *testing.T) {
 			inserts = append(inserts, strings.Join(strings.Fields(q), " "))
 			return "INSERT 0 1"
 		case strings.Contains(q, "to_jsonb(c)"):
-			if !strings.Contains(q, "to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id'") {
+			if !strings.Contains(q, "to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id'") ||
+				!strings.Contains(q, "#- '{sealed_gate_result,job_pair}'") {
 				t.Errorf("release read: %s", q)
 			}
 			row([]uint32{pgtype.JSONBOID}, `{"sealed_gate_result":{"status":"READY_FOR_CANARY"}}`)
@@ -265,12 +288,23 @@ func TestCheckGates(t *testing.T) {
 		{"start sealed pair", "GATE_PENDING", "SEALED_GATE_PENDING", true, true, false},
 		{"failed sealed insert", "GATE_PENDING", "ROLLBACK", true, true, false},
 		{"sealed passed", "SEALED_GATE_PENDING", "READY_FOR_CANARY", true, true, false},
+		{"incomplete sealed pair", "SEALED_GATE_PENDING", "SEALED_GATE_PENDING", true, false, false},
 		{"overfit", "SEALED_GATE_PENDING", "REJECTED_OVERFIT", true, false, false},
 		{"sealed veto", "SEALED_GATE_PENDING", "REJECTED_SAFETY", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objects := &sealedObjects{key: "datasets/sealed/holdout.json", data: []byte(sealedBody)}
-			ctrl := Controller{Datasets: visibleSummary{}, Objects: objects}
+			ctrl := Controller{Objects: objects}
+			objects.onRead = func() {
+				if ctrl.DB.Stat().AcquiredConns() != 0 {
+					t.Error("dataset read held a database connection")
+				}
+			}
+			ctrl.Datasets = visibleSummary{onRead: objects.onRead}
+			sealed := ""
+			if tc.sealed {
+				sealed = "holdout"
+			}
 			var inserts []string
 			var update string
 			var rolledBack bool
@@ -281,25 +315,43 @@ func TestCheckGates(t *testing.T) {
 					if !strings.Contains(q, "'"+tc.pending+"'") {
 						return "SELECT 0"
 					}
-					if !strings.Contains(q, "'COMPLETED'") || !strings.Contains(q, "FOR UPDATE SKIP LOCKED") {
+					prefix := ""
+					if tc.pending == "SEALED_GATE_PENDING" {
+						prefix = "sealed_"
+					}
+					pair := "jsonb_build_array(" + prefix + "baseline_job_id, " + prefix + "candidate_job_id)"
+					guard := prefix + "gate_result->'job_pair' IS DISTINCT FROM " + pair
+					if !strings.Contains(q, "'COMPLETED'") || !strings.Contains(q, guard) {
 						t.Errorf("pending pair: %s", q)
 					}
-					if tc.pending == "GATE_PENDING" {
-						sealed := ""
-						if tc.sealed {
-							sealed = "holdout"
+					if strings.Contains(update, "jsonb_build_object('job_pair', "+pair+")") {
+						return "SELECT 0"
+					}
+					if !strings.Contains(q, "FOR UPDATE SKIP LOCKED") {
+						if tc.pending == "SEALED_GATE_PENDING" {
+							row([]uint32{25, 25}, "release", "holdout")
+						} else {
+							row([]uint32{25, 25, 25}, "release", "visible", sealed)
 						}
+						return "SELECT 1"
+					}
+					if !strings.Contains(q, "release_id = 'release'") {
+						t.Errorf("lock not scoped to candidate: %s", q)
+					}
+					if tc.pending == "GATE_PENDING" {
 						row([]uint32{25, 25, 25, 25, 25, 25, 25, 25, 20, 20, 20, 1184, 1184, 20, 3802, 1009, 25, 25, 25},
 							"release", "old", "new", "visible", "pass_rate", tc.pending, "base", "cand", "0", "0", "1", "2026-12-01 00:00:00+00", "2026-12-01 00:00:00+00", "0", `{"trials_per_case":2}`, "{}", sealed, "", "")
 					} else {
-						if !strings.Contains(q, "c.sealed_baseline_job_id") || !strings.Contains(q, "c.sealed_candidate_job_id") ||
-							!strings.Contains(q, "ORDER BY (sealed_gate_result->>'status' IS NOT NULL), release_id") {
+						if !strings.Contains(q, "c.sealed_baseline_job_id") || !strings.Contains(q, "c.sealed_candidate_job_id") {
 							t.Errorf("wrong pair: %s", q)
 						}
 						row([]uint32{25, 25, 25, 25, 3802, 3802}, "release", "holdout", "sealed-base", "sealed-cand", `{"trials_per_case":2}`, `{"candidate":{"pass_rate":1}}`)
 					}
 					return "SELECT 1"
 				case strings.Contains(q, "FROM eval_results"):
+					if tc.name == "incomplete sealed pair" {
+						return "SELECT 0"
+					}
 					id, prefix := "visible-id", ""
 					if tc.pending == "SEALED_GATE_PENDING" {
 						id, prefix = "private-id", "sealed-"
@@ -344,7 +396,7 @@ func TestCheckGates(t *testing.T) {
 			if !strings.Contains(update, "'"+tc.verdict+"'") {
 				t.Fatalf("verdict: %s", update)
 			}
-			if tc.verdict == "SEALED_GATE_PENDING" {
+			if tc.pending == "GATE_PENDING" && tc.verdict == "SEALED_GATE_PENDING" {
 				if len(inserts) != 2 || !strings.Contains(update, "sealed_baseline_job_id") || !strings.Contains(update, "sealed_candidate_job_id") || !strings.Contains(update, "gate_result") {
 					t.Fatalf("sealed jobs: %v update: %s", inserts, update)
 				}
@@ -366,7 +418,12 @@ func TestCheckGates(t *testing.T) {
 					t.Fatalf("sealed aggregate: %s, %v", update, err)
 				}
 			}
-			if (objects.reads > 0) != (tc.pending == "SEALED_GATE_PENDING" || tc.verdict == "SEALED_GATE_PENDING") {
+			if tc.name == "incomplete sealed pair" {
+				if err := ctrl.checkSealedGate(context.Background()); err != nil || objects.reads != 1 {
+					t.Fatalf("pending pair re-evaluated: reads=%d err=%v", objects.reads, err)
+				}
+			}
+			if (objects.reads > 0) != tc.sealed {
 				t.Fatalf("sealed reads: %d", objects.reads)
 			}
 		})

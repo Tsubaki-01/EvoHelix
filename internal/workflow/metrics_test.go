@@ -192,6 +192,38 @@ func TestFencingMetrics(t *testing.T) {
 	}
 }
 
+func TestRecoveryReasonsPerTask(t *testing.T) {
+	statuses := []string{TaskWaitingLLM, TaskRunning}
+	store := metricStore(t, func(query string, b *pgproto3.Backend) {
+		q := strings.ToUpper(strings.TrimSpace(query))
+		switch {
+		case strings.HasPrefix(q, "SELECT"):
+			if len(statuses) > 0 {
+				sendRow(b, []string{statuses[0], "job", "case", "stable", "worker", "1", "0", "2", "{}", "{}", "0", "full", "f", statuses[0]})
+				statuses = statuses[1:]
+			}
+			q = "SELECT 0"
+		case strings.Contains(q, "WAIT_DEADLINE > NOW()"):
+			q = "UPDATE 0"
+		case strings.HasPrefix(q, "UPDATE"):
+			sendRow(b, []string{"30"})
+			q = "UPDATE 1"
+		}
+		b.Send(&pgproto3.CommandComplete{CommandTag: []byte(q)})
+	})
+	reasons := map[string]string{}
+	store.OnTerminalFail = func(_ context.Context, _ pgx.Tx, task Task, _ int64, reason string) error {
+		reasons[task.ID] = reason
+		return nil
+	}
+	if err := store.RecoverExpired(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if reasons[TaskWaitingLLM] != "model reply deadline exceeded" || reasons[TaskRunning] != "step lease expired" {
+		t.Fatal(reasons)
+	}
+}
+
 func TestLeaseReclaimMetrics(t *testing.T) {
 	for _, tc := range []struct {
 		reason, status, worker string

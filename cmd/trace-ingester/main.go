@@ -17,35 +17,38 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+type traceRow struct {
+	collector.Event
+	Tools        string  `json:"tools"`
+	LoopDetected uint8   `json:"loop_detected"`
+	InputRef     *string `json:"input_ref"`
+}
+
 func insertBatch(ctx context.Context, ck *storage.ClickHouse, records []*kgo.Record) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	links := make([]trace.Link, 0, len(records))
 
 	for _, rec := range records {
-		var row map[string]json.RawMessage
-		if err := json.Unmarshal(rec.Value, &row); err != nil {
-			return err
+		var ev collector.Event
+		if err := json.Unmarshal(rec.Value, &ev); err != nil {
+			slog.Warn("trace.malformed", "partition", rec.Partition, "offset", rec.Offset, "error", err)
+			continue
 		}
-		tools := row["tools"]
-		if len(tools) == 0 || string(tools) == "null" {
-			tools = json.RawMessage("[]")
+		row := traceRow{Event: ev, Tools: "[]"}
+		if len(ev.Tools) > 0 {
+			tools, err := json.Marshal(ev.Tools)
+			if err != nil {
+				return err
+			}
+			row.Tools = string(tools)
 		}
-		encodedTools, err := json.Marshal(string(tools))
-		if err != nil {
-			return err
+		if ev.LoopDetected {
+			row.LoopDetected = 1
 		}
-		row["tools"] = encodedTools
-		switch string(row["loop_detected"]) {
-		case "true":
-			row["loop_detected"] = json.RawMessage("1")
-		case "false":
-			row["loop_detected"] = json.RawMessage("0")
+		if ev.InputRef != "" {
+			row.InputRef = &ev.InputRef
 		}
-		if len(row["input_ref"]) == 0 || string(row["input_ref"]) == `""` {
-			row["input_ref"] = json.RawMessage("null")
-		}
-		delete(row, "traceparent")
 		if err := enc.Encode(row); err != nil {
 			return err
 		}
@@ -54,6 +57,9 @@ func insertBatch(ctx context.Context, ck *storage.ClickHouse, records []*kgo.Rec
 		}
 	}
 
+	if buf.Len() == 0 {
+		return nil
+	}
 	ctx, span := otel.Tracer("trace-ingester").Start(ctx, "clickhouse.insert_traces", trace.WithLinks(links...))
 	defer span.End()
 	return ck.InsertJSONEachRow(ctx, "traces", &buf)
