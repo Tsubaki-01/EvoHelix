@@ -22,7 +22,7 @@ func (b OutboxBridge) PublishPending(ctx context.Context) error {
 		return err
 	}
 
-	g, ctx := errgroup.WithContext(ctx)
+	var g errgroup.Group
 	g.SetLimit(20)
 	for _, req := range batch {
 		g.Go(func() error {

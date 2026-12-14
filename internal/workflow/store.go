@@ -17,17 +17,15 @@ const (
 	maxStepRetries = 2 // 1 initial run + 2 retries = 3 executions per logical step.
 
 	taskColumns = `
-		t.task_id, t.job_id, t.case_id,
-		(SELECT config_version FROM eval_jobs j WHERE j.job_id = t.job_id),
+		t.task_id, t.job_id, t.case_id, j.config_version,
 		coalesce(t.worker_id, ''), t.attempt_id, t.current_step, t.retries,
-		t.case_json, t.step_context_json, t.trial_idx,
-		(SELECT mode FROM eval_jobs j WHERE j.job_id = t.job_id),
-		(SELECT is_sealed FROM eval_jobs j WHERE j.job_id = t.job_id)`
+		t.case_json, t.step_context_json, t.trial_idx, j.mode, j.is_sealed`
+	taskFrom = ` FROM eval_tasks t JOIN eval_jobs j ON j.job_id = t.job_id `
 
 	// Fencing Token CAS guard: rejects zombie workers whose attempt or lease expired.
 	ownerGuard = `
 		task_id = $1 AND attempt_id = $2 AND current_step = $3
-		AND worker_id = $4 AND status = 'RUNNING' AND lease_expire_at > clock_timestamp()`
+		AND worker_id = $4 AND t.status = 'RUNNING' AND lease_expire_at > clock_timestamp()`
 )
 
 type ReplyReducer func(task Task, reply protocol.InferenceReply) (nextState json.RawMessage, failReason string)
@@ -39,6 +37,7 @@ type Store struct {
 	DB             *pgxpool.Pool
 	Metrics        *StoreMetrics
 	OnTerminalFail TerminalFailHook
+	LeaseTTL       time.Duration
 }
 
 type StoreMetrics struct {
@@ -57,13 +56,31 @@ func (m *StoreMetrics) RegisterMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(m.fencingRejected, m.leaseReclaimed)
 }
 
-func scanTask(row pgx.Row) (*Task, error) {
-	var t Task
-	err := row.Scan(
+func (s Store) LeaseDuration() time.Duration {
+	if s.LeaseTTL > 0 {
+		return s.LeaseTTL
+	}
+	return 30 * time.Second
+}
+
+func (s Store) recordFencingRejected(op string) {
+	if s.Metrics != nil {
+		s.Metrics.fencingRejected.WithLabelValues(op).Inc()
+	}
+}
+
+func scanTaskRow(row pgx.Row, t *Task, extra ...any) error {
+	fields := []any{
 		&t.ID, &t.JobID, &t.ItemKey, &t.ConfigVersion,
 		&t.WorkerID, &t.Attempt, &t.Step, &t.Retries,
 		&t.SpecJSON, &t.StateJSON, &t.TrialIdx, &t.Mode, &t.IsSealed,
-	)
+	}
+	return row.Scan(append(fields, extra...)...)
+}
+
+func scanTask(row pgx.Row) (*Task, error) {
+	var t Task
+	err := scanTaskRow(row, &t)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -74,42 +91,42 @@ func scanTask(row pgx.Row) (*Task, error) {
 }
 
 // Claim dynamically steals one PENDING task, increments its Fencing Token (attempt_id),
-// and grants a 30-second execution lease.
+// and grants an execution lease.
 func (s Store) Claim(ctx context.Context, workerID string) (*Task, error) {
 	const query = `
 		WITH next AS (
-			SELECT task_id FROM eval_tasks
+			SELECT t.task_id, t.job_id FROM eval_tasks t
 			WHERE status = 'PENDING'
 			ORDER BY task_id
 			LIMIT 1
-			FOR UPDATE SKIP LOCKED
+			FOR UPDATE OF t SKIP LOCKED
 		)
 		UPDATE eval_tasks t
 		SET worker_id       = $1,
 		    status          = 'RUNNING',
 		    attempt_id      = attempt_id + 1,
 		    first_started   = coalesce(first_started, now()),
-		    lease_expire_at = now() + interval '30 seconds',
+		    lease_expire_at = now() + make_interval(secs => $2),
 		    heartbeat_at    = now()
-		FROM next
+		FROM next JOIN eval_jobs j ON j.job_id = next.job_id
 		WHERE t.task_id = next.task_id
 		RETURNING ` + taskColumns
-	return scanTask(s.DB.QueryRow(ctx, query, workerID))
+	return scanTask(s.DB.QueryRow(ctx, query, workerID, s.LeaseDuration().Seconds()))
 }
 
-// Advance commits a completed step and renews the 30-second task lease via Fencing Token CAS.
+// Advance commits a completed step and renews the task lease via Fencing Token CAS.
 func (s Store) Advance(ctx context.Context, task Task, state json.RawMessage) (bool, error) {
 	const query = `
-		UPDATE eval_tasks
+		UPDATE eval_tasks t
 		SET current_step      = current_step + 1,
 		    retries           = 0,
 		    step_context_json = $5,
-		    lease_expire_at   = now() + interval '30 seconds',
+		    lease_expire_at   = now() + make_interval(secs => $6),
 		    heartbeat_at      = now()
 		WHERE ` + ownerGuard
-	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, state)
-	if err == nil && cmd.RowsAffected() == 0 && s.Metrics != nil {
-		s.Metrics.fencingRejected.WithLabelValues("advance").Inc()
+	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, state, s.LeaseDuration().Seconds())
+	if err == nil && cmd.RowsAffected() == 0 {
+		s.recordFencingRejected("advance")
 	}
 	return cmd.RowsAffected() == 1, err
 }
@@ -120,13 +137,13 @@ func (s Store) RenewLease(ctx context.Context, task Task, ttl time.Duration) (bo
 		return false, errors.New("lease TTL must be positive")
 	}
 	const query = `
-		UPDATE eval_tasks
+		UPDATE eval_tasks t
 		SET lease_expire_at = now() + make_interval(secs => $5),
 		    heartbeat_at = now()
 		WHERE ` + ownerGuard
 	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, ttl.Seconds())
-	if err == nil && cmd.RowsAffected() == 0 && s.Metrics != nil {
-		s.Metrics.fencingRejected.WithLabelValues("renew").Inc()
+	if err == nil && cmd.RowsAffected() == 0 {
+		s.recordFencingRejected("renew")
 	}
 	return cmd.RowsAffected() == 1, err
 }
@@ -145,7 +162,7 @@ func (s Store) AbortPendingTasks(ctx context.Context, jobID string) (int64, erro
 // atomically in PostgreSQL so a crash before Kafka publication cannot drop the call.
 func (s Store) Wait(ctx context.Context, task Task, req protocol.InferenceRequest) (bool, error) {
 	const query = `
-		UPDATE eval_tasks
+		UPDATE eval_tasks t
 		SET status          = 'WAITING_LLM',
 		    worker_id       = NULL,
 		    wait_id         = $5,
@@ -153,11 +170,11 @@ func (s Store) Wait(ctx context.Context, task Task, req protocol.InferenceReques
 		    wait_deadline   = $7,
 		    step_context_json = $8,
 		    published       = false,
-		    lease_expire_at = least(now() + interval '30 seconds', $7)
+		    lease_expire_at = least(now() + make_interval(secs => $9), $7)
 		WHERE ` + ownerGuard
-	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, req.RequestID, req, req.Deadline, task.StateJSON)
-	if err == nil && cmd.RowsAffected() == 0 && s.Metrics != nil {
-		s.Metrics.fencingRejected.WithLabelValues("wait").Inc()
+	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, req.RequestID, req, req.Deadline, task.StateJSON, s.LeaseDuration().Seconds())
+	if err == nil && cmd.RowsAffected() == 0 {
+		s.recordFencingRejected("wait")
 	}
 	return cmd.RowsAffected() == 1, err
 }
@@ -207,14 +224,13 @@ func (s Store) Resume(ctx context.Context, reply protocol.InferenceReply, worker
 	defer tx.Rollback(ctx)
 
 	task, err := scanTask(tx.QueryRow(ctx, `
-		SELECT `+taskColumns+`
-		FROM eval_tasks t
+		SELECT `+taskColumns+taskFrom+`
 		WHERE task_id = $1 AND attempt_id = $2 AND current_step = $3
-		  AND wait_id = $4 AND status = 'WAITING_LLM' AND wait_deadline > clock_timestamp()
-		FOR UPDATE`, reply.TaskID(), reply.AttemptID(), reply.Step(), reply.RequestID))
+		  AND wait_id = $4 AND t.status = 'WAITING_LLM' AND wait_deadline > clock_timestamp()
+		FOR UPDATE OF t`, reply.TaskID(), reply.AttemptID(), reply.Step(), reply.RequestID))
 	if err != nil || task == nil {
-		if err == nil && s.Metrics != nil {
-			s.Metrics.fencingRejected.WithLabelValues("resume").Inc()
+		if err == nil {
+			s.recordFencingRejected("resume")
 		}
 		return nil, err
 	}
@@ -238,13 +254,13 @@ func (s Store) Resume(ctx context.Context, reply protocol.InferenceReply, worker
 		    step_context_json = $4,
 		    retries           = 0,
 		    status            = 'RUNNING',
-		    lease_expire_at   = now() + interval '30 seconds',
+		    lease_expire_at   = now() + make_interval(secs => $5),
 		    heartbeat_at      = now(),
 		    wait_id           = NULL,
 		    wait_request      = NULL,
 		    wait_deadline     = NULL,
 		    published         = false
-		WHERE task_id = $1`, task.ID, workerID, task.Step, task.StateJSON)
+		WHERE task_id = $1`, task.ID, workerID, task.Step, task.StateJSON, s.LeaseDuration().Seconds())
 	if err != nil {
 		return nil, err
 	}
@@ -268,27 +284,29 @@ func finishLocked(ctx context.Context, tx pgx.Tx, task Task, status string, onFi
 	return onFinish(ctx, tx, task, latencyMS)
 }
 
+func (s Store) withOwnedTask(ctx context.Context, task Task, op string, fn func(pgx.Tx, Task) error) (bool, error) {
+	owned := false
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		locked, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+taskFrom+`WHERE `+ownerGuard+` FOR UPDATE OF t`,
+			task.ID, task.Attempt, task.Step, task.WorkerID))
+		if err != nil {
+			return err
+		}
+		if locked == nil {
+			s.recordFencingRejected(op)
+			return nil
+		}
+		owned = true
+		return fn(tx, *locked)
+	})
+	return owned && err == nil, err
+}
+
 // Finish commits the terminal transition and its result under the same owner lock.
 func (s Store) Finish(ctx context.Context, task Task, status string, onFinish FinishHook) (bool, error) {
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback(ctx)
-
-	locked, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM eval_tasks t WHERE `+ownerGuard+` FOR UPDATE`,
-		task.ID, task.Attempt, task.Step, task.WorkerID))
-	if err != nil || locked == nil {
-		if err == nil && s.Metrics != nil {
-			s.Metrics.fencingRejected.WithLabelValues("finish").Inc()
-		}
-		return false, err
-	}
-	if err := finishLocked(ctx, tx, *locked, status, onFinish); err != nil {
-		return false, err
-	}
-	err = tx.Commit(ctx)
-	return err == nil, err
+	return s.withOwnedTask(ctx, task, "finish", func(tx pgx.Tx, locked Task) error {
+		return finishLocked(ctx, tx, locked, status, onFinish)
+	})
 }
 
 func (s Store) retryLocked(ctx context.Context, tx pgx.Tx, task Task, reason string) error {
@@ -314,24 +332,10 @@ func (s Store) retryLocked(ctx context.Context, tx pgx.Tx, task Task, reason str
 
 // Retry reschedules a task owned by task.WorkerID or transitions it to FAILED after max retries.
 func (s Store) Retry(ctx context.Context, task Task, reason string) error {
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	locked, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM eval_tasks t WHERE `+ownerGuard+` FOR UPDATE`,
-		task.ID, task.Attempt, task.Step, task.WorkerID))
-	if err != nil || locked == nil {
-		if err == nil && s.Metrics != nil {
-			s.Metrics.fencingRejected.WithLabelValues("retry").Inc()
-		}
-		return err
-	}
-	if err := s.retryLocked(ctx, tx, *locked, reason); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	_, err := s.withOwnedTask(ctx, task, "retry", func(tx pgx.Tx, locked Task) error {
+		return s.retryLocked(ctx, tx, locked, reason)
+	})
+	return err
 }
 
 // Release gracefully hands back all RUNNING tasks owned by workerID on shutdown.
@@ -364,63 +368,48 @@ func (s Store) recover(ctx context.Context, deadWorker string) error {
 	}
 
 	for {
-		tx, err := s.DB.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		stepErr := func() error {
-			defer tx.Rollback(ctx)
+		var reclaimed string
+		stepErr := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 			row := tx.QueryRow(ctx, `
-				SELECT `+taskColumns+`, t.status
-				FROM eval_tasks t
+				SELECT `+taskColumns+`, t.status`+taskFrom+`
 				WHERE `+condition+`
 				LIMIT 1
-				FOR UPDATE SKIP LOCKED`, args...)
+				FOR UPDATE OF t SKIP LOCKED`, args...)
 			var task Task
 			var status string
-			if err := row.Scan(
-				&task.ID, &task.JobID, &task.ItemKey, &task.ConfigVersion,
-				&task.WorkerID, &task.Attempt, &task.Step, &task.Retries,
-				&task.SpecJSON, &task.StateJSON, &task.TrialIdx, &task.Mode, &task.IsSealed, &status,
-			); err != nil {
+			if err := scanTaskRow(row, &task, &status); err != nil {
 				return err
 			}
 			taskReason := reason
 			if status == TaskWaitingLLM {
 				cmd, err := tx.Exec(ctx, `
 					UPDATE eval_tasks
-					SET lease_expire_at = least(now() + interval '30 seconds', wait_deadline)
-					WHERE task_id = $1 AND wait_deadline > now()`, task.ID)
+					SET lease_expire_at = least(now() + make_interval(secs => $2), wait_deadline)
+					WHERE task_id = $1 AND wait_deadline > now()`, task.ID, s.LeaseDuration().Seconds())
 				if err != nil {
 					return err
 				}
 				if cmd.RowsAffected() == 1 {
-					return tx.Commit(ctx)
+					return nil
 				}
 				taskReason = "model reply deadline exceeded"
 			}
-			if err := s.retryLocked(ctx, tx, task, taskReason); err != nil {
-				return err
+			reclaimed = "step_timeout"
+			if deadWorker != "" {
+				reclaimed = "dead_worker"
+			} else if status == TaskWaitingLLM {
+				reclaimed = "wait_timeout"
 			}
-			if err := tx.Commit(ctx); err != nil {
-				return err
-			}
-			if s.Metrics != nil {
-				label := "step_timeout"
-				if deadWorker != "" {
-					label = "dead_worker"
-				} else if status == TaskWaitingLLM {
-					label = "wait_timeout"
-				}
-				s.Metrics.leaseReclaimed.WithLabelValues(label).Inc()
-			}
-			return nil
-		}()
+			return s.retryLocked(ctx, tx, task, taskReason)
+		})
 		if errors.Is(stepErr, pgx.ErrNoRows) {
 			return nil
 		}
 		if stepErr != nil {
 			return fmt.Errorf("recover tasks (%s): %w", deadWorker, stepErr)
+		}
+		if s.Metrics != nil && reclaimed != "" {
+			s.Metrics.leaseReclaimed.WithLabelValues(reclaimed).Inc()
 		}
 	}
 }

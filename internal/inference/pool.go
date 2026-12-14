@@ -27,10 +27,6 @@ type workItem struct {
 	ack     func(error)
 }
 
-type completedSignal struct {
-	lane int
-}
-
 type retrySignal struct {
 	lane int
 	item *workItem
@@ -48,6 +44,7 @@ type modelStats struct {
 // and distributed Redis Lua RPM/TPM token buckets.
 type Consumer struct {
 	bus         *Bus
+	limiter     QuotaLimiter
 	models      *model.Registry
 	httpClient  *http.Client
 	slotCfg     SlotConfig
@@ -63,6 +60,7 @@ func NewConsumer(b *Bus, models *model.Registry, slotCfg SlotConfig) *Consumer {
 	}
 	return &Consumer{
 		bus:         b,
+		limiter:     RedisQuotaLimiter{Client: b.cache},
 		models:      models,
 		httpClient:  platform.Client(0),
 		slotCfg:     slotCfg.normalized(),
@@ -137,122 +135,162 @@ func (c *Consumer) runModel(parent context.Context, spec model.Spec) error {
 	return group.Wait()
 }
 
+type laneState struct {
+	queue     <-chan *workItem
+	head      *workItem
+	retries   []*workItem
+	inflight  int
+	timer     *time.Timer
+	backoff   <-chan time.Time
+	until     time.Time
+	quotaWait time.Duration
+}
+
+func (l *laneState) clearBackoff() {
+	if l.timer != nil {
+		l.timer.Stop()
+	}
+	l.backoff = nil
+}
+
+func (l *laneState) setBackoff(delay time.Duration) {
+	if l.timer == nil {
+		l.timer = time.NewTimer(delay)
+	} else {
+		l.timer.Reset(delay)
+	}
+	l.backoff = l.timer.C
+	l.until = time.Now().Add(delay)
+	l.quotaWait += delay
+}
+
+func (l *laneState) popHead() *workItem {
+	if l.head != nil {
+		return l.head
+	}
+	if len(l.retries) == 0 {
+		select {
+		case l.head = <-l.queue:
+		default:
+		}
+		return l.head
+	}
+	l.head = l.retries[0]
+	l.retries[0] = nil
+	if len(l.retries) == 1 {
+		l.retries = l.retries[:0]
+	} else {
+		l.retries = l.retries[1:]
+	}
+	return l.head
+}
+
+func (l *laneState) ready() bool {
+	for h := l.popHead(); h != nil && h.ctx.Err() != nil; h = l.popHead() {
+		l.clearBackoff()
+		l.quotaWait = 0
+		l.head = nil
+	}
+	// A runnable peer may keep the scheduler out of its blocking select.
+	if l.backoff != nil && !time.Now().Before(l.until) {
+		l.clearBackoff()
+	}
+	return l.head != nil && l.backoff == nil
+}
+
+type modelPool struct {
+	bus    *Bus
+	spec   model.Spec
+	client model.Client
+	stats  *modelStats
+	lanes  [2]laneState
+	done   chan int
+	retry  chan retrySignal
+}
+
+func (p *modelPool) drainSignals() {
+	for {
+		select {
+		case lane := <-p.done:
+			p.lanes[lane].inflight--
+		case r := <-p.retry:
+			l := &p.lanes[r.lane]
+			l.retries = append(l.retries, r.item)
+		default:
+			return
+		}
+	}
+}
+
+func (p *modelPool) wait(ctx context.Context) {
+	var queues [2]<-chan *workItem
+	var revoked [2]<-chan struct{}
+	for i := range p.lanes {
+		l := &p.lanes[i]
+		if l.head == nil {
+			queues[i] = l.queue
+		} else {
+			revoked[i] = l.head.ctx.Done()
+		}
+	}
+	select {
+	case lane := <-p.done:
+		p.lanes[lane].inflight--
+	case r := <-p.retry:
+		l := &p.lanes[r.lane]
+		l.retries = append(l.retries, r.item)
+	case p.lanes[onlineLane].head = <-queues[onlineLane]:
+	case p.lanes[evalLane].head = <-queues[evalLane]:
+	case <-p.lanes[onlineLane].backoff:
+		p.lanes[onlineLane].backoff = nil
+	case <-p.lanes[evalLane].backoff:
+		p.lanes[evalLane].backoff = nil
+	case <-revoked[onlineLane]:
+	case <-revoked[evalLane]:
+	case <-ctx.Done():
+	}
+}
+
+type admission struct {
+	cost         int
+	rejectReason string
+	selectedAt   time.Time
+	bothReady    bool
+	waited       time.Duration
+}
+
 func (c *Consumer) scheduleModel(ctx context.Context, spec model.Spec, queues [2]chan *workItem, stop context.CancelFunc) error {
 	fair := NewFairSlotScheduler(c.slotCfg)
-	stats := c.stats[spec.ID]
 	client, _ := c.models.ClientFor(spec.ID, c.httpClient)
-
-	var heads [2]*workItem
-	var retries [2][]*workItem
-	var inflight [2]int
-	var backoffTimer [2]*time.Timer
-	var backoffCh [2]<-chan time.Time
-	var backoffUntil [2]time.Time
-	var quotaWait [2]time.Duration
+	p := modelPool{
+		bus: c.bus, spec: spec, client: client, stats: c.stats[spec.ID],
+		done: make(chan int, fair.TotalSlots()), retry: make(chan retrySignal, fair.TotalSlots()),
+	}
 	var activeCalls sync.WaitGroup
 	defer activeCalls.Wait()
 	defer stop()
-
-	clearBackoff := func(lane int) {
-		if timer := backoffTimer[lane]; timer != nil && !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		backoffCh[lane] = nil
+	for i, q := range queues {
+		p.lanes[i].queue = q
+		defer p.lanes[i].clearBackoff()
 	}
-	defer func() {
-		for lane := range backoffTimer {
-			clearBackoff(lane)
-		}
-	}()
-
-	doneCh := make(chan completedSignal, fair.TotalSlots())
-	retryCh := make(chan retrySignal, fair.TotalSlots())
-
-	popHead := func(lane int) *workItem {
-		if heads[lane] != nil {
-			return heads[lane]
-		}
-		if len(retries[lane]) > 0 {
-			heads[lane] = retries[lane][0]
-			retries[lane] = retries[lane][1:]
-			return heads[lane]
-		}
-		select {
-		case heads[lane] = <-queues[lane]:
-		default:
-		}
-		return heads[lane]
-	}
-
 	for ctx.Err() == nil {
-		// Drain any non-blocking completion/retry signals first so slot counts stay fresh.
-		for draining := true; draining; {
-			select {
-			case sig := <-doneCh:
-				inflight[sig.lane]--
-			case r := <-retryCh:
-				retries[r.lane] = append(retries[r.lane], r.item)
-			default:
-				draining = false
-			}
-		}
-
-		var revoked [2]<-chan struct{}
-		for i := range heads {
-			for h := popHead(i); h != nil && h.ctx.Err() != nil; h = popHead(i) {
-				clearBackoff(i)
-				quotaWait[i] = 0
-				heads[i] = nil
-			}
-			if heads[i] != nil {
-				revoked[i] = heads[i].ctx.Done()
-			}
-			// A continuously runnable peer can keep us out of the blocking select.
-			if backoffCh[i] != nil && !time.Now().Before(backoffUntil[i]) {
-				clearBackoff(i)
-			}
-		}
-
-		onlineReady := heads[onlineLane] != nil && backoffCh[onlineLane] == nil
-		evalReady := heads[evalLane] != nil && backoffCh[evalLane] == nil
-		lane := fair.Choose(onlineReady, evalReady, inflight[onlineLane], inflight[evalLane])
+		p.drainSignals()
+		online, eval := &p.lanes[onlineLane], &p.lanes[evalLane]
+		onlineReady, evalReady := online.ready(), eval.ready()
+		lane := fair.Choose(onlineReady, evalReady, online.inflight, eval.inflight)
 		if lane < 0 {
-			var onlineCh, evalCh <-chan *workItem
-			if heads[onlineLane] == nil {
-				onlineCh = queues[onlineLane]
-			}
-			if heads[evalLane] == nil {
-				evalCh = queues[evalLane]
-			}
-			select {
-			case heads[onlineLane] = <-onlineCh:
-			case heads[evalLane] = <-evalCh:
-			case <-backoffCh[onlineLane]:
-				backoffCh[onlineLane] = nil
-			case <-backoffCh[evalLane]:
-				backoffCh[evalLane] = nil
-			case <-revoked[onlineLane]:
-			case <-revoked[evalLane]:
-			case sig := <-doneCh:
-				inflight[sig.lane]--
-			case r := <-retryCh:
-				retries[r.lane] = append(retries[r.lane], r.item)
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+			p.wait(ctx)
 			continue
 		}
-
-		item := heads[lane]
-		selectedAt := time.Now()
-		cost := model.ReserveTokens(item.request.Input)
-		rejectReason := validateRequest(item.request, spec.Limits(), cost)
-
-		if rejectReason == "" {
-			delay, err := c.bus.limiter.Reserve(item.ctx, spec.Provider, spec.ID, spec.Limits(), cost)
+		l := &p.lanes[lane]
+		item := l.head
+		a := admission{
+			selectedAt: time.Now(), cost: model.ReserveTokens(item.request.Input),
+			bothReady: onlineReady && evalReady, waited: l.quotaWait,
+		}
+		a.rejectReason = validateRequest(item.request, spec.Limits(), a.cost)
+		if a.rejectReason == "" {
+			delay, err := c.limiter.Reserve(item.ctx, spec.Provider, spec.ID, spec.Limits(), a.cost)
 			if item.ctx.Err() != nil {
 				continue
 			}
@@ -260,44 +298,32 @@ func (c *Consumer) scheduleModel(ctx context.Context, spec model.Spec, queues [2
 				return err
 			}
 			if delay > 0 {
-				backoffUntil[lane] = time.Now().Add(delay)
-				if backoffUntil[lane].Before(item.request.Deadline) {
-					if backoffTimer[lane] == nil {
-						backoffTimer[lane] = time.NewTimer(delay)
-					} else {
-						backoffTimer[lane].Reset(delay)
-					}
-					backoffCh[lane] = backoffTimer[lane].C
-					quotaWait[lane] += delay
+				if time.Now().Add(delay).Before(item.request.Deadline) {
+					l.setBackoff(delay)
 					continue
 				}
-				rejectReason = "model request deadline exceeded"
+				a.rejectReason = "model request deadline exceeded"
 			}
 		}
-
-		waited := quotaWait[lane]
-		quotaWait[lane] = 0
-		stats.waitMS[lane].Add(waited.Milliseconds())
-		bothReady := onlineReady && evalReady
-		heads[lane] = nil
-		fair.RecordGrant(lane, bothReady)
-		inflight[lane]++
-
-		if rejectReason == "" {
+		p.stats.waitMS[lane].Add(a.waited.Milliseconds())
+		l.quotaWait = 0
+		l.head = nil
+		l.inflight++
+		fair.RecordGrant(lane, a.bothReady)
+		if a.rejectReason == "" {
 			sizeBucket := "short"
-			if cost >= 512 {
+			if a.cost >= 512 {
 				sizeBucket = "long"
 			}
 			c.queueWaitMS.WithLabelValues(spec.ID, laneNames[lane], sizeBucket).Observe(float64(time.Since(item.queued).Milliseconds()))
-			stats.running[lane].Add(1)
-			stats.starts[lane].Add(1)
-			stats.tokens[lane].Add(int64(cost))
+			p.stats.running[lane].Add(1)
+			p.stats.starts[lane].Add(1)
+			p.stats.tokens[lane].Add(int64(a.cost))
 		}
-
 		activeCalls.Add(1)
 		go func() {
 			defer activeCalls.Done()
-			c.executeItem(ctx, spec, client, lane, item, cost, rejectReason, selectedAt, bothReady, waited, stats, doneCh, retryCh)
+			p.executeItem(ctx, lane, item, a)
 		}()
 	}
 	return ctx.Err()
@@ -316,39 +342,26 @@ func validateRequest(req protocol.InferenceRequest, limits model.Limits, cost in
 	}
 }
 
-func (c *Consumer) executeItem(
-	ctx context.Context,
-	spec model.Spec,
-	client model.Client,
-	lane int,
-	item *workItem,
-	cost int,
-	rejectReason string,
-	selectedAt time.Time,
-	bothReady bool,
-	waited time.Duration,
-	stats *modelStats,
-	doneCh chan<- completedSignal,
-	retryCh chan<- retrySignal,
-) {
+func (p *modelPool) executeItem(ctx context.Context, lane int, item *workItem, a admission) {
+	stats := p.stats
 	callCtx, span := otel.Tracer("model-consumer").Start(item.ctx, "inference.attempt", trace.WithAttributes(
 		attribute.String("request", item.request.RequestID),
-		attribute.String("model", spec.ID),
+		attribute.String("model", p.spec.ID),
 		attribute.String("lane", laneNames[lane]),
-		attribute.Int("reserved", cost),
+		attribute.Int("reserved", a.cost),
 		attribute.Int64("queued_ms", item.queued.UnixMilli()),
-		attribute.Int64("selection_ns", selectedAt.UnixNano()),
-		attribute.Bool("both_backlogged", bothReady),
-		attribute.Int64("quota_wait_ms", waited.Milliseconds()),
+		attribute.Int64("selection_ns", a.selectedAt.UnixNano()),
+		attribute.Bool("both_backlogged", a.bothReady),
+		attribute.Int64("quota_wait_ms", a.waited.Milliseconds()),
 		attribute.Int64("online_inflight", stats.running[onlineLane].Load()),
 		attribute.Int64("eval_inflight", stats.running[evalLane].Load()),
 	))
 	defer span.End()
 
-	reply := protocol.InferenceReply{InferenceRequest: item.request, Error: rejectReason}
-	if rejectReason == "" {
+	reply := protocol.InferenceReply{InferenceRequest: item.request, Error: a.rejectReason}
+	if a.rejectReason == "" {
 		reqCtx, cancel := context.WithDeadline(callCtx, item.request.Deadline)
-		comp, err := client.Complete(reqCtx, item.request.Input)
+		comp, err := p.client.Complete(reqCtx, item.request.Input)
 		cancel()
 		stats.running[lane].Add(-1)
 
@@ -357,7 +370,7 @@ func (c *Consumer) executeItem(
 			if retry, backoff := classifyRetry(err, stats, lane); retry && time.Now().Add(backoff).Before(item.request.Deadline) {
 				span.SetAttributes(attribute.String("error", err.Error()), attribute.Bool("retry", true))
 				select {
-				case doneCh <- completedSignal{lane: lane}:
+				case p.done <- lane:
 				case <-ctx.Done():
 					return
 				}
@@ -369,7 +382,7 @@ func (c *Consumer) executeItem(
 					return
 				}
 				select {
-				case retryCh <- retrySignal{lane: lane, item: item}:
+				case p.retry <- retrySignal{lane: lane, item: item}:
 				case <-item.ctx.Done():
 				}
 				return
@@ -386,10 +399,10 @@ func (c *Consumer) executeItem(
 	if reply.Error != "" {
 		span.SetAttributes(attribute.String("error", reply.Error))
 	}
-	err := c.bus.respond(callCtx, reply)
+	err := p.bus.respond(callCtx, reply)
 	item.ack(err)
 	select {
-	case doneCh <- completedSignal{lane: lane}:
+	case p.done <- lane:
 	case <-ctx.Done():
 	}
 }

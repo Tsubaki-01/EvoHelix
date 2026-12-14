@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -27,20 +26,6 @@ func (a Agent) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/invoke", a.serve)
 	return mux
-}
-
-// Keep execution headers local to the invocation, including calls through model.Client.
-type headerTransport struct {
-	http.RoundTripper
-	headers map[string]string
-}
-
-func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	req := r.Clone(r.Context())
-	for name, value := range t.headers {
-		req.Header.Set(name, value)
-	}
-	return t.RoundTripper.RoundTrip(req)
 }
 
 func callTool(ctx context.Context, client *http.Client, base string, call protocol.ToolCall, occurrence int) (protocol.InvokeStep, string, error) {
@@ -75,15 +60,14 @@ func (a Agent) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	var payload protocol.AgentConfigPayload
 	if len(req.ConfigPayload) > 0 {
-		if err := json.Unmarshal(req.ConfigPayload, &payload); err != nil {
+		var err error
+		payload, err = protocol.DecodeAgentConfig(protocol.ConfigEnvelope{Model: req.ConfigModel, Payload: req.ConfigPayload})
+		if err != nil {
 			platform.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
-
-	client := *cmp.Or(a.Model.HTTP, http.DefaultClient)
-	client.Transport = headerTransport{cmp.Or(client.Transport, http.DefaultTransport), req.InjectHeaders}
-	a.Model.HTTP = &client
+	a.Model.HTTP = platform.WithHeaders(a.Model.HTTP, req.InjectHeaders)
 	if base := strings.TrimRight(req.Endpoints.LLMBaseURL, "/"); base != "" {
 		a.Model.BaseURL = strings.TrimSuffix(base, "/v1") + "/v1"
 	}
@@ -98,7 +82,7 @@ func (a Agent) serve(w http.ResponseWriter, r *http.Request) {
 	occurrences := make(map[string]int)
 	for _, call := range req.Tools {
 		key := call.Name + "\x00" + string(call.Args)
-		step, body, err := callTool(r.Context(), &client, toolBase, call, occurrences[key])
+		step, body, err := callTool(r.Context(), a.Model.HTTP, toolBase, call, occurrences[key])
 		if err != nil {
 			platform.WriteError(w, http.StatusBadGateway, err.Error())
 			return

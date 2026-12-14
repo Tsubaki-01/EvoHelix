@@ -2,6 +2,9 @@ package protocol
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 )
@@ -62,6 +65,56 @@ type EvalCase struct {
 type Dataset struct {
 	Cases        []EvalCase `json:"cases"`
 	JudgeVersion string     `json:"judge_version,omitempty"`
+}
+
+func ValidateDataset(d Dataset, redactCaseIDs bool) error {
+	if len(d.Cases) == 0 {
+		return errors.New("dataset has no cases")
+	}
+	seen := make(map[string]bool, len(d.Cases))
+	for _, c := range d.Cases {
+		if c.ID == "" || seen[c.ID] {
+			if redactCaseIDs {
+				return errors.New("empty or duplicate sealed case_id")
+			}
+			return fmt.Errorf("empty or duplicate case_id %q", c.ID)
+		}
+		seen[c.ID] = true
+		if err := validateCase(c); err != nil {
+			if redactCaseIDs {
+				return errors.New("invalid sealed case")
+			}
+			return fmt.Errorf("case %s: %w", c.ID, err)
+		}
+	}
+	return nil
+}
+
+func validateCase(c EvalCase) error {
+	if c.Input == "" && c.InputRef == "" {
+		return errors.New("requires input or input_ref")
+	}
+	if len(c.Tools) > 0 && c.RecordingSetID == "" {
+		return errors.New("with tools requires recording_set_id")
+	}
+	if !c.Oracle.HasScoringRule() && c.Code == nil {
+		return errors.New("requires a scoring oracle or code check")
+	}
+	if c.Code != nil && len(c.Code.Command) == 0 {
+		return errors.New("code requires a command")
+	}
+	if c.Oracle.Pattern != "" {
+		if _, err := regexp.Compile(c.Oracle.Pattern); err != nil {
+			return fmt.Errorf("invalid pattern: %w", err)
+		}
+	}
+	if c.Oracle.HasRubric() && (c.Oracle.JudgeThreshold() < 0 || c.Oracle.JudgeThreshold() > 1) {
+		return errors.New("judge threshold must be in [0, 1]")
+	}
+	if len(c.Oracle.RubricItems) > 0 {
+		return ValidateRubric(c.Oracle.RubricItems)
+	}
+	return nil
 }
 
 type DatasetSummary struct {

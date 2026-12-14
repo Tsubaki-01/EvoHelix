@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
@@ -169,7 +170,6 @@ func (s releaseStore) checkConvergence(ctx context.Context, rel *Release, partic
 			}
 			readyAt = &t
 		}
-		rel.Started = readyAt
 
 		nextStatus := rel.Status
 		if readyAt != nil {
@@ -181,6 +181,10 @@ func (s releaseStore) checkConvergence(ctx context.Context, rel *Release, partic
 			}
 		}
 
+		sameStart := rel.Started == readyAt || (rel.Started != nil && readyAt != nil && rel.Started.Equal(*readyAt))
+		if sameStart && rel.Status == nextStatus && slices.Equal(rel.Participants, participants) {
+			return nil
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE config_releases
 			SET started_at = $2, status = $3, gateway_instances = $4
@@ -188,7 +192,7 @@ func (s releaseStore) checkConvergence(ctx context.Context, rel *Release, partic
 			rel.Generation, readyAt, nextStatus, participants); err != nil {
 			return err
 		}
-		rel.Status = nextStatus
+		rel.Started, rel.Status, rel.Participants = readyAt, nextStatus, slices.Clone(participants)
 
 		if readyAt != nil {
 			_, err = tx.Exec(ctx,
@@ -234,6 +238,9 @@ func (s releaseStore) recordDecision(
 
 		// Before advancing an active CANARY tier, re-verify no gateway fell behind and no slow hit is pending.
 		if !rollback && rel.Status == "CANARY" {
+			if len(participants) == 0 {
+				return nil
+			}
 			var drifted bool
 			if err := tx.QueryRow(ctx, `
 				SELECT EXISTS(

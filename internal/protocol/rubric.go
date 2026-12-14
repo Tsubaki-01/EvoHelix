@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -89,24 +90,66 @@ type RunComparison struct {
 	P99Delta        int64    `json:"p99_delta"`
 }
 
+var defaultWeights = map[string]float64{RubricEssential: 3, RubricImportant: 1, RubricPitfall: 2, RubricVeto: 1}
+
+func ValidateRubric(items []RubricItem) error {
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		if strings.TrimSpace(item.ID) == "" || seen[item.ID] {
+			return fmt.Errorf("empty or duplicate rubric id %q", item.ID)
+		}
+		seen[item.ID] = true
+		if _, ok := defaultWeights[item.Level]; !ok {
+			return fmt.Errorf("invalid rubric level %q for %s", item.Level, item.ID)
+		}
+	}
+	return nil
+}
+
+func ParseRubricResults(items []RubricItem, raw string) ([]RubricItemResult, error) {
+	var parsed struct {
+		Items []struct {
+			ID       string `json:"id"`
+			Passed   *bool  `json:"passed"`
+			Evidence string `json:"evidence"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, err
+	}
+	if len(parsed.Items) == 0 {
+		return nil, errors.New("missing judge items")
+	}
+	levels := make(map[string]string, len(items))
+	for _, item := range items {
+		levels[item.ID] = item.Level
+	}
+	results := make([]RubricItemResult, len(parsed.Items))
+	for i, item := range parsed.Items {
+		level, ok := levels[item.ID]
+		if !ok || item.Passed == nil {
+			return nil, fmt.Errorf("invalid or duplicate judge item %q", item.ID)
+		}
+		delete(levels, item.ID)
+		results[i] = RubricItemResult{
+			ID: item.ID, Level: level, Passed: *item.Passed, Evidence: item.Evidence,
+		}
+	}
+	return results, nil
+}
+
 func ScoreRubric(items []RubricItem, results []RubricItemResult) (RubricScore, error) {
+	if err := ValidateRubric(items); err != nil {
+		return RubricScore{}, err
+	}
 	passed := make(map[string]bool, len(results))
 	for _, result := range results {
 		passed[result.ID] = result.Passed
 	}
-	defaults := map[string]float64{RubricEssential: 3, RubricImportant: 1, RubricPitfall: 2, RubricVeto: 1}
-	seen := make(map[string]bool, len(items))
 	var score RubricScore
 	var earned, positive, penalty, pitfalls float64
 	for _, item := range items {
-		if strings.TrimSpace(item.ID) == "" || seen[item.ID] {
-			return RubricScore{}, fmt.Errorf("empty or duplicate rubric id %q", item.ID)
-		}
-		seen[item.ID] = true
-		weight, ok := defaults[item.Level]
-		if !ok {
-			return RubricScore{}, fmt.Errorf("invalid rubric level %q for %s", item.Level, item.ID)
-		}
+		weight := defaultWeights[item.Level]
 		if item.Weight > 0 {
 			weight = item.Weight
 		}
@@ -184,24 +227,35 @@ func jsonFields(raw []byte) (map[string]any, error) {
 func CheckWriteIntents(assertions []WriteIntentAssertion, writes []WriteIntent) (bool, []WriteCheckResult) {
 	all := true
 	checks := make([]WriteCheckResult, 0, len(assertions))
+	parsed := make(map[int]map[string]any)
 	for _, a := range assertions {
-		raw, err := json.Marshal(a.ExpectedFields)
-		if err != nil {
-			checks = append(checks, WriteCheckResult{Tool: a.Tool, Reason: err.Error()})
-			all = false
-			continue
+		var expected map[string]any
+		if len(a.ExpectedFields) > 0 {
+			raw, err := json.Marshal(a.ExpectedFields)
+			if err == nil {
+				expected, err = jsonFields(raw)
+			}
+			if err != nil {
+				checks = append(checks, WriteCheckResult{Tool: a.Tool, Reason: err.Error()})
+				all = false
+				continue
+			}
 		}
-		expected, _ := jsonFields(raw)
 		matches := 0
 	writesLoop:
-		for _, w := range writes {
+		for i, w := range writes {
 			if w.Tool != a.Tool {
 				continue
 			}
 			if len(expected) > 0 {
-				args, err := jsonFields(w.Args)
-				if err != nil {
-					continue
+				args, ok := parsed[i]
+				if !ok {
+					var err error
+					args, err = jsonFields(w.Args)
+					parsed[i] = args
+					if err != nil {
+						continue
+					}
 				}
 				for k, want := range expected {
 					if got, ok := args[k]; !ok || !reflect.DeepEqual(got, want) {
@@ -260,41 +314,26 @@ func SummarizeResults(rows []EvalResult, expectedCaseIDs []string, trialsPerCase
 
 type caseCount struct{ passed, total int64 }
 
-func countCases(rows []EvalResult) map[string]caseCount {
-	counts := make(map[string]caseCount)
-	for _, row := range rows {
-		c := counts[row.CaseID]
-		c.total++
-		if row.Passed {
-			c.passed++
-		}
-		counts[row.CaseID] = c
-	}
-	return counts
-}
-
 // SummarizeJobResults includes partial cases, but only a complete case can pass every trial.
 func SummarizeJobResults(rows []EvalResult, trialsPerCase int) RunStats {
+	stats, _ := summarizeJob(rows, trialsPerCase)
+	return stats
+}
+
+func summarizeJob(rows []EvalResult, trialsPerCase int) (RunStats, map[string]caseCount) {
 	s := RunStats{Trials: int64(len(rows)), Sources: make(map[string]int)}
 	if len(rows) == 0 {
-		return s
+		return s, nil
 	}
-	counts := countCases(rows)
-	s.Cases = int64(len(counts))
-	for _, c := range counts {
-		s.PassedTrials += c.passed
-		if c.passed > 0 {
-			s.PassAtK++
-		}
-		if c.passed == int64(max(1, trialsPerCase)) {
-			s.PassPowK++
-		}
-	}
-	s.PassRate = float64(s.PassedTrials) / float64(s.Trials)
-	s.PassAtK /= float64(s.Cases)
-	s.PassPowK /= float64(s.Cases)
+	counts := make(map[string]caseCount)
 	latencies := make([]int64, len(rows))
 	for i, r := range rows {
+		c := counts[r.CaseID]
+		c.total++
+		if r.Passed {
+			c.passed++
+		}
+		counts[r.CaseID] = c
 		if r.ExecutionError != "" {
 			s.ExecutionFailed++
 		}
@@ -310,21 +349,33 @@ func SummarizeJobResults(rows []EvalResult, trialsPerCase int) RunStats {
 			s.Sources[source] += n
 		}
 	}
+	s.Cases = int64(len(counts))
+	for _, c := range counts {
+		s.PassedTrials += c.passed
+		if c.passed > 0 {
+			s.PassAtK++
+		}
+		if c.passed == int64(max(1, trialsPerCase)) {
+			s.PassPowK++
+		}
+	}
+	s.PassRate = float64(s.PassedTrials) / float64(s.Trials)
+	s.PassAtK /= float64(s.Cases)
+	s.PassPowK /= float64(s.Cases)
 	slices.Sort(latencies)
 	s.P99 = latencies[len(rows)-1-len(rows)/100]
-	return s
+	return s, counts
 }
 
 func CompareRuns(baseJobID, candJobID string, baseRows, candRows []EvalResult, baseTrials, candTrials int) RunComparison {
-	base := SummarizeJobResults(baseRows, baseTrials)
-	cand := SummarizeJobResults(candRows, candTrials)
+	base, baseline := summarizeJob(baseRows, baseTrials)
+	cand, candidate := summarizeJob(candRows, candTrials)
 	result := RunComparison{
 		BaselineJobID: baseJobID, CandidateJobID: candJobID, Baseline: base, Candidate: cand,
 		PassRateDelta: cand.PassRate - base.PassRate, PassPowKDelta: cand.PassPowK - base.PassPowK,
 		CostMicrosDelta: cand.CostMicros - base.CostMicros, P99Delta: cand.P99 - base.P99,
 	}
-	baseline := countCases(baseRows)
-	for id, b := range countCases(candRows) {
+	for id, b := range candidate {
 		a, ok := baseline[id]
 		if !ok {
 			continue

@@ -165,6 +165,31 @@ func TestOffloadMixedBatchAccounting(t *testing.T) {
 	}
 }
 
+func TestWALSegmentMetadata(t *testing.T) {
+	for _, name := range []string{"1-2-1.wal", "1-1--1.wal"} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenWAL(dir, 1024, 0); err == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"9-0-1.wal", "10-1-1.wal"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := OpenWAL(dir, 1024, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.sequence != 10 {
+		t.Fatal(w.sequence)
+	}
+}
+
 func TestWALCorruptSegmentQuarantine(t *testing.T) {
 	dir := t.TempDir()
 	w, err := OpenWAL(dir, 1<<20, 0)

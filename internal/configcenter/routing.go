@@ -8,12 +8,10 @@ import (
 	"hash/crc32"
 	"log/slog"
 	"os"
-	"path/filepath"
-	"runtime"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
@@ -104,18 +102,6 @@ func (r *Router) loadLocalSnapshot() error {
 	return nil
 }
 
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	if runtime.GOOS == "windows" && (errors.Is(err, syscall.EINVAL) || errors.Is(err, os.ErrPermission)) {
-		err = nil
-	}
-	return errors.Join(err, d.Close())
-}
-
 func (r *Router) persistStableSnapshot(version string, cfg protocol.ConfigEnvelope) error {
 	if r.snapshotFile == "" {
 		return nil
@@ -125,29 +111,7 @@ func (r *Router) persistStableSnapshot(version string, cfg protocol.ConfigEnvelo
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(r.snapshotFile)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, "stable-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(raw); err == nil {
-		err = tmp.Sync()
-	}
-	closeErr := tmp.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if err := os.Rename(tmp.Name(), r.snapshotFile); err != nil {
-		return err
-	}
-	return syncDir(dir)
+	return platform.WriteFileAtomic(r.snapshotFile, raw, 0o600)
 }
 
 func (r *Router) apply(ctx context.Context, route Route, modRev int64) error {

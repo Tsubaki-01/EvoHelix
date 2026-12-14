@@ -15,6 +15,7 @@ import (
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -22,26 +23,35 @@ import (
 )
 
 func (p *Pool) waitPodReady(ctx context.Context, pod *v1.Pod) error {
-	for !isPodReady(pod) {
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-p.notify:
-			timer.Stop()
-		case <-timer.C:
+	if isPodReady(pod) {
+		return nil
+	}
+	for {
+		changed := p.changes()
+		var latest *v1.Pod
+		var err error
+		if p.lister != nil {
+			latest, err = p.lister.Get(pod.Name)
 		}
-		latest, err := p.pods.Get(ctx, pod.Name, metav1.GetOptions{})
+		if p.lister == nil || apierrors.IsNotFound(err) {
+			latest, err = p.pods.Get(ctx, pod.Name, metav1.GetOptions{})
+		}
 		if err != nil {
 			return err
 		}
 		if latest.Status.Phase == v1.PodFailed || latest.Status.Phase == v1.PodSucceeded {
 			return fmt.Errorf("sandbox pod ended before ready: %s", latest.Status.Phase)
 		}
-		pod = latest
+		if isPodReady(latest) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	return nil
 }
 
 // SanitizeFiles filters protected files and directories without changing the input paths.

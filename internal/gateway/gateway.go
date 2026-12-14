@@ -31,11 +31,9 @@ var streamBufPool = sync.Pool{
 	},
 }
 
-var defaultHTTPClient = func() *http.Client {
-	client := platform.Client(0)
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return client
-}()
+var defaultHTTPClient = sync.OnceValue(func() *http.Client {
+	return platform.NoRedirect(nil)
+})
 
 type requestMeta struct {
 	SessionID string `json:"session_id"`
@@ -78,7 +76,7 @@ func (g *Gateway) Handler() http.Handler {
 		g.Router.RegisterMetrics(g.Registry)
 	}
 	if g.HTTPClient == nil {
-		g.HTTPClient = defaultHTTPClient
+		g.HTTPClient = defaultHTTPClient()
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/agent", g.serveAgent)

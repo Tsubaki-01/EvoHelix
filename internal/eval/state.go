@@ -3,7 +3,6 @@ package eval
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
@@ -13,9 +12,7 @@ import (
 
 type CaseState struct {
 	AgentExecutionID string                      `json:"agent_execution_id,omitempty"`
-	ResolvedInput    string                      `json:"resolved_input,omitempty"`
 	Artifacts        *protocol.InvokeArtifacts   `json:"artifacts,omitempty"`
-	ArtifactsRef     string                      `json:"artifacts_ref,omitempty"`
 	RubricResults    []protocol.RubricItemResult `json:"rubric_results,omitempty"`
 	WriteChecks      []protocol.WriteCheckResult `json:"write_checks,omitempty"`
 	SafetyVeto       bool                        `json:"safety_veto,omitempty"`
@@ -28,8 +25,7 @@ type CaseState struct {
 	ToolErrors       int                         `json:"tool_errors,omitempty"`
 	Sources          map[string]int              `json:"sources,omitempty"`
 	JudgeScore       *float64                    `json:"judge_score,omitempty"`
-	CodePassed       *bool                       `json:"code_passed,omitempty"`
-	CodeOutput       string                      `json:"code_output,omitempty"`
+	CodeResult       *protocol.SandboxExecResult `json:"code_result,omitempty"`
 }
 
 func ReduceReply(task workflow.Task, reply protocol.InferenceReply) (json.RawMessage, string) {
@@ -71,34 +67,11 @@ func ReduceReply(task workflow.Task, reply protocol.InferenceReply) (json.RawMes
 }
 
 func (s *CaseState) applyRubric(items []protocol.RubricItem, output string) error {
-	var parsed struct {
-		Items []struct {
-			ID       string `json:"id"`
-			Passed   *bool  `json:"passed"`
-			Evidence string `json:"evidence"`
-		} `json:"items"`
-	}
-	if err := json.Unmarshal([]byte(output), &parsed); err != nil {
+	results, err := protocol.ParseRubricResults(items, output)
+	if err != nil {
 		return err
 	}
-	if len(parsed.Items) == 0 {
-		return errors.New("missing judge items")
-	}
-	levels := make(map[string]string, len(items))
-	for _, item := range items {
-		levels[item.ID] = item.Level
-	}
-	s.RubricResults = make([]protocol.RubricItemResult, len(parsed.Items))
-	for i, item := range parsed.Items {
-		level, ok := levels[item.ID]
-		if !ok || item.Passed == nil {
-			return fmt.Errorf("invalid or duplicate judge item %q", item.ID)
-		}
-		delete(levels, item.ID)
-		s.RubricResults[i] = protocol.RubricItemResult{
-			ID: item.ID, Level: level, Passed: *item.Passed, Evidence: item.Evidence,
-		}
-	}
+	s.RubricResults = results
 	score, err := protocol.ScoreRubric(items, s.RubricResults)
 	if err != nil {
 		return err
@@ -107,10 +80,10 @@ func (s *CaseState) applyRubric(items []protocol.RubricItem, output string) erro
 	return nil
 }
 
-func (s CaseState) result(task workflow.Task, latencyMS int64, passed, judgeRequired bool, execErr string) protocol.EvalResult {
+func (s CaseState) result(task workflow.Task, latencyMS int64, passed, judgeRequired bool, execErr, artifactsRef string) protocol.EvalResult {
 	return protocol.EvalResult{
 		JobID: task.JobID, CaseID: task.ItemKey, TrialIdx: task.TrialIdx, AttemptID: task.Attempt, Passed: passed,
-		ArtifactsRef: s.ArtifactsRef, RubricResults: s.RubricResults, WriteChecks: s.WriteChecks, SafetyVeto: s.SafetyVeto,
+		ArtifactsRef: artifactsRef, RubricResults: s.RubricResults, WriteChecks: s.WriteChecks, SafetyVeto: s.SafetyVeto,
 		ToolCallCount: int64(s.ToolCalls), ToolErrorCount: int64(s.ToolErrors),
 		LatencyMS: latencyMS, TokenUsage: int64(s.AgentTokens), CostMicros: s.CostMicros,
 		JudgeRequired: judgeRequired, JudgeScore: s.JudgeScore, JudgeTokens: int64(s.JudgeTokens),
@@ -158,5 +131,5 @@ func TerminalFailHook(ctx context.Context, tx pgx.Tx, task workflow.Task, latenc
 			reason += "; " + detail
 		}
 	}
-	return UpsertResult(ctx, tx, x.State.result(task, latencyMS, false, x.Case.Oracle.HasRubric(), reason))
+	return UpsertResult(ctx, tx, x.State.result(task, latencyMS, false, x.Case.Oracle.HasRubric(), reason, ""))
 }

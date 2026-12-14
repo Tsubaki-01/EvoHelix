@@ -11,16 +11,11 @@ type patch map[string]json.RawMessage
 // SessionOverlay keeps replayed writes local to one execution attempt.
 type SessionOverlay struct {
 	mu       sync.RWMutex
-	capacity int
-	order    []string
-	sessions map[string]map[string]patch
+	sessions fifoMap[string, map[string]patch]
 }
 
 func NewSessionOverlay(capacity int) *SessionOverlay {
-	if capacity <= 0 {
-		capacity = 4096
-	}
-	return &SessionOverlay{capacity: capacity, sessions: make(map[string]map[string]patch)}
+	return &SessionOverlay{sessions: fifoMap[string, map[string]patch]{capacity: capacity}}
 }
 
 func entityKey(fields patch) string {
@@ -48,15 +43,10 @@ func (o *SessionOverlay) ApplyWrite(executionID, tool string, args json.RawMessa
 	key := entityKey(fields)
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	session := o.sessions[executionID]
+	session := o.sessions.values[executionID]
 	if session == nil {
-		if len(o.order) == o.capacity {
-			delete(o.sessions, o.order[0])
-			o.order = o.order[1:]
-		}
-		o.order = append(o.order, executionID)
 		session = make(map[string]patch)
-		o.sessions[executionID] = session
+		o.sessions.set(executionID, session)
 	}
 	// Publish an immutable patch so readers can merge large responses outside the lock.
 	if previous := session[key]; previous != nil {
@@ -68,13 +58,18 @@ func (o *SessionOverlay) ApplyWrite(executionID, tool string, args json.RawMessa
 }
 
 func (o *SessionOverlay) OverlayRead(executionID, tool string, args json.RawMessage, base []byte) ([]byte, bool) {
+	o.mu.RLock()
+	session := o.sessions.values[executionID]
+	o.mu.RUnlock()
+	if session == nil {
+		return nil, false
+	}
 	var fields patch
 	if json.Unmarshal(args, &fields) != nil {
 		return nil, false
 	}
 	key := entityKey(fields)
 	o.mu.RLock()
-	session := o.sessions[executionID]
 	common, specific := session["*"], session[key]
 	o.mu.RUnlock()
 	if common == nil && specific == nil {

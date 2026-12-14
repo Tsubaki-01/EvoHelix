@@ -10,7 +10,6 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
-	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -23,7 +22,6 @@ type Service struct {
 	Scheduler         SchedulerClient
 	Optimizer         OptimizerClient
 	Judge             *model.Client
-	Policies          *proxy.PolicyRegistry
 	OnlineEval        *OnlineEvaluator
 	PlatformEndpoints protocol.PlatformEndpoints
 	SlowThresholdMS   int64
@@ -44,7 +42,7 @@ func writeResult(w http.ResponseWriter, body any, err error) {
 	}
 	code := http.StatusBadGateway
 	var invalid invalidInput
-	var remote *httpError
+	var remote *platform.HTTPError
 	switch {
 	case errors.Is(err, ErrSealedJobForbidden):
 		code = http.StatusForbidden
@@ -55,7 +53,7 @@ func writeResult(w http.ResponseWriter, body any, err error) {
 	case errors.As(err, &invalid):
 		code = http.StatusBadRequest
 	case errors.As(err, &remote):
-		code = remote.status
+		code = remote.StatusCode
 	}
 	platform.WriteError(w, code, err.Error())
 }

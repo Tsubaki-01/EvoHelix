@@ -59,7 +59,6 @@ type Bus struct {
 	writer      recordWriter
 	cache       *redis.Client
 	models      *model.Registry
-	limiter     QuotaLimiter
 	poisonPills *prometheus.CounterVec
 
 	gatewayID string
@@ -84,13 +83,13 @@ func Open(brokers []string, cache *redis.Client, models *model.Registry) (*Bus, 
 func newBus(brokers []string, writer recordWriter, cache *redis.Client, models *model.Registry) *Bus {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Bus{
-		muxCtx:  ctx,
-		stopMux: cancel,
-		brokers: append([]string(nil), brokers...),
-		writer:  writer,
-		cache:   cache,
-		models:  models,
-		limiter: RedisQuotaLimiter{Client: cache},
+		muxCtx:    ctx,
+		stopMux:   cancel,
+		brokers:   append([]string(nil), brokers...),
+		writer:    writer,
+		cache:     cache,
+		models:    models,
+		gatewayID: uuid.NewString(),
 		poisonPills: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "inference_poison_pill_total",
 			Help: "Malformed Kafka records successfully forwarded to the inference DLQ.",
@@ -114,18 +113,10 @@ func (b *Bus) Close() {
 	b.writer.Close()
 }
 
-// SetGatewayID configures the reply channel before the first SubmitSync call.
-func (b *Bus) SetGatewayID(id string) {
-	b.gatewayID = id
-}
-
 func (b *Bus) onlineReady() <-chan struct{} {
 	b.muxMu.Lock()
 	defer b.muxMu.Unlock()
 	if b.sub == nil && b.muxCtx.Err() == nil {
-		if b.gatewayID == "" {
-			b.gatewayID = uuid.NewString()
-		}
 		b.ready = make(chan struct{})
 		b.muxDone = make(chan struct{})
 		b.sub = b.cache.Subscribe(b.muxCtx)
@@ -238,10 +229,6 @@ func (b *Bus) PublishEval(ctx context.Context, req protocol.InferenceRequest) er
 		key = req.RequestID
 	}
 	return b.send(ctx, evalTopicPrefix+req.ModelID, key, hashPartition(key, 4), req)
-}
-
-func (b *Bus) Online(ctx context.Context, sessionID string, input model.Request) (model.Completion, error) {
-	return b.SubmitSync(ctx, protocol.LaneOnline, sessionID, input)
 }
 
 // SubmitSync publishes on the requested lane and waits for the cached reply.

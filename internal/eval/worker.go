@@ -3,14 +3,15 @@ package eval
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 	"github.com/google/uuid"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -98,57 +99,6 @@ func (w *Worker) claimLoop(ctx context.Context) {
 	}
 }
 
-// keepalive renews the 6s etcd worker lease every 2s and watches its own registration key.
-// Loss of registration immediately cancels in-flight steps to prevent zombie writes.
-func (w *Worker) keepalive(ctx context.Context, leaseID clientv3.LeaseID, key string, rev int64) error {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	expiry := time.NewTimer(6 * time.Second)
-	defer expiry.Stop()
-
-	watchCh := w.Registry.Watch(ctx, key, clientv3.WithRev(rev+1))
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-expiry.C:
-			return errors.New("worker lease expired")
-		case change, ok := <-watchCh:
-			if !ok || change.Canceled {
-				probeCtx, cancel := context.WithTimeout(ctx, time.Second)
-				resp, err := w.Registry.Get(probeCtx, key)
-				cancel()
-				if err != nil || len(resp.Kvs) == 0 {
-					return errors.New("worker registration lost")
-				}
-				watchCh = w.Registry.Watch(ctx, key, clientv3.WithRev(resp.Header.Revision+1))
-				continue
-			}
-			for _, ev := range change.Events {
-				if ev.Type == clientv3.EventTypeDelete {
-					return errors.New("worker registration deleted")
-				}
-			}
-		case <-ticker.C:
-			hbCtx, cancel := context.WithTimeout(ctx, time.Second)
-			ack, err := w.Registry.KeepAliveOnce(hbCtx, leaseID)
-			cancel()
-			if err == nil {
-				if ack.TTL <= 0 {
-					return errors.New("worker lease revoked")
-				}
-				if !expiry.Stop() {
-					select {
-					case <-expiry.C:
-					default:
-					}
-				}
-				expiry.Reset(time.Duration(ack.TTL) * time.Second)
-			}
-		}
-	}
-}
-
 // Run registers the worker in etcd, runs task claim and Kafka reply loops,
 // and performs graceful draining on context cancellation.
 func (w *Worker) Run(ctx context.Context) error {
@@ -175,15 +125,16 @@ func (w *Worker) Run(ctx context.Context) error {
 	slog.Info("worker.registered", "worker_id", w.ID, "lease_ttl", grant.TTL, "revision", registered.Header.Revision)
 
 	lifeCtx, stopLife := context.WithCancel(context.Background())
-	defer stopLife()
 	var stopWork context.CancelFunc
 	w.work, stopWork = context.WithCancel(lifeCtx)
-	defer stopWork()
 	intakeCtx, stopIntake := context.WithCancel(w.work)
-	defer stopIntake()
 
-	leaseLost := make(chan error, 1)
-	go func() { leaseLost <- w.keepalive(lifeCtx, grant.ID, key, registered.Header.Revision) }()
+	var leaseErr error
+	leaseDone := make(chan struct{})
+	go func() {
+		defer close(leaseDone)
+		leaseErr = platform.KeepLeaseAlive(lifeCtx, w.Registry, key, grant, registered.Header.Revision)
+	}()
 
 	var pollers sync.WaitGroup
 	replyErr := make(chan error, 1)
@@ -194,11 +145,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	var runErr error
 	select {
 	case <-ctx.Done():
-	case runErr = <-leaseLost:
+	case <-leaseDone:
 		stopWork()
 	case runErr = <-replyErr:
 		if runErr == nil {
-			runErr = fmt.Errorf("reply consumer stopped")
+			runErr = errors.New("reply consumer stopped")
 		}
 	}
 
@@ -211,15 +162,21 @@ func (w *Worker) Run(ctx context.Context) error {
 	select {
 	case <-drained:
 	case <-time.After(w.drainTimeout()):
-		stopWork()
-	case <-leaseLost:
-		stopWork()
+	case <-leaseDone:
 	}
-
+	stopWork()
+	<-drained
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	releaseErr := w.Engine.Store.Release(cleanupCtx, w.ID)
 	stopLife()
+	<-leaseDone
+	if errors.Is(leaseErr, context.Canceled) {
+		leaseErr = nil
+	}
 	_, revokeErr := w.Registry.Revoke(cleanupCtx, grant.ID)
-	return errors.Join(runErr, releaseErr, revokeErr)
+	if errors.Is(revokeErr, rpctypes.ErrLeaseNotFound) {
+		revokeErr = nil
+	}
+	return errors.Join(runErr, leaseErr, releaseErr, revokeErr)
 }

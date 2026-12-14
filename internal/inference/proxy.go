@@ -5,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
@@ -137,15 +135,9 @@ func (p *Proxy) chat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) usage(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.EscapedPath(), "/internal/executions/")
-	id := strings.TrimSuffix(path, "/usage")
-	if id == path || id == "" {
+	executionID, ok := platform.TrimEscapedPath(r, "/internal/executions/", "/usage")
+	if !ok {
 		http.NotFound(w, r)
-		return
-	}
-	executionID, err := url.PathUnescape(id)
-	if err != nil {
-		proxyError(w, http.StatusBadRequest, "invalid_execution_id", err.Error())
 		return
 	}
 	usage := protocol.ExecutionUsage{ExecutionID: executionID}

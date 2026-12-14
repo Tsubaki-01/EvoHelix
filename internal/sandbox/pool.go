@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -110,6 +111,7 @@ type Pool struct {
 	restAPI   rest.Interface
 	cfg       Config
 
+	notifyMu     sync.Mutex
 	notify       chan struct{}
 	ready        atomic.Int64
 	start        atomic.Int64
@@ -117,6 +119,22 @@ type Pool struct {
 	del          atomic.Int64
 	casConflicts atomic.Int64
 	acquireMS    *prometheus.HistogramVec
+}
+
+func OpenFromEnv(ctx context.Context, reg prometheus.Registerer) (*Pool, error) {
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	p, err := Open(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.Start(ctx); err != nil {
+		return nil, err
+	}
+	p.RegisterMetrics(reg)
+	return p, nil
 }
 
 // Open connects to the in-cluster or default kubeconfig Kubernetes API.
@@ -149,7 +167,7 @@ func NewPool(clientset kubernetes.Interface, restCfg *rest.Config, restAPI rest.
 		restCfg:   restCfg,
 		restAPI:   restAPI,
 		cfg:       cfg,
-		notify:    make(chan struct{}, 1),
+		notify:    make(chan struct{}),
 		acquireMS: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "evohelix_sandbox_acquire_ms", Help: "Sandbox acquisition and readiness latency in milliseconds.", Buckets: []float64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000}}, []string{"mode", "waited"}),
 	}
 	p.cfg.MaxTimeoutSeconds = p.maxTimeoutSeconds()
@@ -169,16 +187,10 @@ func (p *Pool) Start(ctx context.Context) error {
 	informer := factory.Core().V1().Pods()
 	p.lister = informer.Lister().Pods(p.cfg.Namespace)
 
-	signal := func(_ any) {
-		select {
-		case p.notify <- struct{}{}:
-		default:
-		}
-	}
 	_, err := informer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    signal,
-		UpdateFunc: func(_, next any) { signal(next) },
-		DeleteFunc: signal,
+		AddFunc:    p.signal,
+		UpdateFunc: func(_, next any) { p.signal(next) },
+		DeleteFunc: p.signal,
 	})
 	if err != nil {
 		return err
@@ -285,6 +297,7 @@ func (p *Pool) Reconcile(ctx context.Context) error {
 		return err
 	}
 
+	var errs []error
 	var ready, starting, leased, deleting int
 	idle := make(map[string]int, len(p.cfg.Profiles))
 	now := time.Now()
@@ -294,7 +307,8 @@ func (p *Pool) Reconcile(ctx context.Context) error {
 			deleting++
 		case pod.Status.Phase == v1.PodSucceeded || pod.Status.Phase == v1.PodFailed:
 			if err := p.deletePod(ctx, pod); err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 			deleting++
 		case pod.Annotations[leaseTaskKey] != "":
@@ -304,7 +318,8 @@ func (p *Pool) Reconcile(ctx context.Context) error {
 				continue
 			}
 			if err := p.deletePod(ctx, pod); err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 			deleting++
 			slog.Info("sandbox.lease_expired", "pod_uid", pod.UID, "task_id", pod.Annotations[leaseTaskKey])
@@ -323,10 +338,12 @@ func (p *Pool) Reconcile(ctx context.Context) error {
 			for range p.cfg.Capacity - idle[profile] {
 				pod, err := p.buildPodSpec(profile)
 				if err != nil {
-					return err
+					errs = append(errs, err)
+					break
 				}
 				if _, err := p.pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-					return err
+					errs = append(errs, err)
+					continue
 				}
 				starting++
 			}
@@ -337,7 +354,7 @@ func (p *Pool) Reconcile(ctx context.Context) error {
 	p.start.Store(int64(starting))
 	p.leased.Store(int64(leased))
 	p.del.Store(int64(deleting))
-	return nil
+	return errors.Join(errs...)
 }
 
 // RegisterMetrics exports sandbox pod state gauges to Prometheus.
@@ -367,6 +384,19 @@ func annotateLease(pod *v1.Pod, spec protocol.SandboxExecSpec, until time.Time) 
 	pod.Annotations[leaseUntilKey] = until.UTC().Format(time.RFC3339Nano)
 }
 
+func (p *Pool) signal(_ any) {
+	p.notifyMu.Lock()
+	close(p.notify)
+	p.notify = make(chan struct{})
+	p.notifyMu.Unlock()
+}
+
+func (p *Pool) changes() <-chan struct{} {
+	p.notifyMu.Lock()
+	defer p.notifyMu.Unlock()
+	return p.notify
+}
+
 // acquireWarmPod claims one ready pod via resourceVersion optimistic-concurrency CAS.
 func (p *Pool) acquireWarmPod(ctx context.Context, spec protocol.SandboxExecSpec, until time.Time) (*v1.Pod, bool, int, error) {
 	profile, _, err := p.cfg.resolveProfile(spec.Profile)
@@ -376,6 +406,7 @@ func (p *Pool) acquireWarmPod(ctx context.Context, spec protocol.SandboxExecSpec
 	waited := false
 	conflicts := 0
 	for {
+		changed := p.changes()
 		pods, err := p.listPods(ctx)
 		if err != nil {
 			return nil, waited, conflicts, err
@@ -407,14 +438,11 @@ func (p *Pool) acquireWarmPod(ctx context.Context, spec protocol.SandboxExecSpec
 		}
 
 		waited = true
-		timer := time.NewTimer(100 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return nil, true, conflicts, ctx.Err()
-		case <-p.notify:
-			timer.Stop()
-		case <-timer.C:
+		case <-changed:
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }

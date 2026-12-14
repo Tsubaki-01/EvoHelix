@@ -5,11 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"hash/crc32"
 	"log/slog"
-	"net/http"
 	"strconv"
 	"time"
 
@@ -53,28 +50,12 @@ type OnlineEvaluator struct {
 	samples, scoreSum, failures *prometheus.CounterVec
 }
 
-type evalTransport struct{ http.RoundTripper }
-
-func (t evalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	r := req.Clone(req.Context())
-	r.Header.Set("X-EvoHelix-Lane", protocol.LaneEval)
-	return t.RoundTripper.RoundTrip(r)
-}
-
 func evalJudge(judge *model.Client) *model.Client {
 	if judge == nil {
 		return nil
 	}
 	client := *judge
-	if client.HTTP == nil {
-		client.HTTP = platform.Client(0)
-	}
-	httpClient := *client.HTTP
-	if httpClient.Transport == nil {
-		httpClient.Transport = http.DefaultTransport
-	}
-	httpClient.Transport = evalTransport{httpClient.Transport}
-	client.HTTP = &httpClient
+	client.HTTP = platform.WithHeaders(client.HTTP, map[string]string{"X-EvoHelix-Lane": protocol.LaneEval})
 	return &client
 }
 
@@ -140,33 +121,7 @@ func (e *OnlineEvaluator) judgeTrace(ctx context.Context, ev collector.Event) ([
 	if err != nil {
 		return nil, err
 	}
-	var result struct {
-		Items []struct {
-			ID       string `json:"id"`
-			Passed   *bool  `json:"passed"`
-			Evidence string `json:"evidence"`
-		} `json:"items"`
-	}
-	if err := json.Unmarshal([]byte(reply.Content), &result); err != nil {
-		return nil, err
-	}
-	if len(result.Items) == 0 {
-		return nil, errors.New("missing judge items")
-	}
-	levels := make(map[string]string, len(e.Config.RubricItems))
-	for _, item := range e.Config.RubricItems {
-		levels[item.ID] = item.Level
-	}
-	items := make([]protocol.RubricItemResult, len(result.Items))
-	for i, item := range result.Items {
-		level, ok := levels[item.ID]
-		if !ok || item.Passed == nil {
-			return nil, fmt.Errorf("invalid or duplicate judge item %q", item.ID)
-		}
-		delete(levels, item.ID)
-		items[i] = protocol.RubricItemResult{ID: item.ID, Level: level, Passed: *item.Passed, Evidence: item.Evidence}
-	}
-	return items, nil
+	return protocol.ParseRubricResults(e.Config.RubricItems, reply.Content)
 }
 
 func (e *OnlineEvaluator) EvaluateEvent(ctx context.Context, ev collector.Event) (OnlineEvalRecord, bool, error) {

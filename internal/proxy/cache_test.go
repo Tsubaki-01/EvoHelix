@@ -3,9 +3,12 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 )
 
 type countingObjectStore struct {
@@ -19,6 +22,24 @@ func (s *countingObjectStore) Get(ctx context.Context, key string) ([]byte, erro
 	s.gets[key]++
 	s.mu.Unlock()
 	return s.objectStore.Get(ctx, key)
+}
+
+func TestResealSkipsIndexCreation(t *testing.T) {
+	svc, in := replayFixture(t)
+	objects := svc.objects.(memoryObjects)
+	before := len(objects)
+	if err := svc.Seal(context.Background(), in.Set); !errors.Is(err, storage.ErrExists) || len(objects) != before {
+		t.Fatalf("second seal: %v objects %d -> %d", err, before, len(objects))
+	}
+}
+
+func TestZeroValueManifestCache(t *testing.T) {
+	var cache manifestCache
+	m := &cachedManifest{set: "test"}
+	cache.insert(m)
+	if cache.get(m.set) != m {
+		t.Fatal("manifest not cached")
+	}
 }
 
 func TestSealedReplayCaches(t *testing.T) {
@@ -106,6 +127,7 @@ func TestManifestLRUEviction(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	clear(store.gets) // Count replay reads after the seal-time existence checks.
 	load := func(sets ...string) {
 		t.Helper()
 		for _, set := range sets {

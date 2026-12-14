@@ -4,7 +4,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"log/slog"
 	"net/http"
 	_ "net/http/pprof"
@@ -114,6 +113,7 @@ func run() error {
 
 func main() {
 	if err := run(); err != nil {
-		log.Fatal(fmt.Errorf("gateway: %w", err))
+		slog.Error("gateway", "error", err)
+		os.Exit(1)
 	}
 }

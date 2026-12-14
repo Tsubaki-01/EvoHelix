@@ -29,6 +29,7 @@ func TestPublishPending(t *testing.T) {
 	}{
 		{"batch", []string{"a", "b"}, nil},
 		{"failed publish", []string{"a"}, failure},
+		{"partial failure", []string{"a", "b"}, failure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -62,7 +63,10 @@ func TestPublishPending(t *testing.T) {
 				mu.Lock()
 				published = append(published, req.RequestID)
 				mu.Unlock()
-				return tc.err
+				if req.RequestID == "a" {
+					return tc.err
+				}
+				return nil
 			})}
 			if err := bridge.PublishPending(context.Background()); !errors.Is(err, tc.err) {
 				t.Fatalf("publish: %v", err)
@@ -73,17 +77,15 @@ func TestPublishPending(t *testing.T) {
 			if !slices.Equal(published, tc.ids) {
 				t.Fatalf("published IDs: %v", published)
 			}
+			marked := tc.ids
 			if tc.err != nil {
-				if len(updates) != 0 {
-					t.Fatal("failed request was marked published")
-				}
-				return
+				marked = marked[1:]
 			}
-			if len(updates) != len(tc.ids) {
+			if len(updates) != len(marked) {
 				t.Fatalf("marked %d requests", len(updates))
 			}
 			slices.Sort(updates)
-			for i, id := range tc.ids {
+			for i, id := range marked {
 				if !strings.Contains(updates[i], "SET published = true") || !strings.Contains(updates[i], "wait_id = '"+id+"'") {
 					t.Fatalf("unexpected update: %s", updates[i])
 				}

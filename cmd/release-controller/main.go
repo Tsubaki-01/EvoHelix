@@ -4,8 +4,9 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -13,23 +14,18 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/release"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
-	"github.com/jackc/pgx/v5/pgxpool"
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/sync/errgroup"
 )
 
 func run() error {
 	root, cancel := platform.Signal()
 	defer cancel()
-	db, err := pgxpool.New(root, platform.Env("PG_URL", "postgres://evohelix:evohelix@localhost:15432/evohelix?sslmode=disable"))
+	db, err := storage.OpenPostgres(root, storage.PostgresConfigFromEnv())
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	etcd, err := clientv3.New(clientv3.Config{
-		Endpoints:   platform.EnvList("ETCD_ENDPOINTS", []string{"localhost:2379"}),
-		DialTimeout: 5 * time.Second,
-	})
+	etcd, err := storage.OpenEtcd(storage.EtcdConfigFromEnv())
 	if err != nil {
 		return err
 	}
@@ -84,6 +80,7 @@ func run() error {
 
 func main() {
 	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatal(err)
+		slog.Error("release-controller", "error", err)
+		os.Exit(1)
 	}
 }

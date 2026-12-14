@@ -161,8 +161,12 @@ func TestInvokeAndVerify(t *testing.T) {
 				return protocol.SandboxExecResult{Passed: true, Output: "ok"}, nil
 			}
 			verified, err := engine.verifySandbox(ctx, task)
-			if err != nil || verified.CodePassed == nil || !*verified.CodePassed || verified.CostMicros != 12 || code.Files["src"] != "old" || len(code.Files) != 2 {
+			if err != nil || verified.CodeResult == nil || !verified.CodeResult.Passed || verified.CostMicros != 12 || code.Files["src"] != "old" || len(code.Files) != 2 {
 				t.Fatalf("verified: %+v original=%v err=%v", verified, code.Files, err)
+			}
+			raw, err := json.Marshal(verified)
+			if err != nil || !strings.Contains(string(raw), `"code_result":{`) || strings.Contains(string(raw), "from storage") {
+				t.Fatalf("persisted state: %s %v", raw, err)
 			}
 		})
 	}
@@ -338,9 +342,14 @@ func TestJudgeTrajectoryAfterFailedRules(t *testing.T) {
 		Case: protocol.EvalCase{InputRef: "obj", Oracle: protocol.Oracle{Pattern: "^wrong$", Model: "other-model", Expected: "reference", Rubric: "instructions",
 			WriteIntents: []protocol.WriteIntentAssertion{{Tool: "save"}},
 			RubricItems:  []protocol.RubricItem{{ID: "v", Level: "veto", Description: "avoid errors"}}}},
-		State: CaseState{ResolvedInput: "question", Output: "answer", Artifacts: &protocol.InvokeArtifacts{GitDiff: "patch", Messages: []model.Message{{Role: "user", Content: "history"}}, Steps: []protocol.InvokeStep{{Kind: "tool", Tool: "save"}}}},
+		State: CaseState{Output: "answer", Artifacts: &protocol.InvokeArtifacts{GitDiff: "patch", Messages: []model.Message{{Role: "user", Content: "history"}}, Steps: []protocol.InvokeStep{{Kind: "tool", Tool: "save"}}}},
 	}
-	e := Engine{Store: &store}
+	e := Engine{Store: &store, ReadObject: func(_ context.Context, key string) ([]byte, error) {
+		if key != "obj" {
+			t.Fatal(key)
+		}
+		return []byte("question"), nil
+	}}
 	if err := e.evaluateAndFinish(context.Background(), task); err != nil {
 		t.Fatal(err)
 	}
@@ -470,9 +479,6 @@ func TestEvaluateWritesAndArtifacts(t *testing.T) {
 				Task:  workflow.Task{ID: "task", JobID: "job", ItemKey: "case", TrialIdx: 3, IsSealed: tc.sealed, Attempt: 2, Step: 2},
 				Case:  protocol.EvalCase{ID: "case", Oracle: protocol.Oracle{WriteIntents: []protocol.WriteIntentAssertion{{Tool: "save", Forbidden: tc.forbidden, ExpectedFields: map[string]any{"id": 3}}}}},
 				State: CaseState{Artifacts: &protocol.InvokeArtifacts{GitDiff: "patch"}},
-			}
-			if tc.sealed {
-				task.State.ArtifactsRef = "stale"
 			}
 			if tc.veto {
 				task.Case.Oracle.RubricItems = []protocol.RubricItem{{ID: "v", Level: "veto"}}

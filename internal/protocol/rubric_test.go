@@ -89,6 +89,15 @@ func TestCheckWriteIntents(t *testing.T) {
 	}
 }
 
+func TestWriteIntentMalformedArguments(t *testing.T) {
+	writes := []WriteIntent{{Tool: "save", Args: json.RawMessage("{")}}
+	match := WriteIntentAssertion{Tool: "save", ExpectedFields: map[string]any{"id": 1}}
+	ok, checks := CheckWriteIntents([]WriteIntentAssertion{{Tool: "save"}, match, match}, writes)
+	if ok || !checks[0].Passed || checks[1].Passed || checks[2].Passed {
+		t.Fatal(checks)
+	}
+}
+
 func TestSummarizeResults(t *testing.T) {
 	one, high, nan := 1.0, 1.1, math.NaN()
 	rows := []EvalResult{

@@ -74,6 +74,32 @@ func TestPromotionRechecksLiveGateways(t *testing.T) {
 	t.Log("observed=[gw-2 gw-3] decision=[gw-2 gw-3 gw-4] drift held promotion")
 }
 
+func TestUnchangedConvergenceAndEmptyPromotion(t *testing.T) {
+	const stamp = "2026-12-01 00:00:00+00"
+	s := releaseStore{db: queryPool(t, func(q string, row testRow) string {
+		switch {
+		case strings.HasPrefix(q, "SELECT applied_at"):
+			row([]uint32{1184, 20}, stamp, "1")
+		case strings.HasPrefix(q, "SELECT count(instance)"):
+			row([]uint32{20, 1184}, "1", stamp)
+		case strings.HasPrefix(q, "SELECT EXISTS"):
+			row([]uint32{16}, "f")
+		case strings.HasPrefix(q, "UPDATE"), strings.Contains(q, "nextval"):
+			t.Errorf("unexpected write: %s", q)
+			return "ERROR unexpected write"
+		}
+		return "SELECT 1"
+	})}
+	started := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	rel := Release{ID: "r", Status: "CANARY", Started: &started, Participants: []string{"gw"}}
+	if _, err := s.checkConvergence(context.Background(), &rel, []string{"gw"}); err != nil {
+		t.Error(err)
+	}
+	if err := s.recordDecision(context.Background(), rel, "", false, "promote", Observation{}, nil); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestDynamicGatewayQuorum(t *testing.T) {
 	var ids gatewayIDs
 	c := Controller{Discovery: &ids, Instances: []string{"static"}, Etcd: &clientv3.Client{KV: stableRoute{}}}

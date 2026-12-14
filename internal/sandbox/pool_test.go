@@ -25,6 +25,41 @@ type podSnapshot struct {
 
 func (s *podSnapshot) List(labels.Selector) ([]*v1.Pod, error) { return s.items, nil }
 
+func (s *podSnapshot) Get(name string) (*v1.Pod, error) {
+	for _, pod := range s.items {
+		if pod.Name == name {
+			return pod, nil
+		}
+	}
+	return nil, apierrors.NewNotFound(v1.Resource("pods"), name)
+}
+
+func TestPoolChangeWakesAllWaiters(t *testing.T) {
+	p := &Pool{notify: make(chan struct{})}
+	first, second := p.changes(), p.changes()
+	p.signal(nil)
+	for _, ch := range []<-chan struct{}{first, second} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("waiter missed a pod change")
+		}
+	}
+	select {
+	case <-p.changes():
+		t.Fatal("new waiter received an old change")
+	default:
+	}
+}
+
+func TestWaitPodReadyUsesInformer(t *testing.T) {
+	p := &Pool{lister: &podSnapshot{items: []*v1.Pod{readyPod("p", "python")}}}
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p"}}
+	if err := p.waitPodReady(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type claimAPI struct {
 	corev1.PodInterface
 	mu        sync.Mutex
@@ -48,6 +83,14 @@ func (a *claimAPI) Update(_ context.Context, pod *v1.Pod, _ metav1.UpdateOptions
 func (a *claimAPI) Create(_ context.Context, pod *v1.Pod, _ metav1.CreateOptions) (*v1.Pod, error) {
 	a.created = append(a.created, pod)
 	return pod, a.createErr
+}
+
+func TestReconcileContinuesOnCreateError(t *testing.T) {
+	api := &claimAPI{createErr: errors.New("create failed")}
+	p := &Pool{cfg: Config{Capacity: 3, Profiles: map[string]string{"python": "image"}}, pods: api, lister: &podSnapshot{items: []*v1.Pod{readyPod("p", "python")}}}
+	if err := p.Reconcile(context.Background()); !errors.Is(err, api.createErr) || len(api.created) != 2 || p.ready.Load() != 1 || p.start.Load() != 0 {
+		t.Fatalf("reconcile: %v created=%d ready=%d starting=%d", err, len(api.created), p.ready.Load(), p.start.Load())
+	}
 }
 
 func TestSandboxMaxTimeout(t *testing.T) {

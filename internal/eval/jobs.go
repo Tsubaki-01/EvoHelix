@@ -14,6 +14,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/santhosh-tekuri/jsonschema/v5"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -47,31 +48,14 @@ func SummarizeDataset(version string, d protocol.Dataset) protocol.DatasetSummar
 }
 
 func ValidateDataset(d protocol.Dataset) error {
-	if len(d.Cases) == 0 {
-		return errors.New("dataset has no cases")
+	if err := protocol.ValidateDataset(d, false); err != nil {
+		return err
 	}
-	seen := make(map[string]bool, len(d.Cases))
 	for _, c := range d.Cases {
-		if c.ID == "" || seen[c.ID] {
-			return fmt.Errorf("empty or duplicate case_id %q", c.ID)
-		}
-		seen[c.ID] = true
-		if len(c.Oracle.RubricItems) > 0 {
-			if _, err := protocol.ScoreRubric(c.Oracle.RubricItems, nil); err != nil {
-				return fmt.Errorf("case %s: %w", c.ID, err)
+		if len(c.Oracle.Schema) > 0 {
+			if _, err := jsonschema.CompileString("oracle.json", string(c.Oracle.Schema)); err != nil {
+				return fmt.Errorf("case %s: invalid schema: %w", c.ID, err)
 			}
-		}
-		if c.Oracle.HasRubric() && (c.Oracle.JudgeThreshold() < 0 || c.Oracle.JudgeThreshold() > 1) {
-			return fmt.Errorf("case %s: judge threshold must be in [0, 1]", c.ID)
-		}
-		if c.Input == "" && c.InputRef == "" {
-			return fmt.Errorf("case %s requires input or input_ref", c.ID)
-		}
-		if len(c.Tools) > 0 && c.RecordingSetID == "" {
-			return fmt.Errorf("case %s with tools requires recording_set_id", c.ID)
-		}
-		if !c.Oracle.HasScoringRule() && c.Code == nil {
-			return fmt.Errorf("case %s requires a scoring oracle or code check", c.ID)
 		}
 	}
 	return nil
@@ -104,10 +88,6 @@ type SubmitOptions struct {
 	Mode          string                    `json:"mode"`
 	EarlyAbort    protocol.EarlyAbortPolicy `json:"early_abort"`
 	IsSealed      bool                      `json:"-"`
-}
-
-func (j Jobs) Submit(ctx context.Context, datasetVersion, configVersion string) (string, error) {
-	return j.SubmitWithOptions(ctx, datasetVersion, configVersion, SubmitOptions{})
 }
 
 func (j Jobs) SubmitWithOptions(ctx context.Context, datasetVersion, configVersion string, opts SubmitOptions) (string, error) {
@@ -414,7 +394,7 @@ func (j Jobs) Handler() http.Handler {
 			SELECT to_jsonb(j) || jsonb_build_object(
 				'results', coalesce((
 					SELECT jsonb_agg(
-						to_jsonb(r) || jsonb_strip_nulls(jsonb_build_object('code_result', nullif(t.step_context_json->>'code_output', '')::jsonb))
+						to_jsonb(r) || jsonb_strip_nulls(jsonb_build_object('code_result', t.step_context_json->'code_result'))
 						ORDER BY r.case_id, r.trial_idx
 					)
 					FROM eval_results r

@@ -190,6 +190,8 @@ func TestSealedDatasetWriteOnly(t *testing.T) {
 		`{"cases":[{"case_id":"private-id","oracle":{"expected":"ok"}}]}`,
 		`{"cases":[{"case_id":"a","input":"q","oracle":{"expected":"ok"}},{"case_id":"a","input":"q","oracle":{"expected":"ok"}}]}`,
 		strings.Replace(sealedBody, "veto", "invalid", 1),
+		`{"cases":[{"case_id":"private-id","input":"q","oracle":{"pattern":"[private-pattern"}}]}`,
+		`{"cases":[{"case_id":"private-id","input":"q","code":{}}]}`,
 	} {
 		request(mux, "PUT", body, 400)
 	}

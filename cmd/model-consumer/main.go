@@ -5,8 +5,9 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/inference"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
@@ -17,28 +18,28 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func main() {
+func run() error {
 	models, err := model.LoadRegistryFromEnv()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	cache := storage.OpenRedis(storage.RedisConfigFromEnv())
 	defer cache.Close()
 
 	bus, err := inference.Open(platform.KafkaBrokers(), cache, models)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer bus.Close()
 
 	slots := inference.DefaultSlotConfig()
 	slots.TotalSlots, err = platform.EnvInt("MODEL_TOTAL_SLOTS", slots.TotalSlots)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	slots.OnlineMaxSlots, err = platform.EnvInt("MODEL_ONLINE_MAX_SLOTS", slots.OnlineMaxSlots)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	consumer := inference.NewConsumer(bus, models, slots)
@@ -57,7 +58,12 @@ func main() {
 		return platform.ServeContext(ctx, platform.Env("MODEL_CONSUMER_ADDR", ":8087"), mux)
 	})
 
-	if err := group.Wait(); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatal(err)
+	return group.Wait()
+}
+
+func main() {
+	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("model-consumer", "error", err)
+		os.Exit(1)
 	}
 }

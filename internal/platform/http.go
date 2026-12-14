@@ -1,12 +1,17 @@
 package platform
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -35,16 +40,114 @@ func Handler(h http.Handler) http.Handler {
 	}))
 }
 
-// Client returns a pooled HTTP client instrumented with OpenTelemetry trace propagation.
-func Client(timeout time.Duration) *http.Client {
+var pooledTransport = sync.OnceValue(func() *otelhttp.Transport {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.MaxIdleConns = 4096
 	base.MaxIdleConnsPerHost = 2048
 	base.IdleConnTimeout = 90 * time.Second
+	return otelhttp.NewTransport(base)
+})
+
+// Client returns a pooled HTTP client instrumented with OpenTelemetry trace propagation.
+func Client(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: otelhttp.NewTransport(base),
+		Transport: pooledTransport(),
 	}
+}
+
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, strings.TrimSpace(e.Body))
+}
+
+func DoJSON(ctx context.Context, client *http.Client, method, endpoint string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if client == nil {
+		client = Client(0)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if err != nil {
+			return &HTTPError{resp.StatusCode, err.Error()}
+		}
+		return &HTTPError{resp.StatusCode, string(raw)}
+	}
+	if out == nil {
+		_, err = io.Copy(io.Discard, resp.Body)
+		return err
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func NoRedirect(client *http.Client) *http.Client {
+	if client == nil {
+		client = Client(0)
+	}
+	sender := *client
+	sender.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &sender
+}
+
+type headerTransport struct {
+	http.RoundTripper
+	headers map[string]string
+}
+
+func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	req := r.Clone(r.Context())
+	for name, value := range t.headers {
+		req.Header.Set(name, value)
+	}
+	return t.RoundTripper.RoundTrip(req)
+}
+
+func WithHeaders(client *http.Client, headers map[string]string) *http.Client {
+	if client == nil {
+		client = Client(0)
+	}
+	sender := *client
+	if sender.Transport == nil {
+		sender.Transport = http.DefaultTransport
+	}
+	sender.Transport = headerTransport{sender.Transport, headers}
+	return &sender
+}
+
+func TrimEscapedPath(r *http.Request, prefix, suffix string) (string, bool) {
+	path, ok := strings.CutPrefix(r.URL.EscapedPath(), prefix)
+	if !ok {
+		return "", false
+	}
+	id, ok := strings.CutSuffix(path, suffix)
+	if !ok || id == "" {
+		return "", false
+	}
+	id, err := url.PathUnescape(id)
+	return id, err == nil
 }
 
 // Serve starts an HTTP server until SIGINT/SIGTERM and shuts it down gracefully.

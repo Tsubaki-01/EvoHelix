@@ -35,7 +35,7 @@ var allowed = map[string][]string{
 	"release": {"protocol", "platform", "configcenter", "storage"},
 
 	// Layer 3
-	"benchmark": {"protocol", "platform", "storage", "bus", "model", "proxy", "collector"},
+	"benchmark": {"protocol", "platform", "storage", "bus", "model", "collector"},
 	"eval":      {"protocol", "platform", "storage", "bus", "model", "configcenter", "proxy", "workflow", "sandbox", "runner"},
 	"runner":    {"protocol", "platform", "model"},
 }
@@ -46,15 +46,19 @@ var commandDeny = map[string][]string{
 	"cmd/release-controller": {"model", "proxy", "sandbox", "eval", "workflow", "benchmark", "gateway", "collector", "inference", "runner"},
 	"cmd/trace-ingester":     {"model", "inference", "eval", "release", "benchmark", "workflow", "sandbox", "proxy", "runner"},
 	"cmd/scheduler":          {"benchmark", "release", "gateway", "collector", "runner"},
-	"cmd/benchmark-service":  {"eval", "workflow", "release", "configcenter", "sandbox", "gateway", "inference", "runner"},
+	"cmd/benchmark-service":  {"eval", "workflow", "release", "configcenter", "sandbox", "gateway", "inference", "runner", "proxy"},
+	"cmd/worker":             {"benchmark", "release", "gateway", "collector", "proxy"},
+	"cmd/model-consumer":     {"benchmark", "release", "gateway", "collector", "proxy", "workflow", "sandbox", "configcenter", "runner", "eval"},
+	"cmd/replay-proxy":       {"benchmark", "release", "gateway", "collector", "model", "inference", "workflow", "sandbox", "configcenter", "runner", "eval"},
+	"cmd/testbed":            {"benchmark", "release", "gateway", "collector", "proxy", "inference", "workflow", "sandbox", "configcenter", "runner", "eval", "storage", "bus"},
 }
 
-func isBenchmark(from string) bool {
-	return from == "internal/benchmark" || from == "cmd/benchmark-service"
+func noPGOrEtcd(from string) bool {
+	return from == "internal/benchmark" || from == "cmd/benchmark-service" || from == "cmd/inference-proxy" || from == "cmd/trace-ingester"
 }
 
 func canImport(from, path string) bool {
-	if isBenchmark(from) || from == "cmd/inference-proxy" || from == "cmd/trace-ingester" {
+	if noPGOrEtcd(from) {
 		if strings.HasPrefix(path, "github.com/jackc/pgx") || strings.HasPrefix(path, "go.etcd.io/etcd") {
 			return false
 		}
@@ -84,6 +88,12 @@ func TestArchitectureLayerBoundaries(t *testing.T) {
 			}
 			rel := strings.TrimPrefix(filepath.ToSlash(path), "../")
 			if d.IsDir() {
+				if root == "cmd" && rel != root {
+					if _, known := commandDeny[rel]; !known {
+						t.Errorf("unclassified command %s", rel)
+						return filepath.SkipDir
+					}
+				}
 				if root == "internal" && rel != root {
 					if _, known := allowed[strings.TrimPrefix(rel, "internal/")]; !known {
 						t.Errorf("unclassified internal package %s", rel)
@@ -100,7 +110,7 @@ func TestArchitectureLayerBoundaries(t *testing.T) {
 				t.Errorf("unclassified production file %s", rel)
 			}
 			mode := parser.ImportsOnly
-			if isBenchmark(from) {
+			if noPGOrEtcd(from) {
 				mode = 0
 			}
 			f, err := parser.ParseFile(fset, path, nil, mode)
@@ -116,7 +126,7 @@ func TestArchitectureLayerBoundaries(t *testing.T) {
 				if !canImport(from, dep) {
 					t.Errorf("%s:%d: %s must not import %s", rel, fset.Position(spec.Pos()).Line, from, dep)
 				}
-				if isBenchmark(from) && dep == module+"internal/storage" {
+				if noPGOrEtcd(from) && dep == module+"internal/storage" {
 					storageName = "storage"
 					if spec.Name != nil {
 						storageName = spec.Name.Name

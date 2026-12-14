@@ -15,6 +15,10 @@ CREATE TABLE IF NOT EXISTS eval_jobs (
     created_at      timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE INDEX IF NOT EXISTS idx_eval_jobs_active
+    ON eval_jobs (status, created_at)
+    WHERE status IN ('PENDING', 'RUNNING');
+
 CREATE TABLE IF NOT EXISTS eval_tasks (
     task_id           text        PRIMARY KEY,
     job_id            text        NOT NULL REFERENCES eval_jobs (job_id),
@@ -42,7 +46,15 @@ CREATE INDEX IF NOT EXISTS idx_eval_tasks_pending
     WHERE status = 'PENDING';
 
 CREATE INDEX IF NOT EXISTS idx_eval_tasks_status_lease
-    ON eval_tasks (status, lease_expire_at);
+    ON eval_tasks (status, lease_expire_at)
+    WHERE status IN ('RUNNING', 'WAITING_LLM');
+
+CREATE INDEX IF NOT EXISTS idx_eval_tasks_running_worker
+    ON eval_tasks (worker_id)
+    WHERE status = 'RUNNING';
+
+CREATE INDEX IF NOT EXISTS idx_eval_tasks_job_status
+    ON eval_tasks (job_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_eval_tasks_unpublished
     ON eval_tasks (wait_deadline)
@@ -54,8 +66,8 @@ CREATE TABLE IF NOT EXISTS eval_results (
     trial_idx        integer          NOT NULL DEFAULT 0,
     attempt_id       bigint           NOT NULL,
     passed           boolean          NOT NULL,
-    tool_call_count  integer          NOT NULL DEFAULT 0,
-    tool_error_count integer          NOT NULL DEFAULT 0,
+    tool_call_count  bigint           NOT NULL DEFAULT 0,
+    tool_error_count bigint           NOT NULL DEFAULT 0,
     latency_ms       bigint           NOT NULL DEFAULT 0,
     token_usage      bigint           NOT NULL DEFAULT 0,
     cost_micros      bigint           NOT NULL DEFAULT 0,

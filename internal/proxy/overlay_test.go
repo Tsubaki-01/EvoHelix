@@ -8,6 +8,14 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
 
+func TestZeroValueSessionOverlay(t *testing.T) {
+	var o SessionOverlay
+	o.ApplyWrite("run", "write", json.RawMessage(`{"id":"a","status":"done"}`))
+	if got, ok := o.OverlayRead("run", "read", json.RawMessage(`{"id":"a"}`), []byte("{}")); !ok || string(got) != `{"id":"a","status":"done"}` {
+		t.Fatalf("overlay: %s %v", got, ok)
+	}
+}
+
 func TestSessionOverlay(t *testing.T) {
 	o := NewSessionOverlay(2)
 	const first = "task-1/1"

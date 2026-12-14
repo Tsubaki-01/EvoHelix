@@ -163,6 +163,9 @@ func (r *laneReader) run(ctx context.Context, out chan<- *workItem) error {
 }
 
 func (r *laneReader) enqueue(ctx context.Context, stop context.CancelCauseFunc, p *partitionState, rec *kgo.Record, out chan<- *workItem) error {
+	if p.ctx.Err() != nil {
+		return nil
+	}
 	var req protocol.InferenceRequest
 	decodeErr := json.Unmarshal(rec.Value, &req)
 	if decodeErr != nil {

@@ -189,6 +189,20 @@ func (s *Service) readResponse(ctx context.Context, objectKey string) (Response,
 	return resp, nil
 }
 
+func entryKey(prefix string, row recordedEntry) string {
+	return prefix + segment(row.Case) + "/" + row.Tool + "/" + row.Exact + "/" + strconv.Itoa(row.Occurrence)
+}
+
+func (s *Service) loadStoredResponse(ctx context.Context, raw []byte, source string) (Response, error) {
+	var row recordedEntry
+	if err := json.Unmarshal(raw, &row); err != nil {
+		return Response{}, err
+	}
+	resp, err := s.readResponse(ctx, row.Object)
+	resp.Source = source
+	return resp, err
+}
+
 func (s *Service) storeEntry(ctx context.Context, prefix string, row recordedEntry, resp Response) (Response, error) {
 	row.Object = "recording-objects/" + uuid.NewString()
 	respBytes, err := json.Marshal(resp)
@@ -203,18 +217,13 @@ func (s *Service) storeEntry(ctx context.Context, prefix string, row recordedEnt
 	if err != nil {
 		return Response{}, err
 	}
-	entryKey := prefix + segment(row.Case) + "/" + row.Tool + "/" + row.Exact + "/" + strconv.Itoa(row.Occurrence)
-	if err := s.objects.Create(ctx, entryKey, rowBytes); errors.Is(err, storage.ErrExists) {
-		existing, getErr := s.objects.Get(ctx, entryKey)
-		if getErr != nil {
-			return Response{}, getErr
+	key := entryKey(prefix, row)
+	if err := s.objects.Create(ctx, key, rowBytes); errors.Is(err, storage.ErrExists) {
+		existing, err := s.objects.Get(ctx, key)
+		if err != nil {
+			return Response{}, err
 		}
-		if unmarshalErr := json.Unmarshal(existing, &row); unmarshalErr != nil {
-			return Response{}, unmarshalErr
-		}
-		existingResp, err := s.readResponse(ctx, row.Object)
-		existingResp.Source = resp.Source
-		return existingResp, err
+		return s.loadStoredResponse(ctx, existing, resp.Source)
 	} else if err != nil {
 		return Response{}, err
 	}
@@ -236,7 +245,7 @@ func (s *Service) Call(ctx context.Context, in Invocation, live Downstream) (res
 		s.requests.WithLabelValues(mode, tier).Inc()
 		s.latencyMS.WithLabelValues(mode, tier).Observe(float64(time.Since(start)) / float64(time.Millisecond))
 	}()
-	exact, semantic, tokens, err := s.policies.Fingerprint(in.Tool, in.Args)
+	fp, err := s.policies.prepare(in.Tool, in.Args)
 	if err != nil {
 		return Response{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
@@ -247,9 +256,7 @@ func (s *Service) Call(ctx context.Context, in Invocation, live Downstream) (res
 	row := recordedEntry{
 		Case:       in.Case,
 		Tool:       in.Tool,
-		Exact:      exact,
-		Semantic:   semantic,
-		Tokens:     tokens,
+		Exact:      fp.exact,
 		Occurrence: in.Occurrence,
 		Source:     in.Source,
 		Args:       in.Args,
@@ -258,20 +265,31 @@ func (s *Service) Call(ctx context.Context, in Invocation, live Downstream) (res
 	switch in.Mode {
 	case "record":
 		tier = "record"
+		row.Semantic, row.Tokens = fp.semantic(), fp.tokens()
 		return s.record(ctx, in, row, live)
 	case "replay":
-		return s.replay(ctx, in, row, live, &tier)
+		resp, tier, err = s.replay(ctx, in, row, fp, live)
+		return resp, err
 	default:
 		return Response{}, fmt.Errorf("%w: unknown replay mode %q", ErrInvalidRequest, in.Mode)
 	}
 }
 
+func (s *Service) checkUnsealed(ctx context.Context, set string) error {
+	_, err := s.objects.Get(ctx, setRoot(set)+"index")
+	if err == nil {
+		return storage.ErrExists
+	}
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
 func (s *Service) record(ctx context.Context, in Invocation, row recordedEntry, live Downstream) (Response, error) {
 	var out Response
 	err := s.locker.WithLock(ctx, in.Set, false, func() error {
-		if _, err := s.objects.Get(ctx, setRoot(in.Set)+"index"); err == nil {
-			return storage.ErrExists
-		} else if !errors.Is(err, storage.ErrNotFound) {
+		if err := s.checkUnsealed(ctx, in.Set); err != nil {
 			return err
 		}
 		resp, err := live(ctx, in)
@@ -285,19 +303,19 @@ func (s *Service) record(ctx context.Context, in Invocation, row recordedEntry, 
 	return out, err
 }
 
-func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, live Downstream, tier *string) (Response, error) {
+func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, fp fingerprint, live Downstream) (Response, string, error) {
 	sealed, err := s.loadManifest(ctx, in.Set)
 	if err != nil {
-		return Response{}, err
+		return Response{}, "error", err
 	}
 	entries, err := sealed.entries.get(ctx, sealed.index[in.Case], s.loadIndexedCase)
 	if err != nil {
-		return Response{}, err
+		return Response{}, "error", err
 	}
 
-	policy, _ := s.policies.Get(in.Tool)
+	policy := fp.policy
 	obj := entries.exact[exactKey{in.Tool, row.Exact, in.Occurrence}]
-	*tier = "L1"
+	tier := "L1"
 	source := "L1"
 	if obj == "" && policy.ReadOnly {
 		occ := in.Occurrence
@@ -305,13 +323,15 @@ func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, 
 			occ = *in.BusinessOccurrence
 		}
 		source = "L2"
+		row.Semantic = fp.semantic()
 		if group := entries.biz[bizKey{in.Tool, row.Semantic}]; group != nil && !group.ambiguous {
 			obj = group.byOcc[occ]
-			*tier = "L2_biz"
+			tier = "L2_biz"
 		}
 		if obj == "" {
+			row.Tokens = fp.tokens()
 			obj = matchSimilarity(entries.byTool[in.Tool], row.Tokens, occ, policy.minSimilarity())
-			*tier = "L2_sim"
+			tier = "L2_sim"
 		}
 	}
 	var resp Response
@@ -320,15 +340,15 @@ func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, 
 		resp, err = sealed.responses.get(ctx, obj, s.readResponse)
 		resp.Source = source
 	case policy.ReadOnly:
-		*tier = "L3_live_read"
+		tier = "L3_live_read"
 		resp, err = s.liveReadWithBackfill(ctx, in, row, live)
 	default:
-		*tier = "L3_write_mock"
+		tier = "L3_write_mock"
 		resp = policy.safeMockResponse()
 		source = "mock_write"
 	}
 	if err != nil || in.Execution == "" {
-		return resp, err
+		return resp, tier, err
 	}
 	if !policy.ReadOnly {
 		s.audit.record(in, source)
@@ -341,7 +361,7 @@ func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, 
 			resp.Body = body
 		}
 	}
-	return resp, nil
+	return resp, tier, nil
 }
 
 func matchSimilarity(entries []recordedEntry, queryTokens []string, occurrence int, minScore float64) string {
@@ -368,15 +388,8 @@ func matchSimilarity(entries []recordedEntry, queryTokens []string, occurrence i
 
 func (s *Service) liveReadWithBackfill(ctx context.Context, in Invocation, row recordedEntry, live Downstream) (Response, error) {
 	prefix := setRoot(in.Set) + "live-cache/"
-	entryKey := prefix + segment(in.Case) + "/" + in.Tool + "/" + row.Exact + "/" + strconv.Itoa(in.Occurrence)
-	if existing, err := s.objects.Get(ctx, entryKey); err == nil {
-		var cached recordedEntry
-		if err := json.Unmarshal(existing, &cached); err != nil {
-			return Response{}, err
-		}
-		resp, err := s.readResponse(ctx, cached.Object)
-		resp.Source = "live_read"
-		return resp, err
+	if existing, err := s.objects.Get(ctx, entryKey(prefix, row)); err == nil {
+		return s.loadStoredResponse(ctx, existing, "live_read")
 	} else if !errors.Is(err, storage.ErrNotFound) {
 		return Response{}, err
 	}
@@ -392,6 +405,9 @@ func (s *Service) liveReadWithBackfill(ctx context.Context, in Invocation, row r
 // Seal freezes all draft recordings for set into an immutable per-case manifest.
 func (s *Service) Seal(ctx context.Context, set string) error {
 	return s.locker.WithLock(ctx, set, true, func() error {
+		if err := s.checkUnsealed(ctx, set); err != nil {
+			return err
+		}
 		keys, err := s.objects.List(ctx, setRoot(set)+"draft/")
 		if err != nil {
 			return err

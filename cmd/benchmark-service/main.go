@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -16,7 +16,6 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
-	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"golang.org/x/sync/errgroup"
 )
@@ -43,7 +42,7 @@ func onlineConfig(slowMS int64) (benchmark.OnlineEvalConfig, error) {
 		if len(cfg.RubricItems) == 0 {
 			return cfg, fmt.Errorf("%s: empty rubric", path)
 		}
-		if _, err := protocol.ScoreRubric(cfg.RubricItems, nil); err != nil {
+		if err := protocol.ValidateRubric(cfg.RubricItems); err != nil {
 			return cfg, fmt.Errorf("%s: %w", path, err)
 		}
 	}
@@ -52,10 +51,6 @@ func onlineConfig(slowMS int64) (benchmark.OnlineEvalConfig, error) {
 
 func run() error {
 	objects, err := storage.OpenObjects(storage.MinIOConfigFromEnv())
-	if err != nil {
-		return err
-	}
-	policies, err := proxy.LoadPolicies(os.Getenv("TOOL_POLICIES_FILE"))
 	if err != nil {
 		return err
 	}
@@ -85,7 +80,6 @@ func run() error {
 	s := &benchmark.Service{
 		ClickHouse:        storage.NewClickHouse(storage.ClickHouseConfigFromEnv(), client),
 		Objects:           objects,
-		Policies:          policies,
 		PlatformEndpoints: endpoints,
 		Scheduler:         benchmark.HTTPSchedulerClient{BaseURL: endpoints.SchedulerURL, Client: client},
 		Judge:             &model.Client{BaseURL: base, HTTP: client},
@@ -121,6 +115,7 @@ func run() error {
 
 func main() {
 	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatal(err)
+		slog.Error("benchmark-service", "error", err)
+		os.Exit(1)
 	}
 }

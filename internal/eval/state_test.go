@@ -30,7 +30,7 @@ func TestReduceReply(t *testing.T) {
 	}
 	if got.Output != "answer" || got.AgentTokens != 3 || got.ToolCalls != 1 || got.JudgeTokens != 4 ||
 		got.JudgeScore == nil || *got.JudgeScore != 0 || got.Artifacts == nil || got.Artifacts.GitDiff != "patch" ||
-		got.result(task, 1, false, true, "").CostMicros != 44 {
+		got.result(task, 1, false, true, "", "").CostMicros != 44 {
 		t.Fatalf("state: %s", next)
 	}
 	for _, output := range []string{`{}`, `{"score":-0.1}`, `{"score":2}`, `{"score":NaN}`, "invalid"} {
@@ -46,7 +46,7 @@ func TestReduceReply(t *testing.T) {
 }
 
 func TestStructuredJudgeReply(t *testing.T) {
-	task := workflow.Task{TrialIdx: 2, StateJSON: json.RawMessage(`{"judge_tokens":3,"artifacts_ref":"ref","write_checks":[{"tool":"save","passed":true}]}`),
+	task := workflow.Task{TrialIdx: 2, StateJSON: json.RawMessage(`{"judge_tokens":3,"write_checks":[{"tool":"save","passed":true}]}`),
 		SpecJSON: json.RawMessage(`{"oracle":{"rubric_items":[{"id":"a","level":"essential"},{"id":"b","level":"important"},{"id":"v","level":"veto"}]}}`)}
 	reply := protocol.InferenceReply{Usage: model.Usage{TotalTokens: 5}}
 	reply.SetTaskMeta("t", 1, 1, "judge")
@@ -74,7 +74,7 @@ func TestStructuredJudgeReply(t *testing.T) {
 		if err := json.Unmarshal(raw, &state); err != nil {
 			t.Fatal(err)
 		}
-		r := state.result(task, 0, false, true, "")
+		r := state.result(task, 0, false, true, "", "ref")
 		if r.TrialIdx != 2 || r.JudgeScore == nil || *r.JudgeScore != tc.score || r.SafetyVeto != tc.veto ||
 			r.JudgeTokens != 8 || r.ArtifactsRef != "ref" || len(r.WriteChecks) != 1 || len(r.RubricResults) == 0 ||
 			r.RubricResults[0].Level != protocol.RubricEssential || r.RubricResults[0].Evidence != "exact quote" {

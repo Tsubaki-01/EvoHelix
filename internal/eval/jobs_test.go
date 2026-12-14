@@ -37,6 +37,9 @@ func TestValidateDataset(t *testing.T) {
 		{"negative threshold", []protocol.EvalCase{rubric(-0.1)}, "threshold"},
 		{"above one", []protocol.EvalCase{rubric(1.1)}, "threshold"},
 		{"zero threshold", []protocol.EvalCase{rubric(0)}, ""},
+		{"bad pattern", []protocol.EvalCase{{ID: "a", Input: "hi", Oracle: protocol.Oracle{Pattern: "["}}}, "pattern"},
+		{"bad schema", []protocol.EvalCase{{ID: "a", Input: "hi", Oracle: protocol.Oracle{Schema: json.RawMessage(`{"type":"wrong"}`)}}}, "schema"},
+		{"no command", []protocol.EvalCase{{ID: "a", Input: "hi", Code: &protocol.CodeSpec{}}}, "command"},
 		{"code only", []protocol.EvalCase{{ID: "a", Input: "hi", Code: &protocol.CodeSpec{Command: []string{"run"}}}}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,7 +236,7 @@ func TestJobReadsAndCompare(t *testing.T) {
 			t.Errorf("read sealed results: %s", q)
 			b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
 		case strings.Contains(q, "to_jsonb(j)"):
-			if !strings.Contains(q, "USING (job_id, case_id, trial_idx)") || !strings.Contains(q, "ORDER BY r.case_id, r.trial_idx") {
+			if !strings.Contains(q, "USING (job_id, case_id, trial_idx)") || !strings.Contains(q, "ORDER BY r.case_id, r.trial_idx") || !strings.Contains(q, "t.step_context_json->'code_result'") {
 				t.Errorf("job join: %s", q)
 			}
 			sendEvalRows(b, []uint32{3802}, []string{`{"job_id":"base"}`})

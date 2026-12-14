@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/runner"
 	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
@@ -81,7 +82,6 @@ type Engine struct {
 	InferenceProxyURL string
 	AgentTimeout      time.Duration
 	LeaseInterval     time.Duration
-	LeaseTTL          time.Duration
 	FetchUsage        func(context.Context, string) (protocol.ExecutionUsage, error)
 	ProxyURL          string
 	ModelTimeout      time.Duration
@@ -147,21 +147,17 @@ func FetchExecutionWrites(proxyURL string, client *http.Client) func(context.Con
 func fetchExecution[T any](base, resource string, client *http.Client) func(context.Context, string) (T, error) {
 	return func(ctx context.Context, executionID string) (T, error) {
 		var result T
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+url.PathEscape(executionID)+"/"+resource, nil)
-		if err != nil {
-			return result, err
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return result, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return result, fmt.Errorf("fetch execution %s: HTTP %d", resource, resp.StatusCode)
-		}
-		err = json.NewDecoder(resp.Body).Decode(&result)
+		err := platform.DoJSON(ctx, client, http.MethodGet, base+url.PathEscape(executionID)+"/"+resource, nil, &result)
 		return result, err
 	}
+}
+
+func (e *Engine) caseInput(ctx context.Context, c protocol.EvalCase) (string, error) {
+	if c.InputRef == "" {
+		return c.Input, nil
+	}
+	raw, err := e.ReadObject(ctx, c.InputRef)
+	return string(raw), err
 }
 
 func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, error) {
@@ -171,14 +167,9 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 		return state, err
 	}
 	c := task.Case
-	input := c.Input
-	if c.InputRef != "" {
-		raw, err := e.ReadObject(ctx, c.InputRef)
-		if err != nil {
-			return state, err
-		}
-		input = string(raw)
-		state.ResolvedInput = input
+	input, err := e.caseInput(ctx, c)
+	if err != nil {
+		return state, err
 	}
 	id := task.executionID()
 	defaultMode := protocol.EvalModeFull
@@ -264,12 +255,7 @@ func (e *Engine) verifySandbox(ctx context.Context, task execution) (CaseState, 
 	if err != nil {
 		return state, err
 	}
-	raw, err := json.Marshal(result)
-	if err != nil {
-		return state, err
-	}
-	state.CodePassed = &result.Passed
-	state.CodeOutput = string(raw)
+	state.CodeResult = &result
 	return state, nil
 }
 
@@ -278,12 +264,16 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 	if oracle.Model == "" {
 		return errors.New("judge model missing")
 	}
+	input, err := e.caseInput(ctx, task.Case)
+	if err != nil {
+		return err
+	}
 	var artifacts protocol.InvokeArtifacts
 	if task.State.Artifacts != nil {
 		artifacts = *task.State.Artifacts
 	}
 	trajectory, err := json.Marshal(map[string]any{
-		"input": cmp.Or(task.State.ResolvedInput, task.Case.Input), "output": task.State.Output, "expected": oracle.Expected,
+		"input": input, "output": task.State.Output, "expected": oracle.Expected,
 		"messages": artifacts.Messages, "steps": artifacts.Steps, "git_diff": artifacts.GitDiff,
 		"rubric": oracle.Rubric, "rubric_items": oracle.RubricItems,
 	})
@@ -354,10 +344,7 @@ func (e *Engine) Run(ctx context.Context, raw workflow.Task) {
 }
 
 func (e *Engine) steps(ctx context.Context, task execution) error {
-	ttl := e.LeaseTTL
-	if ttl <= 0 {
-		ttl = 30 * time.Second
-	}
+	ttl := e.Store.LeaseDuration()
 	renew := func(c context.Context) (bool, error) {
 		return e.Store.RenewLease(c, task.Task, ttl)
 	}
@@ -407,7 +394,7 @@ func (e *Engine) steps(ctx context.Context, task execution) error {
 }
 
 func (e *Engine) finish(ctx context.Context, task execution, passed, judgeRequired bool, execErr string) error {
-	task.State.ArtifactsRef = ""
+	var artifactsRef string
 	if !task.IsSealed && e.PutObject != nil && task.State.Artifacts != nil {
 		raw, err := json.Marshal(task.State.Artifacts)
 		if err != nil {
@@ -417,14 +404,14 @@ func (e *Engine) finish(ctx context.Context, task execution, passed, judgeRequir
 		if err := e.PutObject(ctx, key, raw); err != nil {
 			return err
 		}
-		task.State.ArtifactsRef = key
+		artifactsRef = key
 	}
 	status := workflow.TaskSucceeded
 	if execErr != "" {
 		status = workflow.TaskFailed
 	}
 	_, err := e.Store.Finish(ctx, task.Task, status, func(ctx context.Context, tx pgx.Tx, locked workflow.Task, latencyMS int64) error {
-		return UpsertResult(ctx, tx, task.State.result(locked, latencyMS, passed, judgeRequired, execErr))
+		return UpsertResult(ctx, tx, task.State.result(locked, latencyMS, passed, judgeRequired, execErr, artifactsRef))
 	})
 	return err
 }
@@ -439,7 +426,7 @@ func (e *Engine) evaluateAndFinish(ctx context.Context, task execution) error {
 		return e.finish(ctx, task, false, false, ruleErr.Error())
 	}
 
-	if task.State.CodePassed != nil && !*task.State.CodePassed {
+	if task.State.CodeResult != nil && !task.State.CodeResult.Passed {
 		rulesOK = false
 	}
 	if len(task.State.WriteChecks) > 0 {

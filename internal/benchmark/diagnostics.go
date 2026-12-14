@@ -120,7 +120,7 @@ func (s *Service) DraftRubrics(ctx context.Context, req protocol.DraftRubricsReq
 		if len(draft.Items) == 0 {
 			return protocol.DraftRubricsResponse{}, fmt.Errorf("case %s: empty rubric draft", c.ID)
 		}
-		if _, err := protocol.ScoreRubric(draft.Items, nil); err != nil {
+		if err := protocol.ValidateRubric(draft.Items); err != nil {
 			return protocol.DraftRubricsResponse{}, fmt.Errorf("case %s: %w", c.ID, err)
 		}
 		c.Oracle.RubricItems = draft.Items

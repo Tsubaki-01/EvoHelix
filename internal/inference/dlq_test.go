@@ -53,6 +53,11 @@ func TestPoisonPillDLQ(t *testing.T) {
 	defer reader.client.CloseAllowingRebalance()
 	p := &partitionState{ctx: ctx, permits: make(chan struct{}, 10)}
 	out := make(chan *workItem, 10)
+	revoked, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := reader.enqueue(ctx, stop, &partitionState{ctx: revoked}, &kgo.Record{Value: []byte("{")}, out); err != nil || len(dlq) != 0 {
+		t.Fatalf("revoked partition published to DLQ: %v %v", dlq, err)
+	}
 	const replyGroup = "inference-sync-replies"
 	for _, topic := range []string{onlineTopic, repliesTopic} {
 		dlq = nil

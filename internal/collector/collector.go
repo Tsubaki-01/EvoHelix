@@ -174,6 +174,7 @@ func (l *lane) pop() *Capture {
 func (c *Collector) drainLoop(ctx context.Context, l *lane) {
 	linger := time.NewTicker(20 * time.Millisecond)
 	defer linger.Stop()
+	batch := make([]*Capture, 0, 64)
 
 	for {
 		stopping := false
@@ -185,20 +186,19 @@ func (c *Collector) drainLoop(ctx context.Context, l *lane) {
 		}
 
 		for {
-			first := l.pop()
-			if first == nil {
-				break
-			}
-			batch := make([]*Capture, 1, 64)
-			batch[0] = first
-			for len(batch) < 64 {
+			for len(batch) < cap(batch) {
 				next := l.pop()
 				if next == nil {
 					break
 				}
 				batch = append(batch, next)
 			}
+			if len(batch) == 0 {
+				break
+			}
 			c.flushBatch(ctx, batch, l)
+			clear(batch)
+			batch = batch[:0]
 		}
 
 		if stopping {

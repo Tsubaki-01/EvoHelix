@@ -2,7 +2,6 @@ package configcenter
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"maps"
 	"slices"
@@ -10,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -28,7 +27,7 @@ func RegisterGateway(ctx context.Context, etcd *clientv3.Client, gatewayID strin
 			var put *clientv3.PutResponse
 			put, err = etcd.Put(ctx, key, gatewayID, clientv3.WithLease(grant.ID))
 			if err == nil {
-				keepGatewayLease(ctx, etcd, key, grant, put.Header.Revision)
+				_ = platform.KeepLeaseAlive(ctx, etcd, key, grant, put.Header.Revision)
 			}
 			if ctx.Err() != nil {
 				cleanup, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -51,53 +50,6 @@ func RegisterGateway(ctx context.Context, etcd *clientv3.Client, gatewayID strin
 		}
 	}
 	return nil
-}
-
-func keepGatewayLease(ctx context.Context, etcd *clientv3.Client, key string, grant *clientv3.LeaseGrantResponse, rev int64) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	expiry := time.NewTimer(time.Duration(grant.TTL) * time.Second)
-	defer expiry.Stop()
-	watch := etcd.Watch(ctx, key, clientv3.WithRev(rev+1))
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-expiry.C:
-			return
-		case change, ok := <-watch:
-			if !ok || change.Err() != nil {
-				probe, stop := context.WithTimeout(ctx, time.Second)
-				resp, err := etcd.Get(probe, key)
-				stop()
-				if err != nil || len(resp.Kvs) == 0 || resp.Kvs[0].Lease != int64(grant.ID) {
-					return
-				}
-				watch = etcd.Watch(ctx, key, clientv3.WithRev(resp.Header.Revision+1))
-				continue
-			}
-			for _, ev := range change.Events {
-				if ev.Type == clientv3.EventTypeDelete {
-					return
-				}
-			}
-		case <-ticker.C:
-			hb, stop := context.WithTimeout(ctx, time.Second)
-			ack, err := etcd.KeepAliveOnce(hb, grant.ID)
-			stop()
-			if errors.Is(err, rpctypes.ErrLeaseNotFound) {
-				return
-			}
-			if err == nil {
-				if ack.TTL <= 0 {
-					return
-				}
-				expiry.Reset(time.Duration(ack.TTL) * time.Second)
-			}
-		}
-	}
 }
 
 // GatewayWatcher publishes sorted membership snapshots from a single etcd watch.

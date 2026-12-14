@@ -53,8 +53,8 @@ func TestNonBlockingLaneQuotaBackoff(t *testing.T) {
 	})
 	spec, _ := b.models.Get("test")
 	q := &delayedQuota{first: make(chan time.Time, 1)}
-	b.limiter = q
 	c := NewConsumer(b, b.models, DefaultSlotConfig())
+	c.limiter = q
 	c.httpClient.Transport = instantModel{}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -113,8 +113,8 @@ func TestQuotaRejection(t *testing.T) {
 		return nil
 	})
 	q := &delayedQuota{first: make(chan time.Time, 1)}
-	b.limiter = q
 	c := NewConsumer(b, b.models, DefaultSlotConfig())
+	c.limiter = q
 	spec, _ := b.models.Get("test")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

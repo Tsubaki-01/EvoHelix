@@ -11,6 +11,24 @@ import (
 	"time"
 )
 
+func TestSharedTransportAndIsolatedHeaders(t *testing.T) {
+	first, second := Client(time.Second), Client(2*time.Second)
+	if first.Transport != second.Transport || first.Timeout == second.Timeout {
+		t.Fatal("expected one transport and separate client timeouts")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, 200, r.Header.Get("X-Execution-ID"))
+	}))
+	defer srv.Close()
+	withID := WithHeaders(first, map[string]string{"X-Execution-ID": "run"})
+	for client, want := range map[*http.Client]string{withID: "run", first: "", second: ""} {
+		var got string
+		if err := DoJSON(context.Background(), client, "GET", srv.URL, nil, &got); err != nil || got != want {
+			t.Fatalf("header=%q want=%q err=%v", got, want, err)
+		}
+	}
+}
+
 func TestProbes(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

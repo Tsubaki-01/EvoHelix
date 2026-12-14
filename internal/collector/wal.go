@@ -11,11 +11,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 )
 
 const (
@@ -42,18 +42,21 @@ type segmentMeta struct {
 // WAL is a crash-safe, capacity-bounded, length-prefixed binary ring log that
 // buffers unsent Kafka batches on disk and prioritizes high-priority recovery.
 type WAL struct {
-	mu          sync.Mutex
-	replayMu    sync.Mutex
-	dir         string
-	maxBytes    int64
-	highReserve int64
-	normalBytes int64
-	sequence    int64
-	stats       WALStats
-	corrupt     atomic.Int64
-	high        list.List
-	normal      list.List
-	replaying   *list.Element
+	mu            sync.Mutex
+	replayMu      sync.Mutex
+	dir           string
+	maxBytes      int64
+	highReserve   int64
+	normalBytes   int64
+	sequence      int64
+	bytes         atomic.Int64
+	droppedHigh   atomic.Int64
+	droppedNormal atomic.Int64
+	replayed      atomic.Int64
+	corrupt       atomic.Int64
+	high          list.List
+	normal        list.List
+	replaying     *list.Element
 }
 
 // OpenWAL opens dir and recovers completed segments in sequence order.
@@ -79,14 +82,17 @@ func OpenWAL(dir string, maxBytes, highReserve int64) (*WAL, error) {
 		if _, err := fmt.Sscanf(entry.Name(), "%d-%d-%d.wal", &seq, &priority, &count); err != nil {
 			return nil, fmt.Errorf("parse WAL segment %q: %w", entry.Name(), err)
 		}
+		if (priority != 0 && priority != 1) || count < 0 {
+			return nil, fmt.Errorf("invalid WAL segment %q", entry.Name())
+		}
 		info, err := entry.Info()
 		if err != nil {
 			return nil, err
 		}
-		w.sequence = seq
+		w.sequence = max(w.sequence, seq)
 		meta := segmentMeta{name: entry.Name(), size: info.Size(), count: count}
 		w.queue(priority == 1).PushBack(meta)
-		w.stats.Bytes += meta.size
+		w.bytes.Add(meta.size)
 		if priority == 0 {
 			w.normalBytes += meta.size
 		}
@@ -94,7 +100,7 @@ func OpenWAL(dir string, maxBytes, highReserve int64) (*WAL, error) {
 
 	// Clean any uncommitted temp file left by a prior crash.
 	if err := os.Remove(filepath.Join(dir, "writing.tmp")); err == nil {
-		if err := syncDir(dir); err != nil {
+		if err := platform.SyncDir(dir); err != nil {
 			return nil, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -111,23 +117,10 @@ func (w *WAL) queue(high bool) *list.List {
 }
 
 func (w *WAL) Stats() WALStats {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	stats := w.stats
-	stats.Corrupt = w.corrupt.Load()
-	return stats
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+	return WALStats{
+		Bytes: w.bytes.Load(), DroppedHigh: w.droppedHigh.Load(), DroppedNormal: w.droppedNormal.Load(),
+		Replayed: w.replayed.Load(), Corrupt: w.corrupt.Load(),
 	}
-	err = d.Sync()
-	if runtime.GOOS == "windows" && (errors.Is(err, syscall.EINVAL) || errors.Is(err, os.ErrPermission)) {
-		err = nil
-	}
-	return errors.Join(err, d.Close())
 }
 
 func frameSize(r Record) int64 {
@@ -145,7 +138,7 @@ func (w *WAL) Append(records []Record, high bool) (int, error) {
 	dropped := 0
 
 	fits := func(add int64) bool {
-		return w.stats.Bytes+add <= w.maxBytes && (high || w.normalBytes+add <= w.maxBytes-w.highReserve)
+		return w.bytes.Load()+add <= w.maxBytes && (high || w.normalBytes+add <= w.maxBytes-w.highReserve)
 	}
 	flush := func() error {
 		if len(pending) == 0 {
@@ -177,15 +170,15 @@ func (w *WAL) Append(records []Record, high bool) (int, error) {
 				if err := w.remove(&w.normal, victim); err != nil {
 					return dropped, err
 				}
-				w.stats.DroppedNormal += int64(meta.count)
+				w.droppedNormal.Add(int64(meta.count))
 			}
 		}
 		if !fits(size) {
 			dropped++
 			if high {
-				w.stats.DroppedHigh++
+				w.droppedHigh.Add(1)
 			} else {
-				w.stats.DroppedNormal++
+				w.droppedNormal.Add(1)
 			}
 			continue
 		}
@@ -245,11 +238,11 @@ func (w *WAL) writeSegment(records []Record, totalBytes int64, high bool) error 
 	}
 
 	w.queue(high).PushBack(segmentMeta{name: name, size: totalBytes, count: len(records)})
-	w.stats.Bytes += totalBytes
+	w.bytes.Add(totalBytes)
 	if !high {
 		w.normalBytes += totalBytes
 	}
-	return syncDir(w.dir)
+	return platform.SyncDir(w.dir)
 }
 
 func (w *WAL) remove(q *list.List, elem *list.Element) error {
@@ -258,13 +251,13 @@ func (w *WAL) remove(q *list.List, elem *list.Element) error {
 		return err
 	}
 	w.dequeue(q, elem)
-	return syncDir(w.dir)
+	return platform.SyncDir(w.dir)
 }
 
 func (w *WAL) dequeue(q *list.List, elem *list.Element) {
 	meta := elem.Value.(segmentMeta)
 	q.Remove(elem)
-	w.stats.Bytes -= meta.size
+	w.bytes.Add(-meta.size)
 	if q == &w.normal {
 		w.normalBytes -= meta.size
 	}
@@ -282,7 +275,7 @@ func (w *WAL) quarantine(q *list.List, elem *list.Element, cause error) error {
 	w.dequeue(q, elem)
 	w.corrupt.Add(1)
 	slog.Warn("collector.wal_quarantined", "segment", meta.name, "error", cause)
-	return errors.Join(syncDir(dir), syncDir(w.dir))
+	return errors.Join(platform.SyncDir(dir), platform.SyncDir(w.dir))
 }
 
 // Replay streams buffered segments back to sink, prioritizing high-priority segments.
@@ -311,7 +304,7 @@ func (w *WAL) Replay(ctx context.Context, sink Sink) error {
 		case err == nil:
 			err = w.remove(q, elem)
 			if err == nil {
-				w.stats.Replayed += int64(sent)
+				w.replayed.Add(int64(sent))
 			}
 		}
 		w.mu.Unlock()

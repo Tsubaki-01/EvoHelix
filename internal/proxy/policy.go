@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,63 +100,62 @@ func (r *PolicyRegistry) Get(tool string) (ToolPolicy, bool) {
 	return p, ok
 }
 
-// Fingerprint strips volatile fields and computes:
-//   - exact: SHA-256 of canonical normalized JSON (for L1 exact match)
-//   - semantic: SHA-256 of configured BusinessKeys when present (for L2 key match)
-//   - tokens: deduplicated normalized tokens (for L2 Jaccard similarity fallback)
-func (r *PolicyRegistry) Fingerprint(tool string, args json.RawMessage) (exact, semantic string, tokens []string, err error) {
+type fingerprint struct {
+	policy ToolPolicy
+	fields map[string]any
+	exact  string
+}
+
+func hashFields(fields map[string]any) string {
+	// Only decoded JSON values are present, including json.Number for numeric IDs.
+	raw, _ := json.Marshal(fields)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *PolicyRegistry) prepare(tool string, args json.RawMessage) (fingerprint, error) {
 	policy, ok := r.Get(tool)
 	if !ok {
-		return "", "", nil, fmt.Errorf("unknown tool %q", tool)
+		return fingerprint{}, fmt.Errorf("unknown tool %q", tool)
 	}
 	fields, err := decodeSingleJSONObject(args)
 	if err != nil {
-		return "", "", nil, err
+		return fingerprint{}, err
 	}
-
 	stripVolatile(fields, policy.volatileSet())
-	canonical, err := json.Marshal(fields)
+	return fingerprint{policy: policy, fields: fields, exact: hashFields(fields)}, nil
+}
+
+func (f fingerprint) semantic() string {
+	if !f.policy.ReadOnly || len(f.policy.BusinessKeys) == 0 {
+		return ""
+	}
+	biz := make(map[string]any, len(f.policy.BusinessKeys))
+	for _, k := range f.policy.BusinessKeys {
+		if v := f.fields[k]; v != nil {
+			biz[k] = v
+		}
+	}
+	if len(biz) == 0 {
+		return ""
+	}
+	return hashFields(biz)
+}
+
+func (f fingerprint) tokens() []string {
+	if !f.policy.ReadOnly {
+		return nil
+	}
+	return extractTokens(f.fields)
+}
+
+// Fingerprint computes all three matching keys for a tool invocation.
+func (r *PolicyRegistry) Fingerprint(tool string, args json.RawMessage) (string, string, []string, error) {
+	f, err := r.prepare(tool, args)
 	if err != nil {
 		return "", "", nil, err
 	}
-	exact = fmt.Sprintf("%x", sha256.Sum256(canonical))
-
-	if policy.ReadOnly && len(policy.BusinessKeys) > 0 {
-		biz := make(map[string]any, len(policy.BusinessKeys))
-		for _, k := range policy.BusinessKeys {
-			if val, exists := fields[k]; exists && val != nil {
-				biz[k] = val
-			}
-		}
-		if len(biz) > 0 {
-			b, err := json.Marshal(biz)
-			if err != nil {
-				return "", "", nil, err
-			}
-			semantic = fmt.Sprintf("%x", sha256.Sum256(b))
-		}
-	}
-	if policy.ReadOnly {
-		tokens = extractTokens(fields)
-	}
-	return exact, semantic, tokens, nil
-}
-
-// SequenceKeys identifies repeated logical calls across volatile field changes.
-func (r *PolicyRegistry) SequenceKeys(tool string, args json.RawMessage) (exactKey, businessKey string, err error) {
-	exact, semantic, _, err := r.Fingerprint(tool, args)
-	if err != nil {
-		return "", "", err
-	}
-	if semantic != "" {
-		businessKey = tool + "/business/" + semantic
-	}
-	return tool + "/" + exact, businessKey, nil
-}
-
-// DefaultSequenceKeys computes sequence keys using DefaultPolicies.
-func DefaultSequenceKeys(tool string, args json.RawMessage) (string, string, error) {
-	return DefaultPolicies().SequenceKeys(tool, args)
+	return f.exact, f.semantic(), f.tokens(), nil
 }
 
 func decodeSingleJSONObject(raw json.RawMessage) (map[string]any, error) {

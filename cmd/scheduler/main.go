@@ -4,8 +4,9 @@ package main
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/eval"
@@ -54,10 +55,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	cache := storage.OpenRedis(storage.RedisConfigFromEnv())
-	defer cache.Close()
-
-	infBus, err := inference.Open(platform.KafkaBrokers(), cache, models)
+	infBus, err := inference.Open(platform.KafkaBrokers(), nil, models)
 	if err != nil {
 		return err
 	}
@@ -83,20 +81,11 @@ func run() error {
 	mux.Handle("/", jobs.Handler())
 
 	if platform.EnvBool("SANDBOX_ENABLED", false) {
-		sbxCfg, err := sandbox.ConfigFromEnv()
+		pool, err := sandbox.OpenFromEnv(ctx, reg)
 		if err != nil {
-			return err
-		}
-		pool, err := sandbox.Open(sbxCfg)
-		if err != nil {
-			return err
-		}
-		if err := pool.Start(ctx); err != nil {
 			return err
 		}
 		leader.Pool = pool.Reconcile
-
-		pool.RegisterMetrics(reg)
 	}
 
 	leaderCtx, stopLeader := context.WithCancel(ctx)
@@ -115,6 +104,7 @@ func run() error {
 
 func main() {
 	if err := run(); err != nil {
-		log.Fatal(err)
+		slog.Error("scheduler", "error", err)
+		os.Exit(1)
 	}
 }

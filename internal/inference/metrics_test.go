@@ -35,8 +35,8 @@ func TestQueueWaitAdmissionMetrics(t *testing.T) {
 	}
 	writer.Close() // Replies return ErrClientClosed immediately; no broker is needed.
 	b := newBus(nil, writer, nil, models)
-	b.limiter = admittedQuota{}
 	c := NewConsumer(b, models, DefaultSlotConfig())
+	c.limiter = admittedQuota{}
 	reg := prometheus.NewRegistry()
 	c.RegisterMetrics(reg)
 	for _, tc := range []struct {

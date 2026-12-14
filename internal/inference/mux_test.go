@@ -173,7 +173,7 @@ func (s *muxRedis) onlineBus(t *testing.T, cache *redis.Client, n int) (*Bus, <-
 }
 
 func onlineCall(ctx context.Context, b *Bus, id string, results chan<- error) {
-	reply, err := b.Online(ctx, id, model.Request{Model: "test"})
+	reply, err := b.SubmitSync(ctx, protocol.LaneOnline, id, model.Request{Model: "test"})
 	if err == nil && reply.Content != id {
 		err = fmt.Errorf("session %s received %q", id, reply.Content)
 	}
@@ -267,22 +267,20 @@ func TestSubmitSyncToolCalls(t *testing.T) {
 					key = req.RequestID
 				}
 				if rec.Topic != tc.topic || string(rec.Key) != key || rec.Partition != hashPartition(key, 4) ||
-					req.Lane != tc.lane || req.ReplyTarget != "proxy" || req.Provider != "test" || req.SessionKey != tc.session {
+					req.Lane != tc.lane || req.ReplyTarget != b.gatewayID || req.Provider != "test" || req.SessionKey != tc.session {
 					return fmt.Errorf("wrong routing: %s/%d %s %+v", rec.Topic, rec.Partition, rec.Key, req)
 				}
 				var ackErr error
 				item := &workItem{request: req, ctx: ctx, ack: func(err error) { ackErr = err }}
 				spec, _ := b.models.Get("test")
-				c := NewConsumer(b, b.models, DefaultSlotConfig())
+				p := modelPool{bus: b, spec: spec, client: model.Client{BaseURL: upstream.URL}, stats: &modelStats{}, done: make(chan int, 1)}
 				lane := evalLane
 				if tc.lane == protocol.LaneOnline {
 					lane = onlineLane
 				}
-				c.executeItem(ctx, spec, model.Client{BaseURL: upstream.URL}, lane, item, model.ReserveTokens(req.Input), "",
-					time.Now(), false, 0, c.stats["test"], make(chan completedSignal, 1), nil)
+				p.executeItem(ctx, lane, item, admission{cost: model.ReserveTokens(req.Input), selectedAt: time.Now()})
 				return ackErr
 			})
-			b.SetGatewayID("proxy")
 			zero := 0.0
 			input := model.Request{Model: "test", Temperature: &zero, ToolChoice: json.RawMessage(`"auto"`), Tools: json.RawMessage(`[{"type":"function"}]`),
 				Messages: []model.Message{
@@ -308,10 +306,8 @@ func TestOnlinePubSubMultiplexing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	b, requests := s.onlineBus(t, cache, n)
-	b.SetGatewayID("gateway-test")
 	// A different member of the Kafka group can consume any online reply.
 	peer := testBus(t, cache, nil)
-	peer.SetGatewayID("gateway-peer")
 	results := make(chan error, n)
 	for i := range n {
 		go onlineCall(ctx, b, strconv.Itoa(i), results)
@@ -337,7 +333,7 @@ func TestOnlinePubSubMultiplexing(t *testing.T) {
 		t.Fatalf("waiters=%d", got)
 	}
 	channel := <-s.subscribed
-	if channel != "inference:notify:gw:gateway-test" {
+	if channel != gatewayNotifyPrefix+b.gatewayID || b.gatewayID == peer.gatewayID {
 		t.Fatalf("channel=%q", channel)
 	}
 	start := time.Now()

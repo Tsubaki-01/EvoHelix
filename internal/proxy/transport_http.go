@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -108,15 +107,9 @@ func HTTPHandler(service *Service, upstreamURL string, client *http.Client) http
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v2/executions/", func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.EscapedPath(), "/v2/executions/")
-		id := strings.TrimSuffix(path, "/writes")
-		if id == path || id == "" {
+		executionID, ok := platform.TrimEscapedPath(r, "/v2/executions/", "/writes")
+		if !ok {
 			http.NotFound(w, r)
-			return
-		}
-		executionID, err := url.PathUnescape(id)
-		if err != nil {
-			platform.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		platform.WriteJSON(w, http.StatusOK, service.audit.writes(executionID))

@@ -105,37 +105,6 @@ func SealedDatasetKey(version string) (string, error) {
 	return storage.JSONKey("datasets/sealed/", version)
 }
 
-func validateSealedDataset(d protocol.Dataset) error {
-	if len(d.Cases) == 0 {
-		return errors.New("sealed dataset has no cases")
-	}
-	seen := make(map[string]bool, len(d.Cases))
-	for _, item := range d.Cases {
-		if item.ID == "" || seen[item.ID] {
-			return errors.New("empty or duplicate sealed case_id")
-		}
-		seen[item.ID] = true
-		if item.Input == "" && item.InputRef == "" {
-			return errors.New("sealed case requires input or input_ref")
-		}
-		if !item.Oracle.HasScoringRule() && item.Code == nil {
-			return errors.New("sealed case requires a scoring oracle or code check")
-		}
-		if len(item.Tools) > 0 && item.RecordingSetID == "" {
-			return errors.New("sealed case with tools requires recording_set_id")
-		}
-		if item.Oracle.HasRubric() && (item.Oracle.JudgeThreshold() < 0 || item.Oracle.JudgeThreshold() > 1) {
-			return errors.New("judge threshold must be in [0, 1]")
-		}
-		if len(item.Oracle.RubricItems) > 0 {
-			if _, err := protocol.ScoreRubric(item.Oracle.RubricItems, nil); err != nil {
-				return errors.New("invalid sealed rubric")
-			}
-		}
-	}
-	return nil
-}
-
 func (c Controller) sealedDataset(ctx context.Context, version string) (protocol.Dataset, error) {
 	var d protocol.Dataset
 	if c.Objects == nil {
@@ -171,7 +140,7 @@ func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset
 		if err != nil {
 			return "", err
 		}
-		if err := validateSealedDataset(d); err != nil {
+		if err := protocol.ValidateDataset(d, true); err != nil {
 			return "", err
 		}
 	}
@@ -447,7 +416,7 @@ func (c Controller) Handle(mux *http.ServeMux) {
 			platform.WriteDecodeError(w, err, "invalid sealed dataset")
 			return
 		}
-		if err := validateSealedDataset(d); err != nil {
+		if err := protocol.ValidateDataset(d, true); err != nil {
 			platform.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}

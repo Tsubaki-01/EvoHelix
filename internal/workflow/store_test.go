@@ -19,8 +19,11 @@ func TestLeaseHeartbeats(t *testing.T) {
 		}
 		switch {
 		case strings.HasPrefix(q, "WITH"), strings.HasPrefix(q, "SELECT"):
+			if !strings.Contains(q, "JOIN eval_jobs j ON j.job_id = ") || !strings.Contains(q, "FOR UPDATE OF t") {
+				t.Errorf("expected joined task with task-only lock: %s", q)
+			}
 			sendRow(b, []string{"task", "job", "case", "stable", "worker", "3", "1", "0", "{}", "{}", "2", "prefix_fork", "t"})
-		case strings.HasPrefix(q, "UPDATE eval_tasks SET lease_expire_at"):
+		case strings.HasPrefix(q, "UPDATE eval_tasks t SET lease_expire_at"):
 			for _, part := range []string{
 				"make_interval(secs => '45.5'", "task_id = 'task'", "attempt_id = '3'", "current_step = '1'",
 				"worker_id = 'worker'", "status = 'RUNNING'", "lease_expire_at > clock_timestamp()",

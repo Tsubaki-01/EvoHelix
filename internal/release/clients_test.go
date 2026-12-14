@@ -76,6 +76,19 @@ func TestDatasetSummary(t *testing.T) {
 	}
 }
 
+func TestDatasetClientDefaultAndErrorLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		io.WriteString(w, strings.Repeat("x", 8192))
+	}))
+	defer srv.Close()
+	_, err := (HTTPDatasetClient{BaseURL: srv.URL}).Summary(context.Background(), "v")
+	var failure *HTTPError
+	if !errors.As(err, &failure) || len(failure.Body) != 4096 {
+		t.Fatalf("error: %v", err)
+	}
+}
+
 func TestCreatePropagatesDatasetError(t *testing.T) {
 	const body = `{"error":"dataset unavailable"}`
 	for _, code := range []int{http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable, http.StatusTemporaryRedirect} {

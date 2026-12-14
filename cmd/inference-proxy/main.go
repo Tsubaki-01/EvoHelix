@@ -3,15 +3,14 @@ package main
 
 import (
 	"context"
-	"log"
 	"log/slog"
+	"os"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/inference"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
-	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -27,7 +26,6 @@ func run() error {
 		return err
 	}
 	defer infBus.Close()
-	infBus.SetGatewayID(uuid.NewString())
 	reg := prometheus.NewRegistry()
 	infBus.RegisterMetrics(reg)
 	proxy := &inference.Proxy{Bus: infBus, Models: models, Cache: cache, Registry: reg}
@@ -58,6 +56,7 @@ func run() error {
 
 func main() {
 	if err := run(); err != nil {
-		log.Fatal(err)
+		slog.Error("inference-proxy", "error", err)
+		os.Exit(1)
 	}
 }

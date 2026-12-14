@@ -4,7 +4,6 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
-	"hash/fnv"
 	"sync"
 	"sync/atomic"
 
@@ -35,9 +34,12 @@ type cachedManifest struct {
 }
 
 func (c *manifestCache) shard(set string) *manifestShard {
-	h := fnv.New32a()
-	h.Write([]byte(set))
-	return &c.shards[h.Sum32()%uint32(len(c.shards))]
+	var h uint32 = 2166136261
+	for i := 0; i < len(set); i++ {
+		h ^= uint32(set[i])
+		h *= 16777619
+	}
+	return &c.shards[h%uint32(len(c.shards))]
 }
 
 func (c *manifestCache) get(set string) *cachedManifest {
@@ -71,7 +73,7 @@ func (c *manifestCache) insert(m *cachedManifest) {
 			}
 		}
 	}
-	if size == c.capacity {
+	if size >= c.capacity && oldest != nil {
 		s := c.shard(oldest.set)
 		s.lru.Remove(s.sets[oldest.set])
 		delete(s.sets, oldest.set)
