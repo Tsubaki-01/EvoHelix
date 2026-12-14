@@ -49,7 +49,7 @@ type Response struct {
 // Downstream calls the live tool backend when recording or executing an L3 read fallback.
 type Downstream func(context.Context, Invocation) (Response, error)
 
-type objectStore interface {
+type ObjectStore interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	Create(ctx context.Context, key string, body []byte) error
 	List(ctx context.Context, prefix string) ([]string, error)
@@ -103,23 +103,23 @@ type manifest map[string]string // case ID -> immutable case index object key
 // Service coordinates recording, sealing, and L1/L2/L3 replay resolution.
 type Service struct {
 	policies  *PolicyRegistry
-	objects   objectStore
+	objects   ObjectStore
 	cache     *redis.Client
 	locker    SetLocker
 	manifests manifestCache
-	audit     WriteAudit
+	audit     writeAudit
 	Overlay   OverlayStore
 	requests  *prometheus.CounterVec
 	latencyMS *prometheus.HistogramVec
 }
 
 // NewService constructs a replay proxy Service from explicit dependencies.
-func NewService(objects objectStore, cache *redis.Client, locker SetLocker, policies *PolicyRegistry) *Service {
+func NewService(objects ObjectStore, cache *redis.Client, locker SetLocker, policies *PolicyRegistry) *Service {
 	return NewServiceWithCacheSize(objects, cache, locker, policies, defaultManifestCapacity)
 }
 
 // NewServiceWithCacheSize limits the number of decoded sealed sets retained in memory.
-func NewServiceWithCacheSize(objects objectStore, cache *redis.Client, locker SetLocker, policies *PolicyRegistry, capacity int) *Service {
+func NewServiceWithCacheSize(objects ObjectStore, cache *redis.Client, locker SetLocker, policies *PolicyRegistry, capacity int) *Service {
 	if locker == nil {
 		locker = noopLocker{}
 	}

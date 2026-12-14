@@ -12,7 +12,7 @@ import (
 )
 
 type countingObjectStore struct {
-	objectStore
+	ObjectStore
 	mu   sync.Mutex
 	gets map[string]int
 }
@@ -21,7 +21,7 @@ func (s *countingObjectStore) Get(ctx context.Context, key string) ([]byte, erro
 	s.mu.Lock()
 	s.gets[key]++
 	s.mu.Unlock()
-	return s.objectStore.Get(ctx, key)
+	return s.ObjectStore.Get(ctx, key)
 }
 
 func TestResealSkipsIndexCreation(t *testing.T) {
@@ -44,7 +44,7 @@ func TestZeroValueManifestCache(t *testing.T) {
 
 func TestSealedReplayCaches(t *testing.T) {
 	svc, in := replayFixture(t)
-	store := &countingObjectStore{objectStore: svc.objects, gets: map[string]int{}}
+	store := &countingObjectStore{ObjectStore: svc.objects, gets: map[string]int{}}
 	svc.objects = store
 	for i := 0; i < 3; i++ {
 		for _, tc := range []struct{ args, source string }{
@@ -86,7 +86,7 @@ func TestConcurrentSealedSets(t *testing.T) {
 		in.Mode = "replay"
 		invocations = append(invocations, in)
 	}
-	store := &countingObjectStore{objectStore: svc.objects, gets: map[string]int{}}
+	store := &countingObjectStore{ObjectStore: svc.objects, gets: map[string]int{}}
 	svc.objects = store
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -120,7 +120,7 @@ func TestConcurrentSealedSets(t *testing.T) {
 
 func TestManifestLRUEviction(t *testing.T) {
 	ctx := context.Background()
-	store := &countingObjectStore{objectStore: memoryObjects{}, gets: map[string]int{}}
+	store := &countingObjectStore{ObjectStore: memoryObjects{}, gets: map[string]int{}}
 	svc := NewServiceWithCacheSize(store, nil, nil, nil, 4)
 	for _, set := range []string{"a", "b", "c", "d", "e"} {
 		if err := svc.Seal(ctx, set); err != nil {

@@ -172,6 +172,21 @@ func TestInvokeAndVerify(t *testing.T) {
 	}
 }
 
+func TestDefaultAgentTimeout(t *testing.T) {
+	e := Engine{
+		Config: func(context.Context, string) (protocol.ConfigEnvelope, error) { return protocol.ConfigEnvelope{}, nil },
+		Agent: agentFunc(func(_ context.Context, req protocol.InvokeRequest) (protocol.InvokeResponse, error) {
+			if req.Budget.TimeoutSeconds != 300 {
+				t.Fatalf("timeout=%d", req.Budget.TimeoutSeconds)
+			}
+			return protocol.InvokeResponse{Status: "ok"}, nil
+		}),
+	}
+	if _, err := e.invokeAgent(context.Background(), execution{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestInvokeFailureIsMetered(t *testing.T) {
 	task := execution{Task: workflow.Task{ID: "t", Attempt: 3}, Case: protocol.EvalCase{Code: &protocol.CodeSpec{}}}
 	e := Engine{
@@ -181,7 +196,7 @@ func TestInvokeFailureIsMetered(t *testing.T) {
 			if req.Budget.TimeoutSeconds != 1 {
 				t.Fatalf("timeout=%d", req.Budget.TimeoutSeconds)
 			}
-			return protocol.InvokeResponse{Status: "budget_exceeded"}, nil
+			return protocol.InvokeResponse{Status: "budget_exceeded", ToolCalls: 2, ToolErrors: 1, Sources: map[string]int{"L1": 2}, Artifacts: protocol.InvokeArtifacts{GitDiff: "partial"}}, nil
 		}),
 		FetchUsage: func(_ context.Context, id string) (protocol.ExecutionUsage, error) {
 			if id != "t/3" {
@@ -192,7 +207,7 @@ func TestInvokeFailureIsMetered(t *testing.T) {
 	}
 	state, err := e.invokeAgent(context.Background(), task)
 	task.State, task.Step = state, 1
-	if err != nil || state.ExecutionError != "budget_exceeded" || state.AgentTokens != 30 || state.CostMicros != 25 || resolveStep(task) != stepEvaluate {
+	if err != nil || state.ExecutionError != "budget_exceeded" || state.AgentTokens != 30 || state.CostMicros != 25 || state.ToolCalls != 2 || state.ToolErrors != 1 || state.Sources["L1"] != 2 || state.Artifacts == nil || state.Artifacts.GitDiff != "partial" || resolveStep(task) != stepEvaluate {
 		t.Fatalf("failure=%+v err=%v", state, err)
 	}
 }
@@ -363,7 +378,7 @@ func TestJudgeTrajectoryAfterFailedRules(t *testing.T) {
 	if err := json.NewDecoder(strings.NewReader(request)).Decode(&req); err != nil {
 		t.Fatal(err)
 	}
-	if req.ModelID != "other-model" || len(req.Input.Messages) != 2 || !strings.Contains(req.Input.Messages[0].Content, "verbatim") || !strings.Contains(req.Input.Messages[0].Content, "evidence") {
+	if time.Until(req.Deadline) < time.Minute || req.ModelID != "other-model" || len(req.Input.Messages) != 2 || !strings.Contains(req.Input.Messages[0].Content, "verbatim") || !strings.Contains(req.Input.Messages[0].Content, "evidence") {
 		t.Fatalf("judge request: %+v", req)
 	}
 	var trajectory map[string]any

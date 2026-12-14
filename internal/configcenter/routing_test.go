@@ -110,7 +110,7 @@ func (s *routeSource) Get(ctx context.Context, key string, _ ...clientv3.OpOptio
 		}
 		raw, _ := json.Marshal(Route{Stable: version})
 		resp.Kvs = []*mvccpb.KeyValue{{ModRevision: 42, Value: raw}}
-	case VersionsPrefix + "v3":
+	case VersionsPrefix + "v3", VersionsPrefix + "stable":
 		resp.Kvs = []*mvccpb.KeyValue{{Value: s.config}}
 	}
 	return resp, nil
@@ -181,11 +181,21 @@ func TestRouterDegradedMode(t *testing.T) {
 	if err := reader.loadLocalSnapshot(); err != nil || reader.Current().Stable != "v3" {
 		t.Fatalf("persisted snapshot=%+v err=%v", reader.Current(), err)
 	}
+	source.watch <- clientv3.WatchResponse{Events: []*clientv3.Event{{Type: clientv3.EventTypeDelete, Kv: &mvccpb.KeyValue{ModRevision: 43}}}}
+	select {
+	case source.watch <- clientv3.WatchResponse{}:
+	case <-ctx.Done():
+		t.Fatal("route deletion did not resume watching")
+	}
+	check(0, "stable")
+	if router.Current().Revision != 43 {
+		t.Fatal(router.Current())
+	}
 	close(source.watch)
 	select {
 	case <-source.retrying:
 	case <-ctx.Done():
 		t.Fatal("watch loss did not trigger a reload")
 	}
-	check(1, "v3")
+	check(1, "stable")
 }

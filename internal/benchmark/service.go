@@ -28,7 +28,8 @@ type Service struct {
 	MinTriggerCount   int
 	Registry          *prometheus.Registry
 
-	triageMu sync.Mutex
+	triageMu    sync.Mutex
+	metricsOnce sync.Once
 }
 
 type invalidInput string
@@ -68,6 +69,24 @@ func post[In, Out any](fn func(context.Context, In) (Out, error)) http.HandlerFu
 		result, err := fn(r.Context(), req)
 		writeResult(w, result, err)
 	}
+}
+
+func listJSONObjects[T any](ctx context.Context, objects ObjectStore, prefix string, read func(context.Context, string) (T, error), keep func(T) bool) ([]T, error) {
+	keys, err := objects.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]T, 0, len(keys))
+	for _, key := range keys {
+		item, err := read(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if keep(item) {
+			rows = append(rows, item)
+		}
+	}
+	return rows, nil
 }
 
 func (s *Service) Handler() http.Handler {
@@ -116,14 +135,15 @@ func (s *Service) Handler() http.Handler {
 		item, err := s.DecideTriage(r.Context(), r.PathValue("id"), req.Status, req.Oracle)
 		writeResult(w, item, err)
 	})
-	reg := s.Registry
-	if reg == nil {
-		reg = prometheus.NewRegistry()
-	}
-	if s.OnlineEval != nil {
-		s.OnlineEval.RegisterMetrics(reg)
-	}
-	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	s.metricsOnce.Do(func() {
+		if s.Registry == nil {
+			s.Registry = prometheus.NewRegistry()
+		}
+		if s.OnlineEval != nil {
+			s.OnlineEval.RegisterMetrics(s.Registry)
+		}
+	})
+	mux.Handle("GET /metrics", promhttp.HandlerFor(s.Registry, promhttp.HandlerOpts{}))
 	return mux
 }
 

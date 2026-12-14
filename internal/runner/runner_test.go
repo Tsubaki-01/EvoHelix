@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,17 @@ func TestHTTPRunner(t *testing.T) {
 				t.Fatalf("invoke = %+v, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestHTTPRunnerRejectsOversize(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"status":"ok"}`+strings.Repeat(" ", 16<<20))
+	}))
+	defer srv.Close()
+	_, err := (HTTPRunner{Endpoint: srv.URL}).Invoke(context.Background(), protocol.InvokeRequest{})
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatal(err)
 	}
 }
 

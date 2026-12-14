@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -38,6 +39,27 @@ func Defaults() Options {
 		TrialsPerCase: 1, MaxOverfitGap: .15,
 		SemanticMinSamples: 20, SemanticScoreTolerance: .10, SemanticScoreFloor: .70}
 }
+
+func (o Options) withDefaults() Options {
+	d := Defaults()
+	if o.SemanticMinSamples <= 0 {
+		o.SemanticMinSamples = d.SemanticMinSamples
+	}
+	if o.SemanticScoreFloor <= 0 {
+		o.SemanticScoreFloor = d.SemanticScoreFloor
+	}
+	if o.SemanticScoreTolerance <= 0 {
+		o.SemanticScoreTolerance = d.SemanticScoreTolerance
+	}
+	if o.MaxOverfitGap <= 0 {
+		o.MaxOverfitGap = d.MaxOverfitGap
+	}
+	if o.TrialsPerCase <= 0 {
+		o.TrialsPerCase = d.TrialsPerCase
+	}
+	return o
+}
+
 func rate(n, d float64) float64 {
 	if d == 0 {
 		return 0
@@ -51,7 +73,7 @@ type Prom struct {
 }
 
 func (p Prom) query(ctx context.Context, q string, at time.Time) (map[string]float64, error) {
-	u := p.URL + "/api/v1/query?" + url.Values{"query": {q}, "time": {strconv.FormatInt(at.Unix(), 10)}}.Encode()
+	u := strings.TrimRight(p.URL, "/") + "/api/v1/query?" + url.Values{"query": {q}, "time": {strconv.FormatInt(at.Unix(), 10)}}.Encode()
 	var v struct {
 		Status, Error string
 		Data          struct {
@@ -73,7 +95,9 @@ func (p Prom) query(ctx context.Context, q string, at time.Time) (map[string]flo
 			continue
 		}
 		var raw string
-		json.Unmarshal(r.Value[1], &raw)
+		if err := json.Unmarshal(r.Value[1], &raw); err != nil {
+			return nil, fmt.Errorf("Prometheus sample: %w", err)
+		}
 		x, err := strconv.ParseFloat(raw, 64)
 		if err != nil {
 			return nil, err

@@ -131,7 +131,7 @@ func (r *Router) apply(ctx context.Context, route Route, modRev int64) error {
 	prev := r.Current()
 	r.snapshot.Store(&snap)
 	r.degraded.Store(0)
-	slog.Info("gateway.route.applied", "generation", route.Generation, "revision", modRev, "ratio", route.Ratio, "stable", route.Stable)
+	slog.Info("configcenter.route_applied", "generation", route.Generation, "revision", modRev, "ratio", route.Ratio, "stable", route.Stable)
 
 	if prev == nil || prev.Stable != route.Stable {
 		if err := r.persistStableSnapshot(route.Stable, stableCfg); err != nil {
@@ -191,7 +191,9 @@ func (r *Router) watchLoop(ctx context.Context, rev int64) {
 			}
 			for _, ev := range batch.Events {
 				var route Route
-				if err := json.Unmarshal(ev.Kv.Value, &route); err != nil {
+				if ev.Type == clientv3.EventTypeDelete {
+					route = Route{Stable: "stable"}
+				} else if err := json.Unmarshal(ev.Kv.Value, &route); err != nil {
 					slog.Warn("configcenter.decode_route", "error", err)
 					break watch
 				}

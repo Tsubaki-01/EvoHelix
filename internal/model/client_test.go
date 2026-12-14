@@ -2,13 +2,35 @@ package model
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+func TestModelPlainTextError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "  upstream unavailable  ", 503)
+	}))
+	defer srv.Close()
+	_, err := (Client{BaseURL: srv.URL}).Complete(context.Background(), Request{})
+	var failure *HTTPError
+	if !errors.As(err, &failure) || failure.Message != "upstream unavailable" {
+		t.Fatal(err)
+	}
+}
+
+func TestQuotaOverrideOrder(t *testing.T) {
+	t.Setenv("TEST_RPM", "bad")
+	t.Setenv("TEST_TPM", "bad")
+	if err := applyQuotaOverrides(&Spec{}, "TEST_"); err == nil || !strings.Contains(err.Error(), "TEST_RPM") {
+		t.Fatal(err)
+	}
+}
 
 func TestClientDefaultHTTPReusesConnection(t *testing.T) {
 	var connections atomic.Int32

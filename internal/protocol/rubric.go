@@ -283,11 +283,17 @@ func CheckWriteIntents(assertions []WriteIntentAssertion, writes []WriteIntent) 
 	return all, checks
 }
 
+type ResultCountMismatch struct{ Got, Cases, Trials int }
+
+func (e *ResultCountMismatch) Error() string {
+	return fmt.Sprintf("got %d results, expected %d cases x %d trials", e.Got, e.Cases, e.Trials)
+}
+
 // SummarizeResults requires a complete set of distinct trials for each expected case.
 func SummarizeResults(rows []EvalResult, expectedCaseIDs []string, trialsPerCase int) (RunStats, error) {
 	k := max(1, trialsPerCase)
 	if len(rows) != len(expectedCaseIDs)*k {
-		return RunStats{}, fmt.Errorf("got %d results, expected %d cases x %d trials", len(rows), len(expectedCaseIDs), k)
+		return RunStats{}, &ResultCountMismatch{Got: len(rows), Cases: len(expectedCaseIDs), Trials: k}
 	}
 	seen := make(map[string][]bool, len(expectedCaseIDs))
 	for _, id := range expectedCaseIDs {

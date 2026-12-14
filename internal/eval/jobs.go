@@ -18,6 +18,10 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
+type invalidInput string
+
+func (e invalidInput) Error() string { return string(e) }
+
 // Jobs manages immutable datasets, versioned configs, and evaluation job submission.
 type Jobs struct {
 	Store   workflow.Store
@@ -49,12 +53,12 @@ func SummarizeDataset(version string, d protocol.Dataset) protocol.DatasetSummar
 
 func ValidateDataset(d protocol.Dataset) error {
 	if err := protocol.ValidateDataset(d, false); err != nil {
-		return err
+		return invalidInput(err.Error())
 	}
 	for _, c := range d.Cases {
 		if len(c.Oracle.Schema) > 0 {
 			if _, err := jsonschema.CompileString("oracle.json", string(c.Oracle.Schema)); err != nil {
-				return fmt.Errorf("case %s: invalid schema: %w", c.ID, err)
+				return invalidInput(fmt.Sprintf("case %s: invalid schema: %v", c.ID, err))
 			}
 		}
 	}
@@ -72,7 +76,7 @@ func (j Jobs) dataset(ctx context.Context, version string, sealed bool) (protoco
 	}
 	key, err := keyFor(version)
 	if err != nil {
-		return protocol.Dataset{}, err
+		return protocol.Dataset{}, invalidInput(err.Error())
 	}
 	raw, err := j.Objects.Get(ctx, key)
 	if err != nil {
@@ -100,7 +104,7 @@ func (j Jobs) SubmitWithOptions(ctx context.Context, datasetVersion, configVersi
 
 func (j Jobs) submit(ctx context.Context, datasetVersion string, opts SubmitOptions, configs ...string) ([]string, error) {
 	if opts.TrialsPerCase < 0 {
-		return nil, errors.New("trials_per_case must be positive")
+		return nil, invalidInput("trials_per_case must be positive")
 	}
 	if opts.TrialsPerCase == 0 {
 		opts.TrialsPerCase = 1
@@ -110,11 +114,11 @@ func (j Jobs) submit(ctx context.Context, datasetVersion string, opts SubmitOpti
 		opts.Mode = protocol.EvalModeFull
 	case protocol.EvalModeFull, protocol.EvalModePrefixFork:
 	default:
-		return nil, fmt.Errorf("invalid mode %q", opts.Mode)
+		return nil, invalidInput(fmt.Sprintf("invalid mode %q", opts.Mode))
 	}
 	p := opts.EarlyAbort
 	if p.MinCompleted < 0 || p.MinPassRate < 0 || p.MinPassRate > 1 || p.MaxSafetyVetos < 0 {
-		return nil, errors.New("early_abort requires nonnegative counts and a min_pass_rate in [0, 1]")
+		return nil, invalidInput("early_abort requires nonnegative counts and a min_pass_rate in [0, 1]")
 	}
 	d, err := j.dataset(ctx, datasetVersion, opts.IsSealed)
 	if err != nil {
@@ -310,131 +314,153 @@ func (j Jobs) compare(ctx context.Context, a, b string) (protocol.RunComparison,
 }
 
 func writeResult(w http.ResponseWriter, body any, err error) {
-	if err != nil {
-		code := http.StatusBadRequest
-		if errors.Is(err, errSealedJob) {
-			code = http.StatusForbidden
-		} else if errors.Is(err, platform.ErrBodyTooLarge) {
-			code = http.StatusRequestEntityTooLarge
-		} else if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, storage.ErrNotFound) {
-			code = http.StatusNotFound
-		} else if errors.Is(err, storage.ErrExists) {
-			code = http.StatusConflict
-		}
-		platform.WriteError(w, code, err.Error())
+	if err == nil {
+		platform.WriteJSON(w, http.StatusOK, body)
 		return
 	}
-	platform.WriteJSON(w, http.StatusOK, body)
+	var invalid invalidInput
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, platform.ErrBodyTooLarge):
+		status = http.StatusRequestEntityTooLarge
+	case errors.As(err, &invalid), errors.Is(err, configcenter.ErrInvalidConfig):
+		status = http.StatusBadRequest
+	case errors.Is(err, errSealedJob):
+		status = http.StatusForbidden
+	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, storage.ErrNotFound), errors.Is(err, configcenter.ErrConfigNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, storage.ErrExists), errors.Is(err, configcenter.ErrConfigConflict):
+		status = http.StatusConflict
+	}
+	platform.WriteError(w, status, err.Error())
 }
 
 func (j Jobs) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("PUT /datasets/{version}", func(w http.ResponseWriter, r *http.Request) {
-		key, err := DatasetKey(r.PathValue("version"))
-		if err != nil {
-			writeResult(w, nil, err)
-			return
-		}
-		var d protocol.Dataset
-		err = platform.DecodeJSONLimit(r, &d, platform.LargeMaxBodyBytes)
-		if err == nil {
-			err = ValidateDataset(d)
-		}
-		if err == nil {
-			raw, mErr := json.Marshal(d)
-			if mErr != nil {
-				err = mErr
-			} else {
-				err = j.Objects.Create(r.Context(), key, raw)
-			}
-		}
-		writeResult(w, d, err)
-	})
-	mux.HandleFunc("GET /datasets/{version}", func(w http.ResponseWriter, r *http.Request) {
-		d, err := j.Dataset(r.Context(), r.PathValue("version"))
-		writeResult(w, d, err)
-	})
-	mux.HandleFunc("GET /datasets/{version}/summary", func(w http.ResponseWriter, r *http.Request) {
-		version := r.PathValue("version")
-		d, err := j.Dataset(r.Context(), version)
-		writeResult(w, SummarizeDataset(version, d), err)
-	})
-	mux.HandleFunc("GET /configs/{version}", func(w http.ResponseWriter, r *http.Request) {
-		cfg, err := configcenter.Get(r.Context(), j.Etcd, r.PathValue("version"))
-		writeResult(w, cfg, err)
-	})
-	mux.HandleFunc("PUT /configs/{version}", func(w http.ResponseWriter, r *http.Request) {
-		var cfg protocol.ConfigEnvelope
-		err := platform.DecodeJSON(r, &cfg)
-		if err == nil {
-			err = configcenter.Put(r.Context(), j.Etcd, r.PathValue("version"), cfg)
-		}
-		writeResult(w, cfg, err)
-	})
-	mux.HandleFunc("POST /jobs", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			SubmitOptions
-			Dataset string `json:"dataset_version"`
-			Config  string `json:"config_version"`
-		}
-		if err := platform.DecodeJSON(r, &req); err != nil {
-			writeResult(w, nil, err)
-			return
-		}
-		id, err := j.SubmitWithOptions(r.Context(), req.Dataset, req.Config, req.SubmitOptions)
-		writeResult(w, map[string]string{"job_id": id}, err)
-	})
-	mux.HandleFunc("GET /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if _, err := j.visibleTrials(r.Context(), r.PathValue("id")); err != nil {
-			writeResult(w, nil, err)
-			return
-		}
-		var data json.RawMessage
-		err := j.Store.DB.QueryRow(r.Context(), `
-			SELECT to_jsonb(j) || jsonb_build_object(
-				'results', coalesce((
-					SELECT jsonb_agg(
-						to_jsonb(r) || jsonb_strip_nulls(jsonb_build_object('code_result', t.step_context_json->'code_result'))
-						ORDER BY r.case_id, r.trial_idx
-					)
-					FROM eval_results r
-					JOIN eval_tasks t USING (job_id, case_id, trial_idx)
-					WHERE r.job_id = j.job_id
-				), '[]'::jsonb),
-				'progress', coalesce((
-					SELECT jsonb_object_agg(status, n)
-					FROM (SELECT status, count(*) AS n FROM eval_tasks WHERE job_id = j.job_id GROUP BY status) counts
-				), '{}'::jsonb)
-			)
-			FROM eval_jobs j
-			WHERE j.job_id = $1`, r.PathValue("id")).Scan(&data)
-		writeResult(w, data, err)
-	})
+	mux.HandleFunc("PUT /datasets/{version}", j.putDataset)
+	mux.HandleFunc("GET /datasets/{version}", j.getDataset)
+	mux.HandleFunc("GET /datasets/{version}/summary", j.datasetSummary)
+	mux.HandleFunc("GET /configs/{version}", j.getConfig)
+	mux.HandleFunc("PUT /configs/{version}", j.putConfig)
+	mux.HandleFunc("POST /jobs", j.submitJob)
+	mux.HandleFunc("GET /jobs/{id}", j.getJob)
+	mux.HandleFunc("POST /jobs/ab-compare", j.submitAB)
+	mux.HandleFunc("GET /jobs/compare", j.compareJobs)
 	root := http.NewServeMux()
 	root.Handle("/", mux)
 	root.Handle("/v2/", http.StripPrefix("/v2", mux))
-	root.HandleFunc("POST /v2/jobs/ab-compare", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			SubmitOptions
-			Dataset   string `json:"dataset_version"`
-			Baseline  string `json:"baseline_config"`
-			Candidate string `json:"candidate_config"`
-		}
-		if err := platform.DecodeJSON(r, &req); err != nil {
-			writeResult(w, nil, err)
-			return
-		}
-		ids, err := j.submit(r.Context(), req.Dataset, req.SubmitOptions, req.Baseline, req.Candidate)
-		if err != nil {
-			writeResult(w, nil, err)
-			return
-		}
-		writeResult(w, map[string]string{"baseline_job_id": ids[0], "candidate_job_id": ids[1]}, nil)
-	})
-	root.HandleFunc("GET /v2/jobs/compare", func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
-		result, err := j.compare(r.Context(), query.Get("a"), query.Get("b"))
-		writeResult(w, result, err)
-	})
 	return root
+}
+
+func (j Jobs) putDataset(w http.ResponseWriter, r *http.Request) {
+	key, err := DatasetKey(r.PathValue("version"))
+	if err != nil {
+		writeResult(w, nil, invalidInput(err.Error()))
+		return
+	}
+	var d protocol.Dataset
+	if err := platform.DecodeJSONLimit(r, &d, platform.LargeMaxBodyBytes); err != nil {
+		platform.WriteDecodeError(w, err, err.Error())
+		return
+	}
+	if err := ValidateDataset(d); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	raw, err := json.Marshal(d)
+	if err == nil {
+		err = j.Objects.Create(r.Context(), key, raw)
+	}
+	writeResult(w, d, err)
+}
+
+func (j Jobs) getDataset(w http.ResponseWriter, r *http.Request) {
+	d, err := j.Dataset(r.Context(), r.PathValue("version"))
+	writeResult(w, d, err)
+}
+
+func (j Jobs) datasetSummary(w http.ResponseWriter, r *http.Request) {
+	version := r.PathValue("version")
+	d, err := j.Dataset(r.Context(), version)
+	writeResult(w, SummarizeDataset(version, d), err)
+}
+
+func (j Jobs) getConfig(w http.ResponseWriter, r *http.Request) {
+	cfg, err := configcenter.Get(r.Context(), j.Etcd, r.PathValue("version"))
+	writeResult(w, cfg, err)
+}
+
+func (j Jobs) putConfig(w http.ResponseWriter, r *http.Request) {
+	var cfg protocol.ConfigEnvelope
+	if err := platform.DecodeJSON(r, &cfg); err != nil {
+		platform.WriteDecodeError(w, err, err.Error())
+		return
+	}
+	writeResult(w, cfg, configcenter.Put(r.Context(), j.Etcd, r.PathValue("version"), cfg))
+}
+
+func (j Jobs) submitJob(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SubmitOptions
+		Dataset string `json:"dataset_version"`
+		Config  string `json:"config_version"`
+	}
+	if err := platform.DecodeJSON(r, &req); err != nil {
+		platform.WriteDecodeError(w, err, err.Error())
+		return
+	}
+	id, err := j.SubmitWithOptions(r.Context(), req.Dataset, req.Config, req.SubmitOptions)
+	writeResult(w, map[string]string{"job_id": id}, err)
+}
+
+func (j Jobs) getJob(w http.ResponseWriter, r *http.Request) {
+	if _, err := j.visibleTrials(r.Context(), r.PathValue("id")); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	var data json.RawMessage
+	err := j.Store.DB.QueryRow(r.Context(), `
+		SELECT to_jsonb(j) || jsonb_build_object(
+			'results', coalesce((
+				SELECT jsonb_agg(
+					to_jsonb(r) || jsonb_strip_nulls(jsonb_build_object('code_result', t.step_context_json->'code_result'))
+					ORDER BY r.case_id, r.trial_idx
+				)
+				FROM eval_results r
+				JOIN eval_tasks t USING (job_id, case_id, trial_idx)
+				WHERE r.job_id = j.job_id
+			), '[]'::jsonb),
+			'progress', coalesce((
+				SELECT jsonb_object_agg(status, n)
+				FROM (SELECT status, count(*) AS n FROM eval_tasks WHERE job_id = j.job_id GROUP BY status) counts
+			), '{}'::jsonb)
+		)
+		FROM eval_jobs j
+		WHERE j.job_id = $1`, r.PathValue("id")).Scan(&data)
+	writeResult(w, data, err)
+}
+
+func (j Jobs) submitAB(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SubmitOptions
+		Dataset   string `json:"dataset_version"`
+		Baseline  string `json:"baseline_config"`
+		Candidate string `json:"candidate_config"`
+	}
+	if err := platform.DecodeJSON(r, &req); err != nil {
+		platform.WriteDecodeError(w, err, err.Error())
+		return
+	}
+	ids, err := j.submit(r.Context(), req.Dataset, req.SubmitOptions, req.Baseline, req.Candidate)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeResult(w, map[string]string{"baseline_job_id": ids[0], "candidate_job_id": ids[1]}, nil)
+}
+
+func (j Jobs) compareJobs(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	result, err := j.compare(r.Context(), query.Get("a"), query.Get("b"))
+	writeResult(w, result, err)
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,11 +43,25 @@ func MaskPII(s string) string {
 }
 
 func normalizedIdentity(input string) string {
-	return strings.ToLower(strings.Join(strings.Fields(MaskPII(input)), " "))
+	return strings.ToLower(strings.Join(strings.Fields(input), " "))
 }
 
 func IsTrainingSplit(input string) bool {
-	return crc32.ChecksumIEEE([]byte(normalizedIdentity(input)))%5 == 0
+	return trainingIdentity(normalizedIdentity(MaskPII(input)))
+}
+
+func trainingIdentity(identity string) bool {
+	return crc32.ChecksumIEEE([]byte(identity))%5 == 0
+}
+
+func maskOracle(o protocol.Oracle) protocol.Oracle {
+	o.Expected = MaskPII(o.Expected)
+	o.Rubric = MaskPII(o.Rubric)
+	o.RubricItems = slices.Clone(o.RubricItems)
+	for i := range o.RubricItems {
+		o.RubricItems[i].Description = MaskPII(o.RubricItems[i].Description)
+	}
+	return o
 }
 
 type Badcase struct {
@@ -175,6 +190,22 @@ FORMAT JSONEachRow`, windowSeconds, slowThresholdMS)
 	return bad, nil
 }
 
+func addCluster(report *protocol.MineReport, clusters map[[3]string]int, b Badcase) {
+	key := [3]string{b.ErrorType, b.ToolName, b.SignalType}
+	idx, ok := clusters[key]
+	if !ok {
+		idx = len(report.Clusters)
+		clusters[key] = idx
+		report.Clusters = append(report.Clusters, protocol.FailureCluster{
+			ErrorType: b.ErrorType, ToolName: b.ToolName, SignalType: b.SignalType,
+			RepresentativeInput: b.Input,
+		})
+	}
+	cluster := &report.Clusters[idx]
+	cluster.Count++
+	cluster.SampleTraces = sample(cluster.SampleTraces, b.TraceID)
+}
+
 func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.MineReport, error) {
 	report := protocol.MineReport{WindowSeconds: cmp.Or(req.WindowSeconds, 3600)}
 	rows, err := ScanBadcases(ctx, s.ClickHouse, report.WindowSeconds, s.SlowThresholdMS)
@@ -184,30 +215,25 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 	report.TotalScanned = len(rows)
 	clusters := map[[3]string]int{}
 	seen := map[string]bool{}
+	inputs := map[string]string{}
 	dataset := protocol.Dataset{JudgeVersion: req.JudgeVersion}
 	for _, b := range rows {
 		if b.InputRef != "" {
-			raw, err := s.Objects.Get(ctx, b.InputRef)
-			if err != nil {
-				return report, err
+			input, ok := inputs[b.InputRef]
+			if !ok {
+				raw, err := s.Objects.Get(ctx, b.InputRef)
+				if err != nil {
+					return report, err
+				}
+				input = MaskPII(string(raw))
+				inputs[b.InputRef] = input
 			}
-			b.Input = string(raw)
+			b.Input = input
+		} else {
+			b.Input = MaskPII(b.Input)
 		}
-		b.Input = MaskPII(b.Input)
 		b.CorrectionText = MaskPII(b.CorrectionText)
-		key := [3]string{b.ErrorType, b.ToolName, b.SignalType}
-		idx, ok := clusters[key]
-		if !ok {
-			idx = len(report.Clusters)
-			clusters[key] = idx
-			report.Clusters = append(report.Clusters, protocol.FailureCluster{
-				ErrorType: b.ErrorType, ToolName: b.ToolName, SignalType: b.SignalType,
-				RepresentativeInput: b.Input,
-			})
-		}
-		cluster := &report.Clusters[idx]
-		cluster.Count++
-		cluster.SampleTraces = sample(cluster.SampleTraces, b.TraceID)
+		addCluster(&report, clusters, b)
 
 		ann := req.Annotations[b.TraceID]
 		if !ann.Oracle.HasScoringRule() || b.Input == "" {
@@ -225,16 +251,14 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 			continue
 		}
 		seen[identity] = true
-		if IsTrainingSplit(b.Input) {
+		if trainingIdentity(identity) {
 			report.TrainingSplit = append(report.TrainingSplit, b.TraceID)
 			continue
 		}
 		report.EvalSplit = append(report.EvalSplit, b.TraceID)
-		ann.Oracle.Expected = MaskPII(ann.Oracle.Expected)
-		ann.Oracle.Rubric = MaskPII(ann.Oracle.Rubric)
 		dataset.Cases = append(dataset.Cases, protocol.EvalCase{
 			ID: cmp.Or(ann.CaseID, b.TraceID), SourceTraceID: b.TraceID, Input: b.Input,
-			RecordingSetID: b.RecordingSetID, Tools: ann.Tools, Oracle: ann.Oracle,
+			RecordingSetID: b.RecordingSetID, Tools: ann.Tools, Oracle: maskOracle(ann.Oracle),
 		})
 	}
 	if req.DatasetVersion != "" && len(dataset.Cases) > 0 {
@@ -243,21 +267,27 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 		}
 		report.DatasetVersion = req.DatasetVersion
 	}
-	if s.Optimizer != nil && (req.TriggerOptimizer || (s.MinTriggerCount > 0 && report.TotalScanned >= s.MinTriggerCount)) {
-		reason := "badcase_threshold"
-		if req.TriggerOptimizer {
-			reason = "manual"
-		}
-		report.TriggerID = uuid.NewString()
-		result, err := s.Optimizer.Trigger(ctx, protocol.OptimizeTriggerRequest{
-			TriggerID: report.TriggerID, Reason: reason, ParentVersion: req.ParentVersion,
-			VisibleDatasetVersion: report.DatasetVersion, SealedDatasetRef: req.SealedDatasetRef,
-			ClusterSummary: report.Clusters, PlatformEndpoints: s.PlatformEndpoints, TriggeredAt: time.Now().UTC(),
-		})
-		if err != nil {
-			return report, err
-		}
-		report.Triggered = result.Accepted
+	err = s.maybeTriggerOptimizer(ctx, req, &report)
+	return report, err
+}
+
+func (s *Service) maybeTriggerOptimizer(ctx context.Context, req protocol.MineRequest, report *protocol.MineReport) error {
+	if s.Optimizer == nil || (!req.TriggerOptimizer && (s.MinTriggerCount <= 0 || report.TotalScanned < s.MinTriggerCount)) {
+		return nil
 	}
-	return report, nil
+	reason := "badcase_threshold"
+	if req.TriggerOptimizer {
+		reason = "manual"
+	}
+	report.TriggerID = uuid.NewString()
+	result, err := s.Optimizer.Trigger(ctx, protocol.OptimizeTriggerRequest{
+		TriggerID: report.TriggerID, Reason: reason, ParentVersion: req.ParentVersion,
+		VisibleDatasetVersion: report.DatasetVersion, SealedDatasetRef: req.SealedDatasetRef,
+		ClusterSummary: report.Clusters, PlatformEndpoints: s.PlatformEndpoints, TriggeredAt: time.Now().UTC(),
+	})
+	if err != nil {
+		return err
+	}
+	report.Triggered = result.Accepted
+	return nil
 }

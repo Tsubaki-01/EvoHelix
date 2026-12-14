@@ -18,35 +18,15 @@ func (c Controller) shouldTripFast(ctx context.Context, rel Release, participant
 	return c.store().hasConsecutiveFatalBuckets(ctx, rel.ID, rel.Ratio, now.Unix()-fastWindowSeconds, participants)
 }
 
-func minSemanticSamples(opts Options) int {
-	if opts.SemanticMinSamples <= 0 {
-		return Defaults().SemanticMinSamples
-	}
-	return opts.SemanticMinSamples
-}
-
-func semanticFloor(opts Options) float64 {
-	if opts.SemanticScoreFloor <= 0 {
-		return Defaults().SemanticScoreFloor
-	}
-	return opts.SemanticScoreFloor
-}
-
-func semanticTolerance(opts Options) float64 {
-	if opts.SemanticScoreTolerance <= 0 {
-		return Defaults().SemanticScoreTolerance
-	}
-	return opts.SemanticScoreTolerance
-}
-
 func semanticRegression(obs Observation, opts Options) bool {
 	ctrl, cand := obs.Control, obs.Candidate
-	minSamples := float64(minSemanticSamples(opts))
+	opts = opts.withDefaults()
+	minSamples := float64(opts.SemanticMinSamples)
 	if cand.SemanticSamples < minSamples {
 		return false
 	}
 	avg := cand.SemanticAvg()
-	return avg < semanticFloor(opts) || (ctrl.SemanticSamples >= minSamples && avg < ctrl.SemanticAvg()-semanticTolerance(opts))
+	return avg < opts.SemanticScoreFloor || (ctrl.SemanticSamples >= minSamples && avg < ctrl.SemanticAvg()-opts.SemanticScoreTolerance)
 }
 
 // isSlowRegression checks error rates, latency and semantic quality over the slow window.
@@ -78,5 +58,6 @@ func isStageHealthy(obs Observation, opts Options) bool {
 	}
 	errOK := rate(cand.Errors, cand.Completed) <= rate(ctrl.Errors, ctrl.Completed)+opts.ErrorTolerance
 	p99OK := cand.P99 <= ctrl.P99*(1+opts.LatencyTolerance)
-	return errOK && p99OK && !semanticRegression(obs, opts)
+	toolsOK := ctrl.Calls == 0 || cand.Calls == 0 || rate(cand.ToolErrors, cand.Calls) <= rate(ctrl.ToolErrors, ctrl.Calls)+opts.ErrorTolerance
+	return errOK && p99OK && toolsOK && !semanticRegression(obs, opts)
 }

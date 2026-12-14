@@ -17,14 +17,18 @@ import (
 
 	"github.com/Tsubaki-01/EvoHelix/internal/benchmark"
 	"github.com/Tsubaki-01/EvoHelix/internal/eval"
+	"github.com/Tsubaki-01/EvoHelix/internal/gateway"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/proxy"
 	"github.com/Tsubaki-01/EvoHelix/internal/release"
 	"github.com/Tsubaki-01/EvoHelix/internal/runner"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
+	"github.com/Tsubaki-01/EvoHelix/test/fakes/demotools"
 	"github.com/Tsubaki-01/EvoHelix/test/fakes/mockagent"
+	"github.com/Tsubaki-01/EvoHelix/test/fakes/mockllm"
 	"github.com/Tsubaki-01/EvoHelix/test/fakes/mockoptimizer"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -298,6 +302,51 @@ func runTrial(t *testing.T, engine *eval.Engine, bucket *objects, c protocol.Eva
 		}
 	}
 	return result
+}
+
+func TestOnlineRecordAndOfflineReplay(t *testing.T) {
+	tools := httptest.NewServer(demotools.Handler())
+	defer tools.Close()
+	llm := httptest.NewServer(mockllm.New(map[string]model.Limits{"gpt4o": {RPM: 60, TPM: 6000}}).Handler())
+	defer llm.Close()
+	bucket := &objects{}
+	service := proxy.NewService(bucket, nil, nil, nil)
+	replay := httptest.NewServer(platform.Handler(proxy.HTTPHandler(service, tools.URL, nil)))
+	defer replay.Close()
+	a := mockagent.Agent{Model: model.Client{BaseURL: llm.URL + "/v1"}, ProxyBase: replay.URL}
+	agent := httptest.NewServer(platform.Handler(a.Handler()))
+	defer agent.Close()
+	g := &gateway.Gateway{UpstreamURL: agent.URL + "/v1/agent"}
+	const trace = "1234567890abcdef1234567890abcdef"
+	req := httptest.NewRequest("POST", "/v1/agent", strings.NewReader(`{"session_id":"s","input":"hello","tools":[{"name":"read","args":{"id":"42"}}]}`))
+	req.Header.Set("Traceparent", "00-"+trace+"-0123456789abcdef-01")
+	req.Header.Set("X-Replay-Mode", "record")
+	req.Header.Set("X-Recording-Set", "s")
+	req.Header.Set("X-Case-ID", "c")
+	w := httptest.NewRecorder()
+	platform.Handler(g.Handler()).ServeHTTP(w, req)
+	if w.Code != 200 || w.Header().Get("X-Trace-ID") != trace {
+		t.Fatalf("online: %d %s", w.Code, w.Body)
+	}
+	ctx := context.Background()
+	if err := service.Seal(ctx, "s"); err != nil {
+		t.Fatal(err)
+	}
+	keys, _ := bucket.List(ctx, "recording-indexes/")
+	if len(keys) != 1 {
+		t.Fatal(keys)
+	}
+	raw, _ := bucket.Get(ctx, keys[0])
+	if !bytes.Contains(raw, []byte(trace)) {
+		t.Fatalf("missing source trace: %s", raw)
+	}
+	out, err := (runner.HTTPRunner{Endpoint: agent.URL}).Invoke(ctx, protocol.InvokeRequest{
+		Input: "hello", Tools: []protocol.ToolCall{{Name: "read", Args: json.RawMessage(`{"id":"42"}`)}},
+		InjectHeaders: map[string]string{"X-Replay-Mode": "replay", "X-Recording-Set": "s", "X-Case-ID": "c"},
+	})
+	if err != nil || out.Sources["L1"] != 1 || out.Output != "hello" {
+		t.Fatalf("offline: %+v %v", out, err)
+	}
 }
 
 func TestDoubleSPI(t *testing.T) {

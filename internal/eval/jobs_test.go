@@ -219,6 +219,27 @@ func TestExpandTrials(t *testing.T) {
 	}
 }
 
+func TestJobHTTPStatus(t *testing.T) {
+	store := evalStore(t, func(_ string, b *pgproto3.Backend) {
+		b.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: "database unavailable"})
+	})
+	h := (Jobs{Store: store}).Handler()
+	for _, tc := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{"GET", "/jobs/broken", "", 500}, {"POST", "/jobs/ab-compare", "{", 400},
+		{"POST", "/v2/jobs/ab-compare", "{", 400}, {"PUT", "/configs/test", "{}", 400},
+		{"POST", "/jobs", strings.Repeat(" ", (4<<20)+1), 413},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+		if w.Code != tc.want {
+			t.Errorf("%s: %d want %d", tc.path, w.Code, tc.want)
+		}
+	}
+}
+
 func TestJobReadsAndCompare(t *testing.T) {
 	store := evalStore(t, func(q string, b *pgproto3.Backend) {
 		switch {
@@ -259,7 +280,7 @@ func TestJobReadsAndCompare(t *testing.T) {
 			t.Errorf("%s: %d %s", path, w.Code, w.Body)
 		}
 	}
-	for _, path := range []string{"/jobs/base", "/v2/jobs/base", "/v2/jobs/compare?a=base&b=cand"} {
+	for _, path := range []string{"/jobs/base", "/v2/jobs/base", "/jobs/compare?a=base&b=cand", "/v2/jobs/compare?a=base&b=cand"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 200 || !strings.Contains(w.Body.String(), "base") {

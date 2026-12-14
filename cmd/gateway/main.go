@@ -41,6 +41,9 @@ func run() error {
 	}
 
 	mode := platform.Env("COLLECTOR_MODE", "optimized")
+	if mode != "off" && mode != "on" && mode != "optimized" {
+		return fmt.Errorf("invalid COLLECTOR_MODE %q (expected optimized, on or off)", mode)
+	}
 	if mode != "off" {
 		sink, err := collector.OpenKafkaSink(platform.KafkaBrokers())
 		if err != nil {

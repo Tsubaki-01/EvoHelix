@@ -1,10 +1,12 @@
 package benchmark
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,20 +41,15 @@ func (s *Service) readTriage(ctx context.Context, key string) (protocol.TriageIt
 }
 
 func (s *Service) ListTriage(ctx context.Context, statusFilter string) ([]protocol.TriageItem, error) {
-	keys, err := s.Objects.List(ctx, triagePrefix)
+	items, err := listJSONObjects(ctx, s.Objects, triagePrefix, s.readTriage, func(item protocol.TriageItem) bool {
+		return statusFilter == "" || item.Status == statusFilter
+	})
 	if err != nil {
 		return nil, err
 	}
-	items := make([]protocol.TriageItem, 0, len(keys))
-	for _, key := range keys {
-		item, err := s.readTriage(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		if statusFilter == "" || statusFilter == item.Status {
-			items = append(items, item)
-		}
-	}
+	slices.SortFunc(items, func(a, b protocol.TriageItem) int {
+		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(a.ID, b.ID))
+	})
 	return items, nil
 }
 
@@ -120,6 +117,13 @@ func (s *Service) UpsertTriage(ctx context.Context, item protocol.TriageItem) (p
 func (s *Service) DecideTriage(ctx context.Context, id, status string, oracle *protocol.Oracle) (protocol.TriageItem, error) {
 	if status != "approved" && status != "rejected" {
 		return protocol.TriageItem{}, invalidInput("status must be approved or rejected")
+	}
+	if oracle != nil {
+		if err := protocol.ValidateRubric(oracle.RubricItems); err != nil {
+			return protocol.TriageItem{}, invalidInput(err.Error())
+		}
+		masked := maskOracle(*oracle)
+		oracle = &masked
 	}
 	key, err := triageKey(id)
 	if err != nil {

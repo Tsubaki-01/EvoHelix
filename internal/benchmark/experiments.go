@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -72,19 +73,11 @@ func (s *Service) readExperiment(ctx context.Context, key string) (protocol.Expe
 }
 
 func (s *Service) ListExperiments(ctx context.Context, datasetVersion string) ([]protocol.ExperimentRecord, error) {
-	keys, err := s.Objects.List(ctx, experimentPrefix)
+	records, err := listJSONObjects(ctx, s.Objects, experimentPrefix, s.readExperiment, func(rec protocol.ExperimentRecord) bool {
+		return datasetVersion == "" || rec.DatasetVersion == datasetVersion
+	})
 	if err != nil {
 		return nil, err
-	}
-	records := make([]protocol.ExperimentRecord, 0, len(keys))
-	for _, key := range keys {
-		rec, err := s.readExperiment(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		if datasetVersion == "" || rec.DatasetVersion == datasetVersion {
-			records = append(records, rec)
-		}
 	}
 	slices.SortFunc(records, func(a, b protocol.ExperimentRecord) int {
 		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(a.ExperimentID, b.ExperimentID))
@@ -97,5 +90,16 @@ func (s *Service) ParetoExperiments(ctx context.Context, datasetVersion string) 
 	if err != nil {
 		return nil, err
 	}
-	return protocol.ParetoFrontier(records), nil
+	if datasetVersion != "" {
+		return protocol.ParetoFrontier(records), nil
+	}
+	groups := make(map[string][]protocol.ExperimentRecord)
+	for _, rec := range records {
+		groups[rec.DatasetVersion] = append(groups[rec.DatasetVersion], rec)
+	}
+	frontier := records[:0]
+	for _, version := range slices.Sorted(maps.Keys(groups)) {
+		frontier = append(frontier, protocol.ParetoFrontier(groups[version])...)
+	}
+	return frontier, nil
 }

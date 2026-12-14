@@ -13,13 +13,19 @@ import (
 
 const VersionsPrefix = "/evohelix/config/versions/"
 
+var (
+	ErrConfigNotFound = errors.New("unknown configuration")
+	ErrInvalidConfig  = errors.New("version and valid JSON payload required")
+	ErrConfigConflict = errors.New("version already exists with different configuration")
+)
+
 func Get(ctx context.Context, c *clientv3.Client, version string) (protocol.ConfigEnvelope, error) {
 	res, err := c.Get(ctx, VersionsPrefix+version)
 	if err != nil {
 		return protocol.ConfigEnvelope{}, err
 	}
 	if len(res.Kvs) == 0 {
-		return protocol.ConfigEnvelope{}, fmt.Errorf("unknown configuration %q", version)
+		return protocol.ConfigEnvelope{}, fmt.Errorf("%w %q", ErrConfigNotFound, version)
 	}
 	var cfg protocol.ConfigEnvelope
 	return cfg, json.Unmarshal(res.Kvs[0].Value, &cfg)
@@ -41,7 +47,7 @@ func EnsureDefault(ctx context.Context, c *clientv3.Client, version string, cfg 
 
 func Put(ctx context.Context, c *clientv3.Client, version string, cfg protocol.ConfigEnvelope) error {
 	if version == "" || len(cfg.Payload) == 0 || !json.Valid(cfg.Payload) {
-		return errors.New("version and valid JSON payload required")
+		return ErrInvalidConfig
 	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
@@ -57,7 +63,7 @@ func Put(ctx context.Context, c *clientv3.Client, version string, cfg protocol.C
 		return err
 	}
 	if !res.Succeeded && string(res.Responses[0].GetResponseRange().Kvs[0].Value) != string(raw) {
-		return errors.New("version already exists with different configuration")
+		return ErrConfigConflict
 	}
 	return nil
 }

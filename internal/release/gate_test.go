@@ -114,6 +114,15 @@ func TestEvaluateSealedGate(t *testing.T) {
 	}
 }
 
+func TestGateFailureOrder(t *testing.T) {
+	base := []protocol.EvalResult{{CaseID: "a", Passed: true, TokenUsage: 10, LatencyMS: 1}}
+	cand := []protocol.EvalResult{{CaseID: "a", TokenUsage: 50, LatencyMS: 10}}
+	gate := EvaluateGate("pass_rate", base, cand, []string{"a"}, false)
+	if gate.Reason != "pass_rate outside release bounds" {
+		t.Fatal(gate)
+	}
+}
+
 func TestEvaluateGateMetrics(t *testing.T) {
 	base := protocol.EvalResult{CaseID: "a", ToolCallCount: 10, ToolErrorCount: 2, TokenUsage: 1000, LatencyMS: 100}
 	for _, tc := range []struct {

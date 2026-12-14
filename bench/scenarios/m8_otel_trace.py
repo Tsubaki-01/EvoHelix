@@ -6,7 +6,7 @@ from .common import mock_env, sql
 
 def run(r):
     r.configure({"mock-llm": mock_env(), "model-consumer": mock_env(),
-                 "gateway": {"COLLECTOR_MODE": "optimized", "ROUTING_ENABLED": "0", "QUEUE_TRANSPORT_ENABLED": "0"}})
+                 "gateway": {"COLLECTOR_MODE": "optimized", "ROUTING_ENABLED": "0"}})
     trace = uuid.uuid4().hex
     set_id, case_id = r.id+"-recording", "trace-case"
     args = {"id": "trace-link", "fail": True, "size": 131072}
@@ -48,12 +48,14 @@ def run(r):
     r.check("release_source_link", len(link) == 1 and link[0]["source_trace_id"] == trace)
     r.raw["trace_chain"].update(job=job, tasks=tasks, release=release, release_link=link,
                                baseline_job=baseline_job, candidate_job=candidate_job)
-    for service in ("gateway", "replay-proxy", "scheduler", "model-consumer", "release-controller"):
+    for service in ("gateway", "replay-proxy", "scheduler", "model-consumer", "release-controller",
+                    "inference-proxy", "benchmark-service"):
         r.raw.setdefault("metrics_endpoints", {})[service] = r.api(service, "/metrics")
-    targets = r.prom('up{job=~"gateways|scheduler|replay-proxy|inference|release"}')
+    jobs = {"gateways", "scheduler", "replay-proxy", "inference", "release", "inference-proxy", "benchmark-service"}
+    targets = r.prom('up{job=~"'+"|".join(sorted(jobs))+'"}')
     r.check("prometheus_core_services_up",
-            {x["metric"]["job"] for x in targets} == {"gateways", "scheduler", "replay-proxy", "inference", "release"}
-            and all(float(x["value"][1]) == 1 for x in targets), targets=targets)
+            {x["metric"]["job"] for x in targets} == jobs and
+            all(float(x["value"][1]) == 1 for x in targets), targets=targets)
     health = r.http("http://localhost:3000/api/health")
     dashboards = r.http("http://localhost:3000/api/search?type=dash-db", headers={
         "Authorization": "Basic "+base64.b64encode(b"admin:admin").decode()})

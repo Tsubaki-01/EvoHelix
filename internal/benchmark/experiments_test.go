@@ -85,7 +85,7 @@ func TestListAndParetoExperiments(t *testing.T) {
 	for path, want := range map[string][]string{
 		"":                                {"c", "a", "b", "veto", "other"},
 		"?dataset_version=d":              {"c", "a", "b", "veto"},
-		"/pareto":                         {"other"},
+		"/pareto":                         {"b", "a", "other"},
 		"/pareto?dataset_version=d":       {"b", "a"},
 		"/pareto?dataset_version=unknown": {},
 	} {

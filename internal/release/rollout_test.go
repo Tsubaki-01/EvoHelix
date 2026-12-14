@@ -173,6 +173,44 @@ func TestInvalidSealedDatasetID(t *testing.T) {
 	}
 }
 
+func TestReleaseHTTPStatus(t *testing.T) {
+	c := Controller{DB: queryPool(t, func(q string, row testRow) string {
+		switch {
+		case strings.Contains(q, "'missing'"):
+			return "SELECT 0"
+		case strings.Contains(q, "'broken'"):
+			return "ERROR database unavailable"
+		}
+		status := "CANARY"
+		if strings.Contains(q, "'old'") {
+			status = "ACTIVE"
+		}
+		row([]uint32{25, 25, 25, 25, 25, 25, 25, 25, 20, 20, 20, 1184, 1184, 20, 3802, 1009, 25, 25, 25},
+			"id", "old", "new", "data", "pass_rate", status, "base", "cand", "5", "0", "1", "2026-12-01 00:00:00+00", "2026-12-01 00:00:00+00", "0", "{}", "{}", "", "", "")
+		return "SELECT 1"
+	})}
+	mux := http.NewServeMux()
+	c.Handle(mux)
+	for _, tc := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{"GET", "/releases/missing", "", 404}, {"GET", "/releases/broken", "", 500},
+		{"POST", "/releases/id/promote", `{"expected_stage":25}`, 409},
+		{"POST", "/releases/old/promote", `{"expected_stage":5}`, 409},
+		{"POST", "/releases/missing/promote", "{}", 404},
+		{"POST", "/releases/id/promote", "{", 400},
+		{"POST", "/releases", `{"primary_metric":"wrong"}`, 400},
+		{"POST", "/gateway-seconds", strings.Repeat(" ", (4<<20)+1), 413},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+		if w.Code != tc.want {
+			t.Errorf("%s: %d want %d: %s", tc.path, w.Code, tc.want, w.Body)
+		}
+	}
+}
+
 func TestSealedDatasetWriteOnly(t *testing.T) {
 	objects := &sealedObjects{}
 	mux := http.NewServeMux()

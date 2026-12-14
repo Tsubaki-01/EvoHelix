@@ -74,14 +74,7 @@ func registerRuntimeMetrics(reg prometheus.Registerer) {
 	readSample := func(name string) float64 {
 		samples := []metrics.Sample{{Name: name}}
 		metrics.Read(samples)
-		switch samples[0].Value.Kind() {
-		case metrics.KindUint64:
-			return float64(samples[0].Value.Uint64())
-		case metrics.KindFloat64:
-			return samples[0].Value.Float64()
-		default:
-			return 0
-		}
+		return float64(samples[0].Value.Uint64())
 	}
 	reg.MustRegister(
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
@@ -96,11 +89,13 @@ func registerRuntimeMetrics(reg prometheus.Registerer) {
 			Name: "evohelix_gateway_gc_cpu_fraction",
 			Help: "Fraction of CPU time spent in GC sampled via runtime/metrics.",
 		}, func() float64 {
-			total := readSample("/cpu/classes/total:cpu-seconds")
+			samples := []metrics.Sample{{Name: "/cpu/classes/total:cpu-seconds"}, {Name: "/cpu/classes/gc/total:cpu-seconds"}}
+			metrics.Read(samples)
+			total := samples[0].Value.Float64()
 			if total <= 0 {
 				return 0
 			}
-			return readSample("/cpu/classes/gc/total:cpu-seconds") / total
+			return samples[1].Value.Float64() / total
 		}),
 	)
 }

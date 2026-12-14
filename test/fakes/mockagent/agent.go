@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -25,13 +26,14 @@ type Agent struct {
 func (a Agent) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/invoke", a.serve)
+	mux.HandleFunc("POST /v1/agent", a.online)
 	return mux
 }
 
 func callTool(ctx context.Context, client *http.Client, base string, call protocol.ToolCall, occurrence int) (protocol.InvokeStep, string, error) {
 	start := time.Now()
 	step := protocol.InvokeStep{Kind: "tool", Tool: call.Name}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/tools/"+call.Name, bytes.NewReader(call.Args))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/tools/"+url.PathEscape(call.Name), bytes.NewReader(call.Args))
 	if err != nil {
 		return step, "", err
 	}
@@ -42,7 +44,7 @@ func callTool(ctx context.Context, client *http.Client, base string, call protoc
 		return step, "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, platform.DefaultMaxBodyBytes))
 	step.DurationMS = time.Since(start).Milliseconds()
 	step.Status = resp.StatusCode
 	step.ReplaySource = resp.Header.Get("X-Replay-Source")
@@ -50,6 +52,28 @@ func callTool(ctx context.Context, client *http.Client, base string, call protoc
 		step.Error = resp.Status
 	}
 	return step, string(body), err
+}
+
+func callTools(ctx context.Context, client *http.Client, base string, calls []protocol.ToolCall, out *protocol.InvokeResponse) error {
+	occurrences := make(map[string]int)
+	for _, call := range calls {
+		key := call.Name + "\x00" + string(call.Args)
+		step, body, err := callTool(ctx, client, base, call, occurrences[key])
+		if err != nil {
+			return err
+		}
+		occurrences[key]++
+		out.ToolCalls++
+		if step.Error != "" {
+			out.ToolErrors++
+		}
+		if step.ReplaySource != "" {
+			out.Sources[step.ReplaySource]++
+		}
+		out.Artifacts.Steps = append(out.Artifacts.Steps, step)
+		out.Artifacts.Messages = append(out.Artifacts.Messages, model.Message{Role: "user", Content: call.Name + " result: " + body})
+	}
+	return nil
 }
 
 func (a Agent) serve(w http.ResponseWriter, r *http.Request) {
@@ -79,29 +103,14 @@ func (a Agent) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	messages = append(messages, req.PrefixHistory...)
 	toolBase := strings.TrimRight(cmp.Or(req.Endpoints.ToolProxyURL, a.ProxyBase, a.ToolBase), "/")
-	occurrences := make(map[string]int)
-	for _, call := range req.Tools {
-		key := call.Name + "\x00" + string(call.Args)
-		step, body, err := callTool(r.Context(), a.Model.HTTP, toolBase, call, occurrences[key])
-		if err != nil {
-			platform.WriteError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-		occurrences[key]++
-		out.ToolCalls++
-		if step.Error != "" {
-			out.ToolErrors++
-		}
-		if step.ReplaySource != "" {
-			out.Sources[step.ReplaySource]++
-		}
-		out.Artifacts.Steps = append(out.Artifacts.Steps, step)
-		messages = append(messages, model.Message{Role: "user", Content: call.Name + " result: " + body})
-	}
-	messages = append(messages, model.Message{Role: "user", Content: req.Input})
 	out.Artifacts.Messages = messages
+	if err := callTools(r.Context(), a.Model.HTTP, toolBase, req.Tools, &out); err != nil {
+		platform.WriteError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	out.Artifacts.Messages = append(out.Artifacts.Messages, model.Message{Role: "user", Content: req.Input})
 	comp, err := a.Model.Complete(r.Context(), model.Request{
-		Model: cmp.Or(req.ConfigModel, "gpt4o"), Messages: messages, MaxTokens: payload.MaxTokens, Temperature: payload.Temperature,
+		Model: cmp.Or(req.ConfigModel, "gpt4o"), Messages: out.Artifacts.Messages, MaxTokens: payload.MaxTokens, Temperature: payload.Temperature,
 	})
 	if err != nil {
 		var modelErr *model.HTTPError

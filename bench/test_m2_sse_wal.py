@@ -1,4 +1,5 @@
 import contextlib
+import json
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -7,6 +8,24 @@ from scenarios import m2_sse_wal
 
 
 class TestCaptureFailure(unittest.TestCase):
+    def test_offload_checks_each_gateway_input(self):
+        run = Mock(id="m2", raw={})
+        inputs = {}
+
+        def capture(service, path, body, headers):
+            if len(body["input"]) > 65536:
+                trace = headers["traceparent"].split("-")[1]
+                inputs[trace] = body["input"].encode()
+
+        run.api.side_effect = capture
+        run.ck.side_effect = lambda _: json.dumps({"data": [
+            {"trace_id": trace, "input_ref": trace} for trace in inputs]})
+        run.object.side_effect = inputs.__getitem__
+        m2_sse_wal.check_oversized(run)
+        self.assertEqual(sorted(map(len, inputs.values())), [128 << 10, 256 << 10, 512 << 10])
+        run.check.assert_any_call("oversized_offload", True)
+        self.assertEqual(run.object.call_count, 3)
+
     def test_records_missing_capture_and_continues_to_small_budget(self):
         class SmallBudgetStarted(Exception):
             pass

@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -35,6 +36,7 @@ func scanRelease(row pgx.Row) (Release, error) {
 		&r.Revision, &r.Started, &r.Checked, &r.Hits, &r.Options, &r.Participants,
 		&r.SealedDataset, &r.SealedBaselineJob, &r.SealedCandidateJob,
 	)
+	r.Options = r.Options.withDefaults()
 	return r, err
 }
 
@@ -44,7 +46,7 @@ func insertJobPair(ctx context.Context, tx pgx.Tx, dataset, parent, candidate st
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO eval_jobs (job_id, dataset_version, config_version, case_count, trials_per_case, is_sealed)
 			 VALUES ($1, $2, $3, $4, $5, $6)`,
-			pair.id, dataset, pair.ver, caseCount, max(1, trials), sealed); err != nil {
+			pair.id, dataset, pair.ver, caseCount, trials, sealed); err != nil {
 			return "", "", err
 		}
 	}
@@ -67,6 +69,92 @@ func (s releaseStore) createReleaseWithJobs(ctx context.Context, dataset, sealed
 		return err
 	})
 	return releaseID, err
+}
+
+func (s releaseStore) releaseJSON(ctx context.Context, id string) (json.RawMessage, error) {
+	var row json.RawMessage
+	err := s.db.QueryRow(ctx, `
+		SELECT to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id'
+			#- '{sealed_gate_result,job_pair}' || jsonb_build_object(
+			'history', coalesce((
+				SELECT jsonb_agg(to_jsonb(h) ORDER BY generation)
+				FROM release_history h
+				WHERE h.release_id = c.release_id
+			), '[]'::jsonb)
+		)
+		FROM config_releases c
+		WHERE c.release_id = $1`, id).Scan(&row)
+	return row, err
+}
+
+const pendingVisibleGate = `
+		FROM config_releases c
+		WHERE status = 'GATE_PENDING'
+		  AND gate_result->'job_pair' IS DISTINCT FROM jsonb_build_array(baseline_job_id, candidate_job_id)
+		  AND (SELECT count(*) FROM eval_jobs j WHERE j.job_id IN (c.baseline_job_id, c.candidate_job_id) AND j.status = 'COMPLETED') = 2`
+
+func (s releaseStore) nextVisibleGate(ctx context.Context) (id, dataset, sealed string, err error) {
+	err = s.db.QueryRow(ctx, `SELECT release_id, dataset_version, coalesce(sealed_dataset_version, '')`+pendingVisibleGate+`
+		ORDER BY release_id LIMIT 1`).Scan(&id, &dataset, &sealed)
+	return
+}
+
+func lockVisibleGate(ctx context.Context, tx pgx.Tx, id string) (Release, error) {
+	return scanRelease(tx.QueryRow(ctx, `SELECT `+releaseColumns+pendingVisibleGate+`
+			AND release_id = $1 FOR UPDATE SKIP LOCKED`, id))
+}
+
+const pendingSealedGate = `
+		FROM config_releases c
+		WHERE status = 'SEALED_GATE_PENDING'
+		  AND sealed_gate_result->'job_pair' IS DISTINCT FROM jsonb_build_array(sealed_baseline_job_id, sealed_candidate_job_id)
+		  AND (SELECT count(*) FROM eval_jobs j
+		       WHERE j.job_id IN (c.sealed_baseline_job_id, c.sealed_candidate_job_id) AND j.status = 'COMPLETED') = 2`
+
+func (s releaseStore) nextSealedGate(ctx context.Context) (id, sealed string, err error) {
+	err = s.db.QueryRow(ctx, `SELECT release_id, sealed_dataset_version`+pendingSealedGate+`
+		ORDER BY (sealed_gate_result->>'status' IS NOT NULL), release_id LIMIT 1`).Scan(&id, &sealed)
+	return
+}
+
+func lockSealedGate(ctx context.Context, tx pgx.Tx, id string) (Release, protocol.GateResult, error) {
+	var rel Release
+	var visible protocol.GateResult
+	err := tx.QueryRow(ctx, `
+			SELECT release_id, sealed_dataset_version, sealed_baseline_job_id, sealed_candidate_job_id, options, gate_result`+pendingSealedGate+`
+			AND release_id = $1 FOR UPDATE SKIP LOCKED`, id).Scan(&rel.ID, &rel.SealedDataset, &rel.SealedBaselineJob, &rel.SealedCandidateJob, &rel.Options, &visible)
+	return rel, visible, err
+}
+
+func startSealedGate(ctx context.Context, tx pgx.Tx, rel Release, gate protocol.GateResult, caseCount int) error {
+	baseID, candID, err := insertJobPair(ctx, tx, rel.SealedDataset, rel.Parent, rel.Candidate, caseCount, rel.Options.TrialsPerCase, true)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+				UPDATE config_releases
+				SET status = 'SEALED_GATE_PENDING', gate_result = $2,
+				    sealed_baseline_job_id = $3, sealed_candidate_job_id = $4
+				WHERE release_id = $1`, rel.ID, gate, baseID, candID)
+	return err
+}
+
+func saveVisibleGate(ctx context.Context, tx pgx.Tx, id string, gate protocol.GateResult) error {
+	_, err := tx.Exec(ctx, `
+			UPDATE config_releases
+			SET status      = $2,
+			    gate_result = $3::jsonb || jsonb_build_object('job_pair', jsonb_build_array(baseline_job_id, candidate_job_id))
+			WHERE release_id = $1`, id, gate.Status, gate)
+	return err
+}
+
+func saveSealedGate(ctx context.Context, tx pgx.Tx, id string, gate protocol.SealedGateResult) error {
+	_, err := tx.Exec(ctx, `
+			UPDATE config_releases
+			SET status = $2,
+			    sealed_gate_result = $3::jsonb || jsonb_build_object('job_pair', jsonb_build_array(sealed_baseline_job_id, sealed_candidate_job_id))
+			WHERE release_id = $1`, id, gate.Status, gate)
+	return err
 }
 
 func (s releaseStore) loadJobResults(ctx context.Context, tx pgx.Tx, jobID string) ([]protocol.EvalResult, error) {

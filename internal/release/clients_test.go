@@ -76,6 +76,20 @@ func TestDatasetSummary(t *testing.T) {
 	}
 }
 
+func TestPromQueryRejectsNonStringSample(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/query" {
+			t.Error(r.URL.Path)
+		}
+		io.WriteString(w, `{"status":"success","data":{"result":[{"value":[123,1]}]}}`)
+	}))
+	defer srv.Close()
+	_, err := (Prom{URL: srv.URL + "/"}).query(context.Background(), "x", time.Now())
+	if err == nil || !strings.Contains(err.Error(), "Prometheus sample") {
+		t.Fatal(err)
+	}
+}
+
 func TestDatasetClientDefaultAndErrorLimit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(503)
@@ -102,6 +116,13 @@ func TestCreatePropagatesDatasetError(t *testing.T) {
 			io.WriteString(w, body)
 		}))
 		c := Controller{Datasets: HTTPDatasetClient{BaseURL: srv.URL, Client: srv.Client()}}
+		mux := http.NewServeMux()
+		c.Handle(mux)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/releases", strings.NewReader(`{"dataset_version":"missing","parent_version":"stable","config_version":"candidate"}`)))
+		if w.Code != 502 {
+			t.Errorf("upstream %d: status %d", code, w.Code)
+		}
 		_, err := c.Create(context.Background(), "missing", "stable", "candidate", "", Defaults())
 		srv.Close()
 		var failure *HTTPError

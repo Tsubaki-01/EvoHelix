@@ -13,6 +13,7 @@ import platform
 import re
 import statistics
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -20,10 +21,21 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-SERVICES = {"gateway": 28080, "gateway-b": 28089, "scheduler": 28081,
-            "mock-agent": 28082, "demo-tools": 28083, "replay-proxy": 28084,
-            "evolution-worker": 28086, "model-consumer": 28087,
-            "release-controller": 28088, "mock-llm": 18080}
+SERVICES = {
+    "gateway": (28080, 8080), "scheduler": (28081, 8081),
+    "mock-agent": (28082, 8082), "demo-tools": (28083, 8083),
+    "replay-proxy": (28084, 8084), "benchmark-service": (28086, 8086),
+    "model-consumer": (28087, 8087), "release-controller": (28088, 8088),
+    "inference-proxy": (28089, 8089), "gateway-b": (28090, 8080),
+    "mock-llm": (18080, 8080),
+}
+
+
+def host_ports():
+    if os.name == "nt":
+        return {name: host for name, (host, _) in SERVICES.items()}
+    return {**{name: port for name, (_, port) in SERVICES.items()},
+            "gateway-b": 8090, "mock-llm": 18080}
 
 
 def now():
@@ -56,9 +68,18 @@ def parse_metrics(text):
     return result
 
 
-def metric(snapshot, name, **labels):
-    values = [v for k, v in snapshot.items()
-              if k.split("{")[0] == name and all(f'{key}="{value}"' in k for key, value in labels.items())]
+def samples(snapshot, name, labels):
+    for key, value in snapshot.items():
+        metric_name, _, raw = key.partition("{")
+        if metric_name != name:
+            continue
+        fields = {k: json.loads(v) for k, v in re.findall(r'(\w+)=("(?:\\.|[^"\\])*")', raw)}
+        if all(fields.get(k) == str(v) for k, v in labels.items()):
+            yield fields, value
+
+
+def metric(snapshot, name, /, **labels):
+    values = [value for _, value in samples(snapshot, name, labels)]
     if not values:
         raise RuntimeError(f"missing metric {name} {labels}")
     return sum(values)
@@ -70,12 +91,9 @@ def counter_diff(before, after):
             if k.split("{")[0].endswith(("_total", "_count", "_sum", "_bucket"))}
 
 
-def histogram_percentile(snapshot, name, quantile, **labels):
-    buckets = []
-    for key, value in snapshot.items():
-        if key.startswith(name+"_bucket{") and all(f'{k}="{v}"' in key for k, v in labels.items()):
-            upper = float(re.search(r'le="([^"]+)"', key).group(1))
-            buckets.append((upper, value))
+def histogram_percentile(snapshot, name, /, quantile, **labels):
+    buckets = [(float(fields["le"]), value)
+               for fields, value in samples(snapshot, name+"_bucket", labels)]
     # Multiple matching label series share bucket boundaries and must be summed.
     totals = {}
     for upper, value in buckets:
@@ -94,6 +112,8 @@ def histogram_percentile(snapshot, name, quantile, **labels):
 class Run:
     def __init__(self, args, suite):
         self.args, self.suite = args, suite
+        self.lock = threading.Lock()
+        self.ports = host_ports()
         self.id = f"{suite}-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
         self.path = Path(args.results_dir).resolve()/self.id
         self.path.mkdir(parents=True)
@@ -109,25 +129,36 @@ class Run:
         (self.path/name).write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
 
     def save(self):
-        self.write("meta.json", self.meta)
-        self.write("raw.json", self.raw)
-        self.write("report.json", self.report)
+        with self.lock:
+            self.write("meta.json", self.meta)
+            self.write("raw.json", self.raw)
+            self.write("report.json", self.report)
+
+    def record(self, field, item):
+        with self.lock:
+            self.raw.setdefault(field, []).append(item)
+
+    def events(self):
+        with self.lock:
+            return self.raw["events"].copy()
 
     def event(self, name, **details):
         item = {"event": name, "timestamp": now(), "monotonic": time.monotonic(), **details}
-        self.raw["events"].append(item)
+        self.record("events", item)
         return item
 
-    def command(self, args, *, env=None, timeout=600, input=None, check=True):
+    def command(self, args, *, env=None, timeout=600, input=None, check=True, with_stderr=False):
         args = list(map(str, args))
         entry = {"argv": args, "cwd": str(ROOT), "started": now(), "env": env or {}}
-        self.meta["commands"].append(entry)
+        with self.lock:
+            self.meta["commands"].append(entry)
         p = subprocess.run(args, cwd=ROOT, env={**os.environ, **(env or {})}, input=input,
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
-        entry.update(ended=now(), returncode=p.returncode, stdout=p.stdout, stderr=p.stderr)
+        with self.lock:
+            entry.update(ended=now(), returncode=p.returncode, stdout=p.stdout, stderr=p.stderr)
         if check and p.returncode:
             raise RuntimeError(f"command failed ({p.returncode}): {args}\n{p.stderr}\n{p.stdout}")
-        return p.stdout
+        return (p.stdout, p.stderr) if with_stderr else p.stdout
 
     def metadata(self):
         self.meta["git_sha"] = self.command(["git", "rev-parse", "HEAD"]).strip()
@@ -158,8 +189,8 @@ class Run:
             response = error
         with response:
             data, status, out_headers = response.read(), response.status, {k.lower(): v for k, v in response.headers.items()}
-        self.raw["http"].append({"timestamp": now(), "url": url, "method": request.get_method(),
-                                "status": status, "elapsed_ms": (time.monotonic()-started)*1000})
+        self.record("http", {"timestamp": now(), "url": url, "method": request.get_method(),
+                             "status": status, "elapsed_ms": (time.monotonic()-started)*1000})
         if (expected is not None and status != expected) or (expected is None and status >= 400):
             raise RuntimeError(f"{request.get_method()} {url}: HTTP {status}: {data[:2000]!r}")
         if binary:
@@ -169,11 +200,11 @@ class Run:
         return (value, out_headers) if with_headers else value
 
     def api(self, service, path, body=None, **kwargs):
-        return self.http(f"http://localhost:{SERVICES[service]}{path}", body, **kwargs)
+        return self.http(f"http://localhost:{self.ports[service]}{path}", body, **kwargs)
 
     def metrics(self, service):
         value = parse_metrics(self.api(service, "/metrics"))
-        self.raw["snapshots"].append({"timestamp": now(), "service": service, "metrics": value})
+        self.record("snapshots", {"timestamp": now(), "service": service, "metrics": value})
         return value
 
     def prom(self, query):
@@ -182,7 +213,7 @@ class Run:
             raise RuntimeError(f"empty/failed PromQL: {query}: {data}")
         if any(not math.isfinite(float(item["value"][1])) for item in data["data"]["result"]):
             raise RuntimeError(f"non-finite PromQL observation: {query}: {data}")
-        self.raw["snapshots"].append({"timestamp": now(), "promql": query, "result": data["data"]["result"]})
+        self.record("snapshots", {"timestamp": now(), "promql": query, "result": data["data"]["result"]})
         return data["data"]["result"]
 
     def pg(self, query):
@@ -219,7 +250,8 @@ class Run:
     def background(self, args, label):
         args = list(map(str, args))
         entry = {"argv": args, "cwd": str(ROOT), "started": now(), "background": True}
-        self.meta["commands"].append(entry)
+        with self.lock:
+            self.meta["commands"].append(entry)
         with (self.path/(label+".log")).open("w", encoding="utf-8") as output:
             process = subprocess.Popen(args, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT,
                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -231,11 +263,13 @@ class Run:
                 if process.poll() is None:
                     process.terminate()
                 process.wait(timeout=15)
-                entry.update(ended=now(), returncode=process.returncode)
+                with self.lock:
+                    entry.update(ended=now(), returncode=process.returncode)
 
     def compose(self, *args, override=True):
-        cmd = ["docker", "compose", "-p", "evohelix", "-f", ROOT/"deploy/docker-compose.yml", "-f", ROOT/"deploy/apps.yml",
-               "-f", ROOT/"deploy/compose.windows.yml"]
+        cmd = ["docker", "compose", "-p", "evohelix", "-f", ROOT/"deploy/docker-compose.yml", "-f", ROOT/"deploy/apps.yml"]
+        if os.name == "nt":
+            cmd += ["-f", ROOT/"deploy/compose.windows.yml"]
         if override and self.overrides:
             cmd += ["-f", self.override]
         return self.command(cmd+list(args))
@@ -252,12 +286,7 @@ class Run:
 
     def ready(self, service):
         try:
-            try:
-                self.api(service, "/readyz", timeout=2)
-            except RuntimeError as error:
-                if service not in ("mock-llm", "demo-tools") or "HTTP 404" not in str(error):
-                    return False
-                self.api(service, "/metrics", timeout=2)
+            self.api(service, "/readyz", timeout=2)
             return True
         except (urllib.error.URLError, ConnectionError, TimeoutError, RuntimeError):
             return False
@@ -317,9 +346,8 @@ class Run:
         filename = label+".json"
         url = flags.pop("url", "http://gateway:8080/v1/agent")
         if self.args.local:
-            for name, port in SERVICES.items():
-                internal_port = 8080 if name in ("gateway", "gateway-b", "mock-llm") else port-20000
-                url = url.replace(f"{name}:{internal_port}", f"localhost:{port}")
+            for name, (_, internal_port) in SERVICES.items():
+                url = url.replace(f"{name}:{internal_port}", f"localhost:{self.ports[name]}")
             cmd = [self.binary]
             out = str(self.path/filename)
         else:
@@ -329,19 +357,27 @@ class Run:
         cmd += [command, "-url", url, "-out", out]
         for key, value in flags.items():
             cmd.append(f"-{key.replace('_','-')}={str(value).lower() if isinstance(value,bool) else value}")
+
+        def read_result():
+            result = json.loads((self.path/filename).read_text(encoding="utf-8"))
+            self.record("rounds", {"label": label, **result})
+            return result
+
         try:
             self.command(cmd, timeout=self.args.timeout)
-        finally:
-            if (self.path/filename).exists():
-                result = json.loads((self.path/filename).read_text())
-                self.raw["rounds"].append({"label": label, **result})
-        return result
+        except (RuntimeError, subprocess.SubprocessError, OSError):
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                read_result()
+            raise
+        return read_result()
 
     def check(self, name, condition, **details):
         self.report["checks"][name] = {"passed": bool(condition), **details}
 
     def put_config(self, version, model="gpt4o", system="Answer the user.", few_shot=None):
-        config = {"model": model, "payload": {"system": system, "few_shot": few_shot or []}}
+        config = {"model": model, "payload": {"system": system}}
+        if few_shot:
+            config["payload"]["few_shot"] = few_shot
         return self.api("scheduler", "/configs/"+version, config, method="PUT")
 
     def dataset(self, label, cases, model="gpt4o", system="Answer the user."):
@@ -358,13 +394,15 @@ class Run:
             row = self.api("scheduler", "/jobs/"+job_id)
             return row if row["status"] == "COMPLETED" else None
         row = self.wait(finished, "job "+job_id, timeout=self.args.timeout)
-        self.raw.setdefault("jobs", []).append(row)
+        self.record("jobs", row)
         return row
 
 
-def cases(count, *, tokens=64, prefix="case", code=None):
+def cases(count, *, tokens=64, prefix="case", code=None, judge=None):
     return [{"case_id": f"{prefix}-{i:06d}", "input": "x"*(tokens*4),
-             "oracle": {"pattern": "x"}, **({"code": code} if code else {})} for i in range(count)]
+             "oracle": ({"rubric": "contains expected text", "expected": "x", "model": judge}
+                        if judge else {"pattern": "x"}),
+             **({"code": code} if code else {})} for i in range(count)]
 
 
 def parallel(items, fn, concurrency=16):

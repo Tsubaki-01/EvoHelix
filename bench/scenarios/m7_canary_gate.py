@@ -266,8 +266,8 @@ def outage(r):
 
 def run(r):
     r.configure({"mock-llm": mock_env(), "model-consumer": mock_env(),
-                 "gateway": {"ROUTING_ENABLED": "1", "QUEUE_TRANSPORT_ENABLED": "0"},
-                 "gateway-b": {"ROUTING_ENABLED": "1", "QUEUE_TRANSPORT_ENABLED": "0"}})
+                 "gateway": {"ROUTING_ENABLED": "1"},
+                 "gateway-b": {"ROUTING_ENABLED": "1"}})
     r.report["offline_boundary_method"] = "100-case PG result fixtures consumed by real controller; judge cases run through scheduler/workers"
     gate_boundaries(r)
     rollout(r)

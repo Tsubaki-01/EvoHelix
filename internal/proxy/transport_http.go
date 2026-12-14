@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -63,104 +64,113 @@ func writeProxyError(w http.ResponseWriter, err error) {
 	platform.WriteError(w, code, err.Error())
 }
 
+type httpTransport struct {
+	service  *Service
+	upstream string
+	client   *http.Client
+}
+
 // HTTPHandler serves tool record/replay proxying and recording set sealing.
 func HTTPHandler(service *Service, upstreamURL string, client *http.Client) http.Handler {
 	if client == nil {
 		client = platform.Client(30 * time.Second)
 	}
-	upstream := strings.TrimRight(upstreamURL, "/")
+	t := httpTransport{service: service, upstream: strings.TrimRight(upstreamURL, "/"), client: client}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v2/executions/", t.writes)
+	mux.HandleFunc("POST /tools/{name}", t.call)
+	mux.HandleFunc("POST /recordings/{set}/seal", t.seal)
+	return mux
+}
 
-	live := func(ctx context.Context, in Invocation) (Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream+"/tools/"+in.Tool, bytes.NewReader(in.Args))
-		if err != nil {
-			return Response{}, err
-		}
-		req.Header.Set("Content-Type", "application/json")
+func (t httpTransport) live(ctx context.Context, in Invocation) (Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.upstream+"/tools/"+url.PathEscape(in.Tool), bytes.NewReader(in.Args))
+	if err != nil {
+		return Response{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
 
-		resp, err := client.Do(req)
-		if err != nil {
-			return Response{}, err
-		}
-		defer resp.Body.Close()
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return Response{}, err
+	}
+	defer resp.Body.Close()
 
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return Response{}, err
-		}
-
-		out := Response{Status: resp.StatusCode, Body: body, Metadata: make(map[string]string)}
-		for _, key := range forwardedHeaders {
-			if v := resp.Header.Get(key); v != "" {
-				out.Metadata[key] = v
-			}
-		}
-		if !json.Valid(body) {
-			encoded, err := json.Marshal(body)
-			if err != nil {
-				return Response{}, err
-			}
-			out.Body = encoded
-			out.Metadata["body_encoding"] = "base64"
-		}
-		return out, nil
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return Response{}, err
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v2/executions/", func(w http.ResponseWriter, r *http.Request) {
-		executionID, ok := platform.TrimEscapedPath(r, "/v2/executions/", "/writes")
-		if !ok {
-			http.NotFound(w, r)
-			return
+	out := Response{Status: resp.StatusCode, Body: body, Metadata: make(map[string]string)}
+	for _, key := range forwardedHeaders {
+		if v := resp.Header.Get(key); v != "" {
+			out.Metadata[key] = v
 		}
-		platform.WriteJSON(w, http.StatusOK, service.audit.writes(executionID))
-	})
+	}
+	if !json.Valid(body) {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return Response{}, err
+		}
+		out.Body = encoded
+		out.Metadata["body_encoding"] = "base64"
+	}
+	return out, nil
+}
 
-	mux.HandleFunc("POST /tools/{name}", func(w http.ResponseWriter, r *http.Request) {
-		name := r.PathValue("name")
-		if _, ok := service.Policies().Get(name); !ok {
-			http.NotFound(w, r)
-			return
-		}
-		args, err := platform.ReadBodyLimit(w, r, platform.DefaultMaxBodyBytes)
-		if err != nil {
-			platform.WriteDecodeError(w, err, "failed to read tool arguments")
-			return
-		}
-		in, err := parseInvocation(r, name, args)
-		if err != nil {
+func (t httpTransport) writes(w http.ResponseWriter, r *http.Request) {
+	executionID, ok := platform.TrimEscapedPath(r, "/v2/executions/", "/writes")
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	platform.WriteJSON(w, http.StatusOK, t.service.audit.writes(executionID))
+}
+
+func (t httpTransport) call(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if _, ok := t.service.Policies().Get(name); !ok {
+		http.NotFound(w, r)
+		return
+	}
+	args, err := platform.ReadBodyLimit(w, r, platform.DefaultMaxBodyBytes)
+	if err != nil {
+		platform.WriteDecodeError(w, err, "failed to read tool arguments")
+		return
+	}
+	in, err := parseInvocation(r, name, args)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	resp, err := t.service.Call(r.Context(), in, t.live)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+
+	body := []byte(resp.Body)
+	if resp.Metadata["body_encoding"] == "base64" {
+		if err := json.Unmarshal(resp.Body, &body); err != nil {
 			writeProxyError(w, err)
 			return
 		}
-		resp, err := service.Call(r.Context(), in, live)
-		if err != nil {
-			writeProxyError(w, err)
-			return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	for _, key := range forwardedHeaders {
+		if v := resp.Metadata[key]; v != "" {
+			w.Header().Set(key, v)
 		}
+	}
+	w.Header().Set("X-Replay-Source", resp.Source)
+	w.WriteHeader(resp.Status)
+	_, _ = w.Write(body)
+}
 
-		body := []byte(resp.Body)
-		if resp.Metadata["body_encoding"] == "base64" {
-			if err := json.Unmarshal(resp.Body, &body); err != nil {
-				writeProxyError(w, err)
-				return
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		for _, key := range forwardedHeaders {
-			if v := resp.Metadata[key]; v != "" {
-				w.Header().Set(key, v)
-			}
-		}
-		w.Header().Set("X-Replay-Source", resp.Source)
-		w.WriteHeader(resp.Status)
-		_, _ = w.Write(body)
-	})
-
-	mux.HandleFunc("POST /recordings/{set}/seal", func(w http.ResponseWriter, r *http.Request) {
-		if err := service.Seal(r.Context(), r.PathValue("set")); err != nil {
-			writeProxyError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	return mux
+func (t httpTransport) seal(w http.ResponseWriter, r *http.Request) {
+	if err := t.service.Seal(r.Context(), r.PathValue("set")); err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

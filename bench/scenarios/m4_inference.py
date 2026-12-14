@@ -12,9 +12,10 @@ def online(r, stop, rows, tokens=64, model="gpt4o", outstanding=None):
         if outstanding is not None:
             with outstanding[0]:
                 outstanding[1][key] = (start, "long" if tokens >= 512 else "short")
-        result = r.api("gateway", "/v1/agent?transport=queue", {
-            "session_id": f"{r.id}-{threading.get_ident()}-{index}", "input": "x"*(tokens*4),
-            "model": model, "max_tokens": tokens, "stream": False})
+        result = r.api("inference-proxy", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "x"*(tokens*4)}],
+            "model": model, "max_tokens": tokens, "stream": False},
+            headers={"X-EvoHelix-Lane": "online", "X-EvoHelix-Session-ID": f"{r.id}-{key}"})
         rows.append({"model": model, "tokens": tokens, "completed_at": time.time(),
                      "duration_ms": (time.monotonic()-start)*1000, "response": result})
         if outstanding is not None:
@@ -26,8 +27,7 @@ def online(r, stop, rows, tokens=64, model="gpt4o", outstanding=None):
 def run(r):
     count = 100 if r.args.quick else 10000
     seconds = 10 if r.args.quick else 90
-    r.configure({"gateway": {"QUEUE_TRANSPORT_ENABLED": "1", "ROUTING_ENABLED": "0"},
-                 "worker": {"MODEL_STEP_TIMEOUT": "1h", "WORKER_SLOTS": "64"}})
+    r.configure({"worker": {"MODEL_STEP_TIMEOUT": "1h", "WORKER_SLOTS": "64"}})
     windows = {}
     for label, factor in (("balanced", 1), ("gpt4o-throttled", .1)):
         quotas = mock_env("100ms", "0ms")
@@ -36,7 +36,7 @@ def run(r):
             quotas[f"MOCK_{model}_TPM"] = str(int(6000000*(factor if model == "GPT4O" else 1)))
         r.configure({"mock-llm": quotas, "model-consumer": quotas})
         full_before = r.metrics("mock-llm")
-        jobs = [r.submit(r.dataset(label+model, cases(count//2), model=model)) for model in ("gpt4o", "vllm-qwen")]
+        jobs = [r.submit(r.dataset(label+model, cases(count//2, judge=model), model=model)) for model in ("gpt4o", "vllm-qwen")]
         stop, rows = threading.Event(), []
         with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
             futures = [pool.submit(online, r, stop, rows, 64, "gpt4o" if i%2 else "vllm-qwen") for i in range(32)]
@@ -90,7 +90,7 @@ def fair_slots(r):
     n = 100 if r.args.quick else 2000
     for mixed in (False, True):
         label = "quadrants" if mixed else "equal-length"
-        dataset = cases(n)
+        dataset = cases(n, judge="gpt4o")
         if mixed:
             for i, case in enumerate(dataset):
                 if i%2:
@@ -106,7 +106,7 @@ def fair_slots(r):
                 start = time.monotonic()
                 age_rows = []
                 for _ in range(5 if r.args.quick else 20):
-                    measured = r.pg_rows(f"SELECT CASE WHEN length(case_json->>'input')>=2048 THEN 'long' ELSE 'short' END AS size, max(extract(epoch FROM (clock_timestamp()-wait_deadline+interval '1 hour'))) AS max_age_s, count(*) AS pending FROM eval_tasks WHERE job_id={sql(job_id)} AND status='WAITING_LLM' GROUP BY 1")
+                    measured = r.pg_rows(f"SELECT CASE WHEN length(case_json->>'input')>=2048 THEN 'long' ELSE 'short' END AS size, max(extract(epoch FROM (clock_timestamp()-wait_deadline+interval '1 hour'))) AS max_age_s, count(*) AS pending FROM eval_tasks WHERE job_id={sql(job_id)} AND status='WAITING_LLM' AND current_step=1 AND wait_request->'metadata'->>'kind'='judge' GROUP BY 1")
                     age_rows.extend({**x, "lane": "eval", "timestamp": time.time()} for x in measured)
                     with outstanding[0]:
                         for size in ("short", "long") if mixed else ("short",):

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -135,25 +134,27 @@ func LoadRegistryFromEnv() (*Registry, error) {
 }
 
 func applyQuotaOverrides(spec *Spec, prefix string) error {
-	for suffix, target := range map[string]*int{"RPM": &spec.RPM, "TPM": &spec.TPM} {
-		key := prefix + suffix
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			n, err := strconv.Atoi(value)
-			if err != nil || n < 1 {
-				return fmt.Errorf("%s must be a positive integer", key)
-			}
-			*target = n
+	for _, v := range []struct {
+		suffix string
+		target *int
+	}{{"RPM", &spec.RPM}, {"TPM", &spec.TPM}} {
+		key := prefix + v.suffix
+		n, err := platform.EnvInt(key, *v.target)
+		if err != nil || n < 1 {
+			return fmt.Errorf("%s must be a positive integer", key)
 		}
+		*v.target = n
 	}
-	for suffix, target := range map[string]*time.Duration{"FIRST_DELAY": &spec.FirstDelay, "CHUNK_DELAY": &spec.ChunkDelay} {
-		key := prefix + suffix
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			d, err := time.ParseDuration(value)
-			if err != nil || d < 0 {
-				return fmt.Errorf("%s must be a non-negative duration", key)
-			}
-			*target = d
+	for _, v := range []struct {
+		suffix string
+		target *time.Duration
+	}{{"FIRST_DELAY", &spec.FirstDelay}, {"CHUNK_DELAY", &spec.ChunkDelay}} {
+		key := prefix + v.suffix
+		d, err := platform.EnvDuration(key, *v.target)
+		if err != nil || d < 0 {
+			return fmt.Errorf("%s must be a non-negative duration", key)
 		}
+		*v.target = d
 	}
 	return nil
 }

@@ -34,6 +34,9 @@ func (g *Gateway) ReportLoop(ctx context.Context, controllerURL, instanceID stri
 				continue
 			}
 			snap := g.Router.Current()
+			if snap == nil {
+				continue
+			}
 			rows := g.Metrics.Seconds(sec)
 			hasCandidate := false
 			for _, row := range rows {
@@ -64,16 +67,18 @@ func (g *Gateway) ReportLoop(ctx context.Context, controllerURL, instanceID stri
 			}
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := client.Do(req)
-			if err == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					lastReported = sec
-					continue
+			if err != nil {
+				if ctx.Err() == nil {
+					slog.Warn("gateway.report_failed", "instance", instanceID, "error", err)
 				}
+				continue
 			}
-			if ctx.Err() == nil {
-				slog.Warn("gateway.report_failed", "instance", instanceID, "error", err)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				lastReported = sec
+			} else {
+				slog.Warn("gateway.report_failed", "instance", instanceID, "status", resp.StatusCode)
 			}
 		}
 	}

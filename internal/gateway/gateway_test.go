@@ -35,6 +35,10 @@ func TestGatewaySnapshotReadiness(t *testing.T) {
 	if probe() != 503 {
 		t.Fatal("ready without a route")
 	}
+	route, cfg := g.resolveRoute(httptest.NewRecorder(), requestMeta{Model: "test"})
+	if route.Version != "stable" || route.Cohort != "control" || cfg.Model != "test" {
+		t.Fatal(route, cfg)
+	}
 	path := filepath.Join(t.TempDir(), "stable.json")
 	if err := os.WriteFile(path, []byte(`{"stable_version":"v1","stable_config":{"model":"test"}}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -93,7 +97,7 @@ func TestAgentPassThrough(t *testing.T) {
 		if r.Method != "POST" || r.URL.Path != "/custom" || string(data) != raw || r.Header.Get("X-Session-ID") != "s" || r.Header.Get("X-Config-Model") != "m" || r.Header.Get("X-Replay-Mode") != "record" || r.Header.Get("X-Case-ID") != "c" {
 			t.Errorf("upstream: %s %s %s %v", r.Method, r.URL, data, r.Header)
 		}
-		if r.Header.Get("X-Config-Ref") != "configs/v2" || r.Header.Get("X-Execution-ID") != "task/2" {
+		if r.Header.Get("X-Source-Trace") != "source" || r.Header.Get("X-Config-Ref") != "configs/v2" || r.Header.Get("X-Execution-ID") != "task/2" {
 			t.Errorf("missing execution headers: %v", r.Header)
 		}
 		w.Header().Set("X-Tool-Calls", "2")
@@ -111,6 +115,7 @@ func TestAgentPassThrough(t *testing.T) {
 	req.Header.Set("X-Session-ID", "s")
 	req.Header.Set("X-Replay-Mode", "record")
 	req.Header.Set("X-Case-ID", "c")
+	req.Header.Set("X-Source-Trace", "source")
 	req.Header.Set("X-Config-Ref", "configs/v2")
 	req.Header.Set("X-Execution-ID", "task/2")
 	w := httptest.NewRecorder()

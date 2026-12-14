@@ -162,6 +162,25 @@ func TestProxyRequestErrors(t *testing.T) {
 	}
 }
 
+func TestProxyRequestLimits(t *testing.T) {
+	_, cache := newMuxRedis(t)
+	b := testBus(t, cache, func(*kgo.Record) error { return context.DeadlineExceeded })
+	h := (&Proxy{Bus: b, Models: b.models}).Handler()
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{strings.Repeat(" ", (4<<20)+1), 413},
+		{`{"model":"test","messages":[{"role":"user","content":"hi"}]}`, 504},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(tc.body)))
+		if w.Code != tc.want {
+			t.Errorf("status %d want %d: %s", w.Code, tc.want, w.Body)
+		}
+	}
+}
+
 func TestProxyBackendErrors(t *testing.T) {
 	_, cache := newMuxRedis(t)
 	_, meter := newMuxRedis(t)

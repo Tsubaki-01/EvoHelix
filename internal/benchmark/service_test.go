@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -145,8 +147,47 @@ func TestJobDiagnostics(t *testing.T) {
 		t.Fatal(body)
 	}
 	objects["a"] = []byte("{")
-	if _, err := s.Diagnostics(context.Background(), "visible"); err == nil {
-		t.Fatal("accepted invalid artifacts")
+	for range 2 {
+		d, err := s.Diagnostics(context.Background(), "visible")
+		if err != nil || d.FailedTrials != 2 || len(d.TopToolErrors) != 1 || d.TopToolErrors[0].ErrorCount != 1 {
+			t.Fatal(d, err)
+		}
+		delete(objects, "a")
+	}
+}
+
+func TestTriageOracleAndOrder(t *testing.T) {
+	ctx := context.Background()
+	s := &Service{Objects: memoryObjects{}}
+	for _, id := range []string{"b", "a", "c"} {
+		at := time.Unix(1, 0)
+		if id == "c" {
+			at = time.Unix(2, 0)
+		}
+		if _, err := s.saveTriage(ctx, triagePrefix+id+".json", protocol.TriageItem{ID: id, TraceID: id, CreatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := s.ListTriage(ctx, "")
+	if err != nil || len(items) != 3 || items[0].ID != "c" || items[1].ID != "a" || items[2].ID != "b" {
+		t.Fatal(items, err)
+	}
+	o := &protocol.Oracle{Expected: "user@demo.org", Rubric: "13800138000", RubricItems: []protocol.RubricItem{{ID: "q", Level: "bad", Description: "user@demo.org"}}}
+	if _, err := s.DecideTriage(ctx, "a", "approved", o); err == nil {
+		t.Fatal("accepted invalid rubric")
+	}
+	o.RubricItems[0].Level = "essential"
+	item, err := s.DecideTriage(ctx, "a", "approved", o)
+	if err != nil || item.Oracle.Expected != "[email]" || item.Oracle.Rubric != "[phone]" || item.Oracle.RubricItems[0].Description != "[email]" || o.RubricItems[0].Description != "user@demo.org" {
+		t.Fatal(item, err)
+	}
+}
+
+func TestDraftWithoutJudge(t *testing.T) {
+	s := &Service{}
+	_, err := s.DraftRubrics(context.Background(), protocol.DraftRubricsRequest{JudgeModel: "judge", Cases: []protocol.EvalCase{{ID: "a"}}})
+	if err == nil || !strings.Contains(err.Error(), "judge") {
+		t.Fatal(err)
 	}
 }
 
@@ -192,7 +233,8 @@ func TestOnlineMetrics(t *testing.T) {
 	if err := e.ProcessBatch(context.Background(), []*kgo.Record{{Value: []byte(`{"trace_id":"id","event_type":"request_finished"}`)}}); err != nil {
 		t.Fatal(err)
 	}
-	s := &Service{OnlineEval: e}
+	s := &Service{OnlineEval: e, Registry: prometheus.NewRegistry()}
+	s.Handler()
 	if metrics := call(t, s.Handler(), "GET", "/metrics", "", 200); !strings.Contains(metrics, "evohelix_online_eval_samples_total") {
 		t.Fatal(metrics)
 	}

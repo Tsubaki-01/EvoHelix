@@ -141,7 +141,11 @@ func (c Client) Do(ctx context.Context, req Request) (*http.Response, error) {
 			Message string
 		}
 	}
-	_ = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&detail)
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	_ = json.Unmarshal(raw, &detail)
+	if detail.Error.Message == "" {
+		detail.Error.Message = strings.TrimSpace(string(raw))
+	}
 	retry := res.Header.Get("Retry-After")
 	var after time.Duration
 	if secs, err := strconv.Atoi(retry); err == nil {
@@ -167,7 +171,11 @@ func (c Client) Complete(ctx context.Context, req Request) (Completion, error) {
 		}
 		Usage Usage
 	}
-	if err = json.NewDecoder(res.Body).Decode(&body); err != nil {
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		return Completion{}, err
+	}
+	if err = json.Unmarshal(raw, &body); err != nil {
 		return Completion{}, err
 	}
 	if len(body.Choices) == 0 {

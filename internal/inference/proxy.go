@@ -52,6 +52,10 @@ func proxyError(w http.ResponseWriter, status int, code, message string) {
 func (p *Proxy) chat(w http.ResponseWriter, r *http.Request) {
 	var req model.Request
 	if err := platform.DecodeJSON(r, &req); err != nil {
+		if errors.Is(err, platform.ErrBodyTooLarge) {
+			platform.WriteDecodeError(w, err, err.Error())
+			return
+		}
 		proxyError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -101,7 +105,11 @@ func (p *Proxy) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	comp, err := p.Bus.SubmitSync(ctx, lane, sessionKey, req)
 	if err != nil {
-		proxyError(w, http.StatusBadGateway, "inference_error", err.Error())
+		status := http.StatusBadGateway
+		if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		proxyError(w, status, "inference_error", err.Error())
 		return
 	}
 	if meter {

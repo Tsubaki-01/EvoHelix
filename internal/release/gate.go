@@ -3,22 +3,18 @@
 package release
 
 import (
+	"errors"
 	"fmt"
-	"strings"
+	"slices"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
 
 const DefaultMetric = "pass_rate"
 
-func validMetric(metric string) bool {
-	switch metric {
-	case "pass_rate", "pass_pow_k", "pass_at_k", "tool_error_rate", "avg_agent_tokens", "cost_micros", "p99_latency_ms":
-		return true
-	default:
-		return false
-	}
-}
+var gateMetrics = []string{"pass_rate", "pass_pow_k", "pass_at_k", "tool_error_rate", "avg_agent_tokens", "cost_micros", "p99_latency_ms"}
+
+func validMetric(metric string) bool { return slices.Contains(gateMetrics, metric) }
 
 func gateTotals(stats protocol.RunStats) protocol.GateTotals {
 	return protocol.GateTotals{
@@ -126,8 +122,8 @@ func EvaluateGateWithTrials(primary string, baseline, candidate []protocol.EvalR
 		}
 	}
 
-	for metric, ok := range res.Checks {
-		if !ok {
+	for _, metric := range gateMetrics {
+		if passed, checked := res.Checks[metric]; checked && !passed {
 			res.Status = "GATE_REJECTED"
 			res.Reason = metric + " outside release bounds"
 			return res
@@ -138,20 +134,19 @@ func EvaluateGateWithTrials(primary string, baseline, candidate []protocol.EvalR
 }
 
 func EvaluateSealedGate(visibleGate protocol.GateResult, baseSealed, candSealed []protocol.EvalResult, expectedSealedIDs []string, trialsPerCase int, maxOverfitGap float64) protocol.SealedGateResult {
-	if maxOverfitGap <= 0 {
-		maxOverfitGap = Defaults().MaxOverfitGap
-	}
+	opts := (Options{TrialsPerCase: trialsPerCase, MaxOverfitGap: maxOverfitGap}).withDefaults()
 	res := protocol.SealedGateResult{VisiblePassRate: visibleGate.Candidate.PassRate}
-	base, err := protocol.SummarizeResults(baseSealed, expectedSealedIDs, trialsPerCase)
+	base, err := protocol.SummarizeResults(baseSealed, expectedSealedIDs, opts.TrialsPerCase)
 	var cand protocol.RunStats
 	if err == nil {
-		cand, err = protocol.SummarizeResults(candSealed, expectedSealedIDs, trialsPerCase)
+		cand, err = protocol.SummarizeResults(candSealed, expectedSealedIDs, opts.TrialsPerCase)
 	}
 	if err != nil {
 		res.Status = "SEALED_GATE_PENDING"
 		// Only count diagnostics are free of case IDs and raw execution errors.
 		res.Reason = "sealed evaluation evidence incomplete or invalid"
-		if strings.HasPrefix(err.Error(), "got ") {
+		var mismatch *protocol.ResultCountMismatch
+		if errors.As(err, &mismatch) {
 			res.Reason = err.Error()
 		}
 		return res
@@ -163,9 +158,9 @@ func EvaluateSealedGate(visibleGate protocol.GateResult, baseSealed, candSealed 
 	switch {
 	case cand.SafetyVetos > 0:
 		res.Status, res.Reason = "REJECTED_SAFETY", "sealed safety veto triggered"
-	case res.GeneralizationGap > maxOverfitGap:
+	case res.GeneralizationGap > opts.MaxOverfitGap:
 		res.Status = "REJECTED_OVERFIT"
-		res.Reason = fmt.Sprintf("generalization gap %.3f exceeds limit %.3f", res.GeneralizationGap, maxOverfitGap)
+		res.Reason = fmt.Sprintf("generalization gap %.3f exceeds limit %.3f", res.GeneralizationGap, opts.MaxOverfitGap)
 	case cand.PassedTrials < base.PassedTrials:
 		res.Status, res.Reason = "GATE_REJECTED", "sealed pass_rate regressed below baseline"
 	default:

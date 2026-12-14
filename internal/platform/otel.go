@@ -201,7 +201,9 @@ func (e *otlpHTTPExporter) ExportSpans(ctx context.Context, spans []sdktrace.Rea
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("OTLP trace export: %s", resp.Status)
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return fmt.Errorf("OTLP trace export: %s: %s", resp.Status, strings.TrimSpace(string(snippet)))
 	}
 	_, err = io.Copy(io.Discard, resp.Body)
 	return err

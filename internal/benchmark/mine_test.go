@@ -94,6 +94,25 @@ func TestScanBadcases(t *testing.T) {
 	}
 }
 
+type countedInputs struct {
+	memoryObjects
+	reads int
+}
+
+func (m *countedInputs) Get(ctx context.Context, key string) ([]byte, error) {
+	m.reads++
+	return m.memoryObjects.Get(ctx, key)
+}
+
+func TestMineReadsInputOnce(t *testing.T) {
+	objects := &countedInputs{memoryObjects: memoryObjects{"obj": []byte("user@demo.org")}}
+	s := Service{Objects: objects, ClickHouse: clickHouseRows(t, `{"trace_id":"a","event_type":"request_finished","input_ref":"obj","semantic_fail":1,"recent":1,"error_type":"timeout"}`)}
+	report, err := s.Mine(context.Background(), protocol.MineRequest{})
+	if err != nil || report.TotalScanned != 2 || objects.reads != 1 || report.Clusters[0].RepresentativeInput != "[email]" {
+		t.Fatal(report, objects.reads, err)
+	}
+}
+
 func TestMineFreezeAndTrigger(t *testing.T) {
 	var rows strings.Builder
 	req := protocol.MineRequest{WindowSeconds: 120, ParentVersion: "base", DatasetVersion: "visible", JudgeVersion: "j1", SealedDatasetRef: "holdout", Annotations: map[string]protocol.CaseAnnotation{}}

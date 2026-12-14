@@ -18,7 +18,7 @@ def run(r):
     duration, warmup = (25, 5) if r.args.quick else (180, 20)
     concurrency = min(32, r.args.concurrency) if r.args.quick else r.args.concurrency
     r.configure({"mock-llm": mock_env("1000ms", "2000ms"), "gateway": {
-        "QUEUE_TRANSPORT_ENABLED": "0", "ROUTING_ENABLED": "0", "PPROF_ADDR": ":6060", "SLOW_THRESHOLD": "6s"}})
+        "ROUTING_ENABLED": "0", "PPROF_ADDR": ":6060", "SLOW_THRESHOLD": "6s"}})
     results = {}
     for mode, budget in (("off", 256<<20), ("optimized", 256<<20), ("optimized", 32<<20)):
         label = f"{mode}-{budget}"
@@ -84,19 +84,26 @@ def run(r):
     delta = results[f"optimized-{256<<20}"]["ttft_ms"]["p99"]-results[f"off-{256<<20}"]["ttft_ms"]["p99"]
     r.report.update(delta_ttft_p99_ms=delta, active_request_workers=concurrency)
     r.check("ttft_overhead", delta < 1.5)
-    # Force multiple large fields in one high-priority trace and verify object-backed input.
-    trace = uuid.uuid4().hex
-    r.api("gateway", "/v1/agent", {"session_id": r.id+"-oversized", "input": "x"*(512<<10),
-          "tools": [{"name": "read", "args": {"id": "large", "size": 512<<10}},
-                    {"name": "read", "args": {"id": "large-2", "size": 512<<10}},
-                    {"name": "read", "args": {"id": "failed", "fail": True}}]},
-          headers={"traceparent": f"00-{trace}-0123456789abcdef-01"})
-    r.wait(lambda: captured(r, [trace]) == 1, "oversized event ingested")
-    rows = json.loads(r.ck(f"SELECT input_ref,tools FROM traces WHERE trace_id={sql(trace)} AND event_type='request_finished' FORMAT JSON"))["data"]
+    check_oversized(r)
+
+
+def check_oversized(r):
+    # The gateway captures request inputs. Tool response bodies stay with the agent.
+    inputs = {uuid.uuid4().hex: "x"*(size << 10) for size in (128, 256, 512)}
+    for trace, payload in inputs.items():
+        tools = [{"name": "read", "args": {"id": "failed", "fail": True}}]
+        if len(payload) == 512 << 10:
+            tools += [{"name": "read", "args": {"id": f"large-{i}", "size": 512 << 10}} for i in range(2)]
+        r.api("gateway", "/v1/agent", {"session_id": r.id+"-oversized", "input": payload, "tools": tools},
+              headers={"traceparent": f"00-{trace}-0123456789abcdef-01"})
+    r.wait(lambda: captured(r, list(inputs)) == len(inputs), "oversized events ingested")
+    ids = ",".join(map(sql, inputs))
+    rows = json.loads(r.ck(f"SELECT trace_id,input_ref FROM traces WHERE trace_id IN ({ids}) "
+                           "AND event_type='request_finished' FORMAT JSON"))["data"]
     r.raw["oversized"] = rows
-    refs = [row["input_ref"] for row in rows if row["input_ref"]]
-    refs += [tool["body_ref"] for row in rows for tool in json.loads(row["tools"]) if tool.get("body_ref")]
-    r.check("oversized_offload", len(refs) >= 3 and all(len(r.object(ref)) > 65536 for ref in refs))
+    refs = {row["trace_id"]: row["input_ref"] for row in rows}
+    r.check("oversized_offload", all(refs.get(trace) and r.object(refs[trace]) == payload.encode()
+                                     for trace, payload in inputs.items()))
     sentinel = uuid.uuid4().hex
     r.api("gateway", "/v1/agent", {"session_id": r.id+"-after-oversized", "input": "normal request",
           "tools": [{"name": "read", "args": {"fail": True}}]},

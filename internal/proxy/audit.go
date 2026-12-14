@@ -15,13 +15,13 @@ type OverlayStore interface {
 	OverlayRead(executionID, tool string, args json.RawMessage, base []byte) ([]byte, bool)
 }
 
-// WriteAudit keeps writes in arrival order and evicts whole executions FIFO.
-type WriteAudit struct {
+// writeAudit keeps writes in arrival order and evicts whole executions FIFO.
+type writeAudit struct {
 	mu          sync.RWMutex
 	byExecution fifoMap[string, []protocol.WriteIntent]
 }
 
-func (a *WriteAudit) record(in Invocation, source string) {
+func (a *writeAudit) record(in Invocation, source string) {
 	args := bytes.Clone(in.Args)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -32,7 +32,7 @@ func (a *WriteAudit) record(in Invocation, source string) {
 	a.byExecution.set(in.Execution, rows)
 }
 
-func (a *WriteAudit) writes(id string) []protocol.WriteIntent {
+func (a *writeAudit) writes(id string) []protocol.WriteIntent {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	rows := a.byExecution.values[id]

@@ -90,9 +90,10 @@ func (g *Gateway) resolveRoute(w http.ResponseWriter, meta requestMeta) (protoco
 	var cfg protocol.ConfigEnvelope
 	var revision int64
 	if g.Router != nil {
-		snap := g.Router.Current()
-		route.Version, route.Cohort, cfg = snap.Choose(meta.SessionID)
-		route.Release, route.Stage, revision = snap.Release, snap.Ratio, snap.Revision
+		if snap := g.Router.Current(); snap != nil {
+			route.Version, route.Cohort, cfg = snap.Choose(meta.SessionID)
+			route.Release, route.Stage, revision = snap.Release, snap.Ratio, snap.Revision
+		}
 	}
 	cfg.Model = cmp.Or(cfg.Model, meta.Model, "gpt4o")
 	w.Header().Set("X-Route-Revision", strconv.FormatInt(revision, 10))
@@ -177,7 +178,7 @@ func (g *Gateway) forward(r *http.Request, raw []byte, route http.Header, sessio
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"Content-Type", "X-Replay-Mode", "X-Recording-Set", "X-Case-ID", "X-Execution-ID", "X-Config-Ref"} {
+	for _, name := range []string{"Content-Type", "X-Replay-Mode", "X-Recording-Set", "X-Case-ID", "X-Source-Trace", "X-Execution-ID", "X-Config-Ref"} {
 		if value := r.Header.Get(name); value != "" {
 			req.Header.Set(name, value)
 		}

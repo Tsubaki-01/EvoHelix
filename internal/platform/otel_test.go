@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -37,6 +39,23 @@ func TestTracingOutlivesAuxiliaryServer(t *testing.T) {
 	defer span.End()
 	if span.IsRecording() {
 		t.Error("process cleanup left tracing active")
+	}
+}
+
+func TestOTLPErrorSnippet(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(502)
+		w.Write([]byte("upstream " + strings.Repeat("x", 1024) + "end"))
+	}))
+	defer srv.Close()
+	tp := sdktrace.NewTracerProvider()
+	defer tp.Shutdown(context.Background())
+	_, span := tp.Tracer("test").Start(context.Background(), "request")
+	span.End()
+	exporter := otlpHTTPExporter{endpoint: srv.URL, client: srv.Client()}
+	err := exporter.ExportSpans(context.Background(), []sdktrace.ReadOnlySpan{span.(sdktrace.ReadOnlySpan)})
+	if err == nil || !strings.Contains(err.Error(), "upstream") || strings.Contains(err.Error(), "end") {
+		t.Fatal(err)
 	}
 }
 

@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 
@@ -61,12 +63,13 @@ func (s *Service) Diagnostics(ctx context.Context, jobID string) (protocol.JobDi
 			continue
 		}
 		raw, err := s.Objects.Get(ctx, r.ArtifactsRef)
-		if err != nil {
-			return d, err
-		}
 		var artifacts protocol.InvokeArtifacts
-		if err := json.Unmarshal(raw, &artifacts); err != nil {
-			return d, fmt.Errorf("%s: %w", r.ArtifactsRef, err)
+		if err == nil {
+			err = json.Unmarshal(raw, &artifacts)
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "benchmark.artifact_skipped", "ref", r.ArtifactsRef, "error", err)
+			continue
 		}
 		for _, step := range artifacts.Steps {
 			if step.Tool == "" || (step.Status < 400 && step.Error == "") {
@@ -97,6 +100,9 @@ func (s *Service) DraftRubrics(ctx context.Context, req protocol.DraftRubricsReq
 	var resp protocol.DraftRubricsResponse
 	if req.JudgeModel == "" || len(req.Cases) == 0 {
 		return resp, invalidInput("judge_model and cases required")
+	}
+	if s.Judge == nil {
+		return resp, errors.New("rubric judge is not configured")
 	}
 	judge := evalJudge(s.Judge)
 	for _, c := range req.Cases {

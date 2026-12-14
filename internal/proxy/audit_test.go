@@ -131,7 +131,7 @@ func TestOverlayStore(t *testing.T) {
 }
 
 func TestWriteAuditFIFO(t *testing.T) {
-	var audit WriteAudit
+	var audit writeAudit
 	args := json.RawMessage(`{"id":1}`)
 	for i := range 4096 {
 		audit.record(Invocation{Execution: fmt.Sprint(i), Args: args}, "L1")

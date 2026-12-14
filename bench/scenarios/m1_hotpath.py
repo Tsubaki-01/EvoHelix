@@ -4,8 +4,7 @@ from .common import counter_diff, metric, mock_env
 
 
 def run(r):
-    r.configure({"mock-llm": mock_env(), "gateway": {"QUEUE_TRANSPORT_ENABLED": "0",
-                 "ROUTING_ENABLED": "0", "PPROF_ADDR": ":6060", "COLLECTOR_MODE": "off"}})
+    r.configure({"mock-llm": mock_env(), "gateway": {"ROUTING_ENABLED": "0", "PPROF_ADDR": ":6060", "COLLECTOR_MODE": "off"}})
     duration, warmup = (5, 2) if r.args.quick else (30, 20)
     common = dict(concurrency=256, duration=f"{duration}s", warmup=f"{warmup}s", payload_bytes=1024, seed=19)
     ceiling = r.load("hotpath", "closed-loop", rate=0, **common)

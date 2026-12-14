@@ -199,7 +199,11 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 		req.Budget = *c.Budget
 	}
 	if req.Budget.TimeoutSeconds <= 0 {
-		req.Budget.TimeoutSeconds = int(math.Ceil(e.AgentTimeout.Seconds()))
+		timeout := e.AgentTimeout
+		if timeout <= 0 {
+			timeout = 5 * time.Minute
+		}
+		req.Budget.TimeoutSeconds = int(math.Ceil(timeout.Seconds()))
 	}
 	if req.Budget.MaxCostMicros > 0 {
 		req.InjectHeaders["X-EvoHelix-Max-Cost-Micros"] = strconv.FormatInt(req.Budget.MaxCostMicros, 10)
@@ -208,6 +212,10 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 	if err != nil {
 		return state, err
 	}
+	state.Artifacts = &resp.Artifacts
+	state.ToolCalls = resp.ToolCalls
+	state.ToolErrors = resp.ToolErrors
+	state.Sources = resp.Sources
 	if resp.Status != "ok" {
 		state.ExecutionError = cmp.Or(resp.Error, resp.Status)
 	} else {
@@ -215,10 +223,6 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 		if len(c.Oracle.WriteIntents) > 0 {
 			state.AgentExecutionID = id
 		}
-		state.Artifacts = &resp.Artifacts
-		state.ToolCalls = resp.ToolCalls
-		state.ToolErrors = resp.ToolErrors
-		state.Sources = resp.Sources
 	}
 	if e.FetchUsage != nil {
 		u, err := e.FetchUsage(ctx, id)
@@ -294,13 +298,17 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 
 	carrier := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(ctx, carrier)
+	timeout := e.ModelTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
 	waitReq := protocol.InferenceRequest{
 		RequestID:   fmt.Sprintf("%s/%d/%d", task.ID, task.Attempt, task.Step),
 		Lane:        protocol.LaneEval,
 		Provider:    e.providerFor(reqInput.Model),
 		ModelID:     reqInput.Model,
 		Input:       reqInput,
-		Deadline:    time.Now().Add(e.ModelTimeout),
+		Deadline:    time.Now().Add(timeout),
 		Traceparent: carrier.Get("traceparent"),
 	}
 	waitReq.SetTaskMeta(task.ID, task.Attempt, task.Step, "judge")

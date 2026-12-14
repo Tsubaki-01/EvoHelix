@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,25 +55,66 @@ func TestSSETiming(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+func TestSSEDrainsAfterDone(t *testing.T) {
+	addresses := make(chan string, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addresses <- r.RemoteAddr
+		w.Write([]byte("data: [DONE]\n\n" + strings.Repeat(" ", 64<<10)))
+	}))
+	defer srv.Close()
+	for i := range 2 {
+		if s := execute(srv.Client(), options{url: srv.URL, stream: true}, uint64(i), ""); s.Error != "" {
+			t.Fatal(s)
+		}
+	}
+	if <-addresses != <-addresses {
+		t.Fatal("SSE connection not reused")
+	}
+}
+
 func TestReplayHeaders(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/tools/read" || r.Header.Get("X-Case-ID") != "case-000001" || r.Header.Get("X-Occurrence") != "0" {
 			t.Error(r.URL, r.Header)
 		}
-		w.Header().Set("X-Replay-Source", "L1")
+		w.Header().Set("X-Replay-Source", "mock_write")
 		w.Write([]byte("{}"))
 	}))
 	defer srv.Close()
 	s := execute(srv.Client(), options{command: "replay", url: srv.URL, tool: "read", cases: 2, mode: "replay", set: "test"}, 3, "")
-	if s.Source != "L1" {
+	if s.Source != "mock_write" {
 		t.Fatal(s)
 	}
 }
+func TestProcCPU(t *testing.T) {
+	for _, raw := range []string{"missing", "1 (short) R 0", "1 (bad) R 0 0 0 0 0 0 0 0 0 0 bad 1"} {
+		if _, err := processCPU(raw); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	if got, err := processCPU("1 (a ) b) R 0 0 0 0 0 0 0 0 0 0 125 25"); err != nil || got != 1.5 {
+		t.Fatal(got, err)
+	}
+}
+
+func TestPhaseMergesAllWorkers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	got := phase(srv.Client(), options{command: "replay", url: srv.URL, cases: 1, requests: 101, concurrency: 8}, 0, "")
+	seen := map[string]bool{}
+	for _, row := range got.rows {
+		seen[row.Trace] = true
+	}
+	if len(got.rows) != 101 || len(seen) != 101 {
+		t.Fatal(len(got.rows), len(seen))
+	}
+}
+
 func TestDroppedArrivalsAndErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { time.Sleep(20 * time.Millisecond); w.WriteHeader(503) }))
 	defer srv.Close()
-	rows, dropped, _, _ := phase(srv.Client(), options{url: srv.URL, payload: 1, concurrency: 1, rate: 500}, 60*time.Millisecond, "")
-	if dropped == 0 || len(rows) == 0 || rows[0].Error == "" {
-		t.Fatal(dropped, rows)
+	result := phase(srv.Client(), options{url: srv.URL, payload: 1, concurrency: 1, rate: 500}, 60*time.Millisecond, "")
+	if result.dropped == 0 || len(result.rows) == 0 || result.rows[0].Error == "" {
+		t.Fatal(result)
 	}
 }

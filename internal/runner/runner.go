@@ -3,7 +3,6 @@ package runner
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
 
@@ -41,14 +41,22 @@ func (r HTTPRunner) Invoke(ctx context.Context, req protocol.InvokeRequest) (pro
 		return out, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := cmp.Or(r.HTTP, http.DefaultClient).Do(httpReq)
+	client := r.HTTP
+	if client == nil {
+		client = platform.Client(0)
+	}
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return out, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	const maxBody = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return out, err
+	}
+	if len(raw) > maxBody {
+		return out, errors.New("invoke response body too large (limit 16 MiB)")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return out, fmt.Errorf("invoke HTTP %d: %s", resp.StatusCode, raw)

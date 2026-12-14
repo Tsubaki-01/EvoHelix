@@ -66,7 +66,7 @@ func TestSlowRegression(t *testing.T) {
 }
 
 func TestStageHealth(t *testing.T) {
-	control := Cohort{Completed: 100, P99: 100}
+	control := Cohort{Completed: 100, P99: 100, Calls: 100}
 	for _, tc := range []struct {
 		name      string
 		candidate Cohort
@@ -76,6 +76,7 @@ func TestStageHealth(t *testing.T) {
 		{"below breaker floor but outside promotion tolerance", Cohort{Completed: 100, Errors: 2, P99: 100}, false},
 		{"p99 regression", Cohort{Completed: 100, P99: 111}, false},
 		{"no candidate traffic", Cohort{}, false},
+		{"tool regression", Cohort{Completed: 100, Calls: 100, ToolErrors: 2}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isStageHealthy(Observation{Control: control, Candidate: tc.candidate}, Defaults()); got != tc.healthy {

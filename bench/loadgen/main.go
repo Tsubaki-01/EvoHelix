@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/metrics"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,6 +109,93 @@ type sample struct {
 	Anomaly bool    `json:"anomaly"`
 }
 
+func postRequest(url string, body any) (*http.Request, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	return http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
+}
+
+func replayRequest(o options, id uint64, trace string) (*http.Request, error) {
+	caseID := fmt.Sprintf("case-%06d", id%uint64(o.cases))
+	body := map[string]any{"id": caseID, "query": "find order details", "delay_ms": 200}
+	if o.tool == "write" {
+		body["delay_ms"] = 300
+	}
+	if o.drift {
+		body["nonce"] = id
+		body["timestamp"] = id + 17
+		if id%2 == 1 {
+			body["query"] = "retrieve order details"
+		}
+	}
+	req, err := postRequest(strings.TrimRight(o.url, "/")+"/tools/"+o.tool, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Replay-Mode", o.mode)
+	req.Header.Set("X-Recording-Set", o.set)
+	req.Header.Set("X-Case-ID", caseID)
+	req.Header.Set("X-Source-Trace", trace)
+	req.Header.Set("X-Occurrence", "0")
+	return req, nil
+}
+
+func agentRequest(o options, id uint64, session string, fail, slow bool) (*http.Request, error) {
+	body := map[string]any{"session_id": session, "input": strings.Repeat(string('a'+rune(mix(id^uint64(o.seed))%26)), o.payload), "stream": o.stream}
+	if fail || slow {
+		delay := 0
+		if slow {
+			delay = 1200
+		}
+		body["tools"] = []any{map[string]any{"name": "read", "args": map[string]any{"id": session, "fail": fail, "delay_ms": delay}}}
+	}
+	return postRequest(o.url, body)
+}
+
+func readSSE(body io.Reader, start time.Time, s *sample) error {
+	reader := bufio.NewReader(body)
+	for {
+		line, err := reader.ReadString('\n')
+		if data, ok := strings.CutPrefix(line, "data:"); ok {
+			if s.TTFT < 0 {
+				s.TTFT = float64(time.Since(start)) / float64(time.Millisecond)
+			}
+			if strings.TrimSpace(data) == "[DONE]" {
+				_, err = io.Copy(io.Discard, body)
+				return err
+			}
+		}
+		if err == io.EOF {
+			if s.TTFT < 0 {
+				return fmt.Errorf("SSE ended without a data line")
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func sendFeedback(c *http.Client, url, trace, session string) error {
+	data, _ := json.Marshal(map[string]string{"trace_id": trace, "session_id": session})
+	base, _, _ := strings.Cut(url, "/v1/agent")
+	r, err := c.Post(base+"/v1/feedback", "application/json", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		return err
+	}
+	if r.StatusCode >= 400 {
+		return fmt.Errorf("feedback HTTP %d", r.StatusCode)
+	}
+	return nil
+}
+
 func execute(c *http.Client, o options, id uint64, runID string) sample {
 	s := sample{TTFT: -1}
 	trace := fmt.Sprintf("%016x%016x", mix(uint64(o.seed)^id), mix(id^uint64(o.seed)^0xa73))
@@ -116,82 +204,36 @@ func execute(c *http.Client, o options, id uint64, runID string) sample {
 		trace = runID + trace[16:]
 	}
 	s.Trace = trace
-	fail := chance(o.seed, id, 1, o.fail+o.anomaly)
-	slow := chance(o.seed, id, 2, o.slow)
-	feedback := chance(o.seed, id, 3, o.feedback)
-	s.Anomaly = fail || slow || feedback
-	session := fmt.Sprintf("bench-%d-%d", o.seed, id)
-	body := map[string]any{"session_id": session, "input": strings.Repeat(string('a'+rune(mix(id^uint64(o.seed))%26)), o.payload), "stream": o.stream}
-	url := o.url
+	var req *http.Request
+	var err error
+	var session string
+	var feedback bool
 	if o.command == "replay" {
-		caseID := fmt.Sprintf("case-%06d", id%uint64(o.cases))
-		body = map[string]any{"id": caseID, "query": "find order details", "delay_ms": 200}
-		if o.tool == "write" {
-			body["delay_ms"] = 300
-		}
-		if o.drift {
-			body["nonce"] = id
-			body["timestamp"] = id + 17
-			if id%2 == 1 {
-				body["query"] = "retrieve order details"
-			}
-		}
-		url = strings.TrimRight(url, "/") + "/tools/" + o.tool
-	} else if fail || slow {
-		delay := 0
-		if slow {
-			delay = 1200
-		}
-		body["tools"] = []any{map[string]any{"name": "read", "args": map[string]any{"id": session, "fail": fail, "delay_ms": delay}}}
+		req, err = replayRequest(o, id, trace)
+	} else {
+		fail := chance(o.seed, id, 1, o.fail+o.anomaly)
+		slow := chance(o.seed, id, 2, o.slow)
+		feedback = chance(o.seed, id, 3, o.feedback)
+		s.Anomaly = fail || slow || feedback
+		session = fmt.Sprintf("bench-%d-%d", o.seed, id)
+		req, err = agentRequest(o, id, session, fail, slow)
 	}
-	raw, _ := json.Marshal(body)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
 	if err != nil {
 		s.Error = err.Error()
 		return s
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("traceparent", fmt.Sprintf("00-%s-%016x-01", trace, mix(id+1)))
-	if o.command == "replay" {
-		req.Header.Set("X-Replay-Mode", o.mode)
-		req.Header.Set("X-Recording-Set", o.set)
-		req.Header.Set("X-Case-ID", fmt.Sprintf("case-%06d", id%uint64(o.cases)))
-		req.Header.Set("X-Source-Trace", trace)
-		req.Header.Set("X-Occurrence", "0")
-	}
 	start := time.Now()
 	resp, err := c.Do(req)
 	if err == nil {
 		s.Status = resp.StatusCode
 		s.Source = resp.Header.Get("X-Replay-Source")
-		if s.Source == "mock_write" {
-			s.Source = "write_mock"
-		}
 		if t := resp.Header.Get("X-Trace-ID"); t != "" {
 			s.Trace = t
 		}
-		if o.stream && resp.StatusCode < 400 {
-			reader := bufio.NewReader(resp.Body)
-			for {
-				line, e := reader.ReadString('\n')
-				if strings.HasPrefix(line, "data:") {
-					if s.TTFT < 0 {
-						s.TTFT = float64(time.Since(start)) / float64(time.Millisecond)
-					}
-					if strings.TrimSpace(strings.TrimPrefix(line, "data:")) == "[DONE]" {
-						break
-					}
-				}
-				if e != nil {
-					if e != io.EOF {
-						err = e
-					}
-					break
-				}
-			}
-			if s.TTFT < 0 && err == nil {
-				err = fmt.Errorf("SSE ended without a data line")
-			}
+		if o.stream && s.Status < 400 {
+			err = readSSE(resp.Body, start, &s)
 		} else {
 			_, err = io.Copy(io.Discard, resp.Body)
 		}
@@ -202,26 +244,14 @@ func execute(c *http.Client, o options, id uint64, runID string) sample {
 	}
 	s.Latency = float64(time.Since(start)) / float64(time.Millisecond)
 	if feedback && err == nil {
-		data, _ := json.Marshal(map[string]string{"trace_id": s.Trace, "session_id": session})
-		base := strings.Split(o.url, "/v1/agent")[0]
-		r, e := c.Post(base+"/v1/feedback", "application/json", bytes.NewReader(data))
-		if e != nil {
-			err = e
-		} else {
-			_, e = io.Copy(io.Discard, r.Body)
-			r.Body.Close()
-			if e != nil {
-				err = e
-			} else if r.StatusCode >= 400 {
-				err = fmt.Errorf("feedback HTTP %d", r.StatusCode)
-			}
-		}
+		err = sendFeedback(c, o.url, s.Trace, session)
 	}
 	if err != nil {
 		s.Error = err.Error()
 	}
 	return s
 }
+
 func quantiles(v []float64) map[string]float64 {
 	if len(v) == 0 {
 		return nil
@@ -234,29 +264,49 @@ func quantiles(v []float64) map[string]float64 {
 	q := func(p float64) float64 { return v[int(math.Ceil(p*float64(len(v))))-1] }
 	return map[string]float64{"p50": q(.5), "p95": q(.95), "p99": q(.99), "max": v[len(v)-1], "mean": sum / float64(len(v))}
 }
-func cpuSeconds() float64 {
+
+func cpuSeconds() (float64, error) {
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		// Linux amd64 exports utime/stime in USER_HZ (100 Hz), across all threads.
 		raw, err := os.ReadFile("/proc/self/stat")
 		if err != nil {
-			panic(err)
+			return 0, err
 		}
-		fields := strings.Fields(string(raw)[strings.LastIndex(string(raw), ")")+1:])
-		user, err := strconv.ParseFloat(fields[11], 64)
-		if err != nil {
-			panic(err)
-		}
-		system, err := strconv.ParseFloat(fields[12], 64)
-		if err != nil {
-			panic(err)
-		}
-		return (user + system) / 100
+		return processCPU(string(raw))
 	}
 	s := []metrics.Sample{{Name: "/cpu/classes/total:cpu-seconds"}, {Name: "/cpu/classes/idle:cpu-seconds"}}
 	metrics.Read(s)
-	return s[0].Value.Float64() - s[1].Value.Float64()
+	return s[0].Value.Float64() - s[1].Value.Float64(), nil
 }
-func phase(c *http.Client, o options, d time.Duration, runID string) ([]sample, int64, float64, int) {
+
+func processCPU(raw string) (float64, error) {
+	end := strings.LastIndex(raw, ")")
+	if end < 0 {
+		return 0, fmt.Errorf("invalid /proc/self/stat: missing command terminator")
+	}
+	fields := strings.Fields(raw[end+1:])
+	if len(fields) < 13 {
+		return 0, fmt.Errorf("short /proc/self/stat: %d fields after command", len(fields))
+	}
+	user, err := strconv.ParseFloat(fields[11], 64)
+	if err != nil {
+		return 0, err
+	}
+	system, err := strconv.ParseFloat(fields[12], 64)
+	if err != nil {
+		return 0, err
+	}
+	return (user + system) / 100, nil
+}
+
+type phaseResult struct {
+	rows    []sample
+	dropped int64
+	elapsed float64
+	peak    int
+}
+
+func phase(c *http.Client, o options, d time.Duration, runID string) phaseResult {
 	start := time.Now()
 	end := start.Add(d)
 	jobs := make(chan uint64, o.concurrency)
@@ -264,8 +314,7 @@ func phase(c *http.Client, o options, d time.Duration, runID string) ([]sample, 
 	var wg sync.WaitGroup
 	var next atomic.Uint64
 	var dropped int64
-	var mu sync.Mutex
-	var rows []sample
+	workers := make([][]sample, o.concurrency)
 	var peak atomic.Int64
 	done := make(chan struct{})
 	go func() {
@@ -283,10 +332,12 @@ func phase(c *http.Client, o options, d time.Duration, runID string) ([]sample, 
 			}
 		}
 	}()
-	for w := 0; w < o.concurrency; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var rows []sample
+			defer func() { workers[w] = rows }()
 			for {
 				var id uint64
 				if o.rate > 0 {
@@ -309,9 +360,7 @@ func phase(c *http.Client, o options, d time.Duration, runID string) ([]sample, 
 				if o.rate > 0 {
 					<-slots
 				}
-				mu.Lock()
 				rows = append(rows, row)
-				mu.Unlock()
 			}
 		}()
 	}
@@ -338,24 +387,30 @@ func phase(c *http.Client, o options, d time.Duration, runID string) ([]sample, 
 	}
 	wg.Wait()
 	close(done)
-	return rows, dropped, time.Since(start).Seconds(), int(peak.Load())
+	elapsed := time.Since(start).Seconds()
+	return phaseResult{rows: slices.Concat(workers...), dropped: dropped, elapsed: elapsed, peak: int(peak.Load())}
 }
-func run(o options) map[string]any {
+
+func run(o options) (map[string]any, error) {
 	tr := &http.Transport{MaxIdleConns: o.concurrency * 2, MaxIdleConnsPerHost: o.concurrency, MaxConnsPerHost: o.concurrency, IdleConnTimeout: 90 * time.Second}
 	defer tr.CloseIdleConnections()
 	c := &http.Client{Transport: tr, Timeout: 2 * time.Minute}
 	runID := fmt.Sprintf("%016x", uint64(time.Now().UnixNano()))
 	warmupErrors := 0
 	if o.warmup > 0 {
-		warm, _, _, _ := phase(c, o, o.warmup, "f"+runID[1:])
-		for _, row := range warm {
+		warm := phase(c, o, o.warmup, "f"+runID[1:])
+		for _, row := range warm.rows {
 			if row.Error != "" {
 				warmupErrors++
 			}
 		}
 	}
-	cpu := cpuSeconds()
-	rows, dropped, elapsed, peak := phase(c, o, o.duration, runID)
+	cpu, err := cpuSeconds()
+	if err != nil {
+		return nil, err
+	}
+	result := phase(c, o, o.duration, runID)
+	rows, elapsed := result.rows, result.elapsed
 	codes := map[int]int{}
 	tiers := map[string]int{}
 	ids := map[string]bool{}
@@ -386,20 +441,29 @@ func run(o options) map[string]any {
 		traces = append(traces, id)
 	}
 	sort.Strings(traces)
-	cpuUsed := cpuSeconds() - cpu
+	cpuEnd, err := cpuSeconds()
+	if err != nil {
+		return nil, err
+	}
+	cpuUsed := cpuEnd - cpu
 	cpuSource := "Go runtime active CPU estimate (local non-Linux-amd64 execution)"
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		cpuSource = "/proc/self/stat utime+stime, USER_HZ=100"
 	}
-	return map[string]any{"target_qps": o.rate, "achieved_qps": float64(len(rows)) / elapsed, "completed": len(rows), "errors": errors, "warmup_errors": warmupErrors, "status_codes": codes, "dropped_arrivals": dropped, "latency_ms": quantiles(lat), "ttft_ms": quantiles(ttft), "anomaly_trace_ids": traces, "elapsed_s": elapsed, "admission_window_s": o.duration.Seconds(), "cpu_seconds": cpuUsed, "cpu_capacity_fraction": cpuUsed / elapsed / float64(runtime.GOMAXPROCS(0)), "cpu_measurement": cpuSource, "max_goroutines": peak, "tiers": tiers, "error_samples": failures, "seed": o.seed, "concurrency": o.concurrency}
+	return map[string]any{"target_qps": o.rate, "achieved_qps": float64(len(rows)) / elapsed, "completed": len(rows), "errors": errors, "warmup_errors": warmupErrors, "status_codes": codes, "dropped_arrivals": result.dropped, "latency_ms": quantiles(lat), "ttft_ms": quantiles(ttft), "anomaly_trace_ids": traces, "elapsed_s": elapsed, "admission_window_s": o.duration.Seconds(), "cpu_seconds": cpuUsed, "cpu_capacity_fraction": cpuUsed / elapsed / float64(runtime.GOMAXPROCS(0)), "cpu_measurement": cpuSource, "max_goroutines": result.peak, "tiers": tiers, "error_samples": failures, "seed": o.seed, "concurrency": o.concurrency}, nil
 }
+
 func main() {
 	o, err := parse(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	result := run(o)
+	result, err := run(o)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	var w io.Writer = os.Stdout
 	if o.out != "" {
 		f, e := os.Create(o.out)
