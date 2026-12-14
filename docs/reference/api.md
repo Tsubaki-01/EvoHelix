@@ -108,7 +108,7 @@ Forwards a non-streaming OpenAI Chat Completions request (preserving `tools`, `t
   - `X-EvoHelix-Execution-ID` — Attempt-scoped execution ID (e.g., `task-1/2`) for authoritative Redis metering (`inference:usage:<id>`).
   - `X-EvoHelix-Session-ID` — Kafka partition key (defaults to `X-EvoHelix-Execution-ID` or random UUID).
   - `X-EvoHelix-Max-Cost-Micros` — Positive integer micro-dollar ceiling; returns `429 Too Many Requests` (`{"error":{"code":"budget_exceeded","message":"..."}}`) once accumulated `cost_micros >= max`.
-- **Status Codes:** `200 OK`, `400 Bad Request` (invalid request, unknown lane, or `stream: true`), `404 Not Found` (unregistered model), `429 Too Many Requests` (`budget_exceeded`), `502 Bad Gateway`.
+- **Status Codes:** `200 OK`, `400 Bad Request` (invalid request, unknown lane, or `stream: true`), `404 Not Found` (unregistered model), `413 Request Entity Too Large`, `429 Too Many Requests` (`budget_exceeded`), `502 Bad Gateway`, `504 Gateway Timeout`.
 
 ### `GET /internal/executions/{id}/usage`
 
@@ -150,7 +150,7 @@ Intercepts HTTP tool invocations for recording (`record`) or three-tier determin
 - **Response Headers:**
   - `X-Replay-Source` — Resolution tier: `record`, `L1`, `L2`, `mock_write`, or `live_read`.
   - Forwarded headers when present: `Content-Type`, `ETag`, `Retry-After`, `X-Tool-Version`.
-- **Status Codes:** Upstream/recorded status on success; `400 Bad Request`, `404 Not Found` (unknown tool or unsealed set), `409 Conflict` (recording into an already-sealed set), `502 Bad Gateway`, `504 Gateway Timeout`.
+- **Status Codes:** Upstream/recorded status on success; `400 Bad Request` (missing required headers, unknown mode, or malformed JSON object), `404 Not Found` (unknown tool or unsealed set), `409 Conflict` (recording into an already-sealed set), `413 Request Entity Too Large`, `502 Bad Gateway`, `504 Gateway Timeout`.
 
 ### `POST /recordings/{set}/seal`
 
@@ -289,11 +289,11 @@ Creates a paired cross-model-capable release with optional two-stage L3 sealed g
 
 ### `GET /releases/{id}`
 
-Returns the `config_releases` row (with `sealed_baseline_job_id` and `sealed_candidate_job_id` stripped; `sealed_gate_result` exposes aggregate verdict & gap only, zero per-case details) plus ordered `history` entries.
+Returns the `config_releases` row (with `sealed_baseline_job_id`, `sealed_candidate_job_id`, and internal `sealed_gate_result.job_pair` stripped; `sealed_gate_result` exposes aggregate verdict & gap only, zero per-case details) plus ordered `history` entries (`404 Not Found` if missing).
 
 ### `POST /releases/{id}/promote`
 
-Manually approves promotion past a stage guarded by `options.manual_at`.
+Manually approves promotion past a stage guarded by `options.manual_at`. Returns `404 Not Found` if missing and `409 Conflict` when the release is not in `CANARY` status or `expected_stage` does not match the current ratio.
 
 ### `POST /gateway-seconds`
 
@@ -342,6 +342,7 @@ Unified fake runner backed by `test/fakes/{mockllm,demotools,mockagent,mockoptim
 ### `mock-agent` (`:8082`)
 
 - **`POST /v1/invoke`**: Minimal Go `TargetAgent` SPI test double (see [Double-SPI Integration Reference](./spi.md)). Executes `req.Tools` against `req.Endpoints.ToolProxyURL` and calls `req.Endpoints.LLMBaseURL` while forwarding `req.InjectHeaders`.
+- **`POST /v1/agent`**: Minimal online edge test double backing local `gateway` (`UPSTREAM_URL`) smoke & benchmark runs—forwards `tools` through `replay-proxy` (when `X-Replay-Mode` is set) or `demo-tools`, emits `X-Tool-Calls` / `X-Tool-Errors` headers, and streams JSON or SSE chunks from `mock-llm`.
 
 ### `mock-optimizer` (`:8091`)
 
@@ -349,9 +350,8 @@ Unified fake runner backed by `test/fakes/{mockllm,demotools,mockagent,mockoptim
 
 ### `mock-llm`
 
-- **`POST /v1/chat/completions`**: OpenAI-compatible chat completions endpoint (both JSON and `stream: true` 3-chunk SSE) guarded by an in-memory continuous dual RPM/TPM token bucket. Special system prompt prefixes:
-  - `EVOHELIX_JUDGE:` returns `{"score":1}` when `answer` contains `expected`, else `{"score":0}`.
-  - `EVOHELIX_EVOLVE:` returns a deterministic improved system prompt for prompt-rewrite / optimizer tests.
+- **`POST /v1/chat/completions`**: OpenAI-compatible chat completions endpoint (both JSON and `stream: true` 3-chunk SSE) guarded by an in-memory continuous dual RPM/TPM token bucket. Special system prompt prefix:
+  - `EVOHELIX_JUDGE:` returns `{"score":1}` when `output` (or legacy `answer`) contains `expected`, else `{"score":0}`.
   - Status codes: `200 OK`, `400 Bad Request` (`max_tokens` outside `0..4096` or empty messages), `404 Not Found` (unregistered model), `429 Too Many Requests` (with `Retry-After` header).
 - **`GET /metrics`**: Exposes `evohelix_mock_requests_total`, `evohelix_mock_429_total`, `evohelix_mock_completed_total`, and `evohelix_mock_actual_tokens_total`.
 

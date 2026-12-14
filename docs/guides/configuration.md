@@ -38,8 +38,8 @@ Shared across all services that connect to infrastructure backends:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `:8080` | HTTP listen address (`/v1/agent`, `/v1/feedback`, `/metrics`) |
-| `UPSTREAM_URL` | `http://localhost:8082/v1/agent` | Downstream external online Agent HTTP/SSE endpoint (point to your external online agent; note local `testbed mock-agent` serves offline `TargetAgent` SPI `/v1/invoke`) |
-| `COLLECTOR_MODE` | `optimized` | `optimized` enables dual Vyukov ring + WAL collector; `off` disables trace capture (used for A/B baseline overhead benchmarks) |
+| `UPSTREAM_URL` | `http://localhost:8082/v1/agent` | Downstream online Agent HTTP/SSE endpoint (Compose defaults to the `testbed mock-agent` online test double; point to your external online Agent in production) |
+| `COLLECTOR_MODE` | `optimized` | Collector mode (`optimized`, `on`, or `off`; invalid values fail fast on startup; `off` disables trace capture for A/B overhead benchmarks) |
 | `COLLECTOR_BUDGET_BYTES` | `268435456` (`256 MiB`) | Positive `int64` hard byte ceiling for in-memory trace capture; top `10%` is reserved for high-priority anomalies |
 | `WAL_DIR` | `var/gateway-wal` | Local directory for crash-safe framed binary WAL segments (`512 MiB` max, `128 MiB` high-priority reserve) |
 | `SLOW_THRESHOLD` | `1s` | Go duration above which requests are classified as high-priority anomalies (`100%` tail-sampled) |
@@ -126,7 +126,6 @@ Shared across all services that connect to infrastructure backends:
 | `BENCHMARK_MIN_TRIGGER_COUNT` | `10` | Minimum mined badcases required to fire the `RSIOptimizer` webhook automatically |
 | `PARENT_VERSION` / `SEALED_DATASET_REF` | `""` | Optional parent config version and opaque sealed dataset reference passed in periodic webhook triggers |
 | `SLOW_THRESHOLD` | `1s` | Latency threshold (ms) used for ClickHouse slow-trace mining and online semantic health scoring |
-| `TOOL_POLICIES_FILE` | `""` *(built-in defaults)* | Optional JSON tool policy file used to recognize registered tool names during badcase mining |
 | `ONLINE_EVAL_ENABLED` | `false` | Enable independent Kafka consumer group `evohelix-online-eval` on `prod.traces` |
 | `ONLINE_EVAL_SAMPLE_RATE` | `0.05` | Deterministic trace sampling fraction in `[0, 1]` for online semantic evaluation |
 | `ONLINE_EVAL_JUDGE_MODEL` | `gpt4o` | Judge model ID for optional domain static Rubric evaluation on sampled online traces |
@@ -183,7 +182,7 @@ By default, `model.LoadRegistryFromEnv()` registers two local mock models (`gpt4
 
 ## 4. Configuring Tool Replay Policies (`TOOL_POLICIES_FILE`)
 
-Point `TOOL_POLICIES_FILE` on `replay-proxy` and `benchmark-service` to a JSON array of `ToolPolicy` definitions:
+Point `TOOL_POLICIES_FILE` on `replay-proxy` to a JSON array of `ToolPolicy` definitions:
 
 ```json
 [

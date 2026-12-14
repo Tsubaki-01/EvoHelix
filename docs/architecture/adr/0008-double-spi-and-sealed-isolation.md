@@ -51,7 +51,7 @@ We establish EvoHelix as a **100% pure platform** enforcing four architectural b
 - **Trade-offs**:
   - `SessionOverlay` and `WriteAudit` are in-process bounded FIFO structures (`4,096` executions) on `replay-proxy`; multi-replica deployments should use sticky routing by `X-Execution-ID` when pairing write-intent assertions with overlay reads.
   - `inference-proxy` enforces `X-EvoHelix-Max-Cost-Micros` pre-call, so the final in-flight turn can slightly exceed the cap before subsequent turns receive `429`.
-  - Legacy `mock-agent` `/v1/agent` endpoints are replaced by `/v1/invoke`; online gateway end-to-end benchmarks targeting `/v1/agent` should attach an external agent upstream.
+  - `testbed mock-agent` remains strictly a minimal CI/local test double exposing `/v1/invoke` (offline `TargetAgent` SPI) and a thin `/v1/agent` pass-through double for local gateway smoke/benchmark runs; production deployments attach external agents to both endpoints.
 
 ## Verification
 

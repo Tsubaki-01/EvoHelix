@@ -102,7 +102,7 @@ curl -s "$TOOLS/counts"
 # Expected: {"read":1,"write":1}
 ```
 
-> **Online traffic & implicit feedback note:** For live production serving through `gateway` (`POST $GW/v1/agent`), configure `UPSTREAM_URL` to point to your external online Agent HTTP/SSE endpoint (local `testbed mock-agent` implements only the offline `TargetAgent` SPI at `POST /v1/invoke`). You can test implicit feedback ingestion into ClickHouse immediately via `POST $GW/v1/feedback`:
+> **Online traffic & implicit feedback note:** `gateway` (`POST $GW/v1/agent`) proxies live SSE/JSON traffic to `UPSTREAM_URL` (Compose defaults to `testbed mock-agent`'s minimal `/v1/agent` test double; in production point `UPSTREAM_URL` to your external online Agent). You can also test implicit feedback ingestion into ClickHouse via `POST $GW/v1/feedback`:
 >
 > ```bash
 > curl -s -X POST "$GW/v1/feedback" \
