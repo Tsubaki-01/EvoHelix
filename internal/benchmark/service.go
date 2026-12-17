@@ -22,12 +22,17 @@ type Service struct {
 	Scheduler         SchedulerClient
 	Optimizer         OptimizerClient
 	Judge             *model.Client
+	EmbeddingModel    string
+	DedupThreshold    float64
+	ClusterThreshold  float64
+	MaxDedupFamilies  int
 	OnlineEval        *OnlineEvaluator
 	PlatformEndpoints protocol.PlatformEndpoints
 	SlowThresholdMS   int64
 	MinTriggerCount   int
 	Registry          *prometheus.Registry
 
+	familyMu    sync.Mutex
 	triageMu    sync.Mutex
 	metricsOnce sync.Once
 }

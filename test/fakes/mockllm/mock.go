@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"math"
 	"net/http"
@@ -57,6 +58,7 @@ func (m *Mock) Handler() http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", m.chat)
+	mux.HandleFunc("POST /v1/embeddings", m.embeddings)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	return mux
 }
@@ -222,9 +224,13 @@ func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	m.complete(req.Model, usage.TotalTokens)
+}
+
+func (m *Mock) complete(name string, tokens int) {
 	m.mu.Lock()
-	m.buckets[req.Model].completed++
-	m.buckets[req.Model].tokens += int64(usage.TotalTokens)
+	m.buckets[name].completed++
+	m.buckets[name].tokens += int64(tokens)
 	m.mu.Unlock()
 }
 
@@ -281,4 +287,56 @@ func (m *Mock) writeStream(
 		return false
 	}
 	return ctrl.Flush() == nil
+}
+
+func (m *Mock) embeddings(w http.ResponseWriter, r *http.Request) {
+	var req model.EmbeddingRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model == "" || len(req.Input) == 0 || len(req.Input) > model.MaxEmbeddingBatch {
+		writeMockError(w, 400, "invalid_request", "supply model and 1..128 inputs")
+		return
+	}
+	if _, ok := m.limits[req.Model]; !ok {
+		writeMockError(w, 404, "model_not_found", req.Model)
+		return
+	}
+	cost := model.ReserveEmbeddingTokens(req.Input)
+	if retry, _ := m.reserve(req.Model, cost); retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		writeMockError(w, 429, "rate_limit", "model RPM or TPM exhausted")
+		return
+	}
+	out := model.EmbeddingResponse{Object: "list", Model: req.Model, Usage: model.Usage{PromptTokens: cost, TotalTokens: cost}}
+	for i, s := range req.Input {
+		out.Data = append(out.Data, model.EmbeddingData{Object: "embedding", Index: i, Embedding: trigrams(s)})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if json.NewEncoder(w).Encode(out) == nil {
+		m.complete(req.Model, cost)
+	}
+}
+
+func trigrams(input string) []float64 {
+	text := []rune(strings.ToLower(strings.Join(strings.Fields(input), " ")))
+	v := make([]float64, 64)
+	width := min(3, len(text))
+	h := fnv.New32a()
+	for i := 0; i+width <= len(text); i++ {
+		h.Reset()
+		h.Write([]byte(string(text[i : i+width])))
+		code := h.Sum32()
+		v[code%64] += 1 - 2*float64(code>>31)
+	}
+	var norm float64
+	for _, x := range v {
+		norm += x * x
+	}
+	if norm == 0 {
+		v[h.Sum32()%64] = 1
+		return v
+	}
+	norm = math.Sqrt(norm)
+	for i := range v {
+		v[i] /= norm
+	}
+	return v
 }

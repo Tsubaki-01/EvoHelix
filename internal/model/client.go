@@ -2,11 +2,13 @@ package model
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -111,11 +113,15 @@ func (e *HTTPError) Error() string {
 
 // Do returns a successful HTTP response whose Body the caller must close.
 func (c Client) Do(ctx context.Context, req Request) (*http.Response, error) {
-	b, err := json.Marshal(req)
+	return c.post(ctx, "/chat/completions", req)
+}
+
+func (c Client) post(ctx context.Context, path string, payload any) (*http.Response, error) {
+	b, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/chat/completions", bytes.NewReader(b))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+path, bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
@@ -186,4 +192,73 @@ func (c Client) Complete(ctx context.Context, req Request) (Completion, error) {
 		Model: body.Model, Content: choice.Message.Content, Usage: body.Usage,
 		ToolCalls: choice.Message.ToolCalls, FinishReason: choice.FinishReason,
 	}, nil
+}
+
+const MaxEmbeddingBatch = 128
+
+type EmbeddingRequest struct {
+	Model string   `json:"model"`
+	Input []string `json:"input"`
+}
+
+func (req *EmbeddingRequest) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Model string
+		Input json.RawMessage
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	req.Model = raw.Model
+	if len(raw.Input) > 0 && raw.Input[0] == '"' {
+		var single string
+		if err := json.Unmarshal(raw.Input, &single); err != nil {
+			return err
+		}
+		req.Input = []string{single}
+		return nil
+	}
+	return json.Unmarshal(raw.Input, &req.Input)
+}
+
+type EmbeddingData struct {
+	Object    string    `json:"object,omitempty"`
+	Index     int       `json:"index"`
+	Embedding []float64 `json:"embedding"`
+}
+type EmbeddingResponse struct {
+	Object string          `json:"object,omitempty"`
+	Model  string          `json:"model"`
+	Data   []EmbeddingData `json:"data"`
+	Usage  Usage           `json:"usage"`
+}
+
+func ReserveEmbeddingTokens(inputs []string) int {
+	total := 0
+	for _, s := range inputs {
+		total += max(1, countTokens(s))
+	}
+	return total
+}
+
+func (c Client) Embed(ctx context.Context, req EmbeddingRequest) (EmbeddingResponse, error) {
+	res, err := c.post(ctx, "/embeddings", req)
+	if err != nil {
+		return EmbeddingResponse{}, err
+	}
+	defer res.Body.Close()
+	var out EmbeddingResponse
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return EmbeddingResponse{}, err
+	}
+	if len(out.Data) != len(req.Input) {
+		return EmbeddingResponse{}, fmt.Errorf("got %d embeddings for %d inputs", len(out.Data), len(req.Input))
+	}
+	slices.SortFunc(out.Data, func(a, b EmbeddingData) int { return cmp.Compare(a.Index, b.Index) })
+	for i, d := range out.Data {
+		if d.Index != i {
+			return EmbeddingResponse{}, fmt.Errorf("embedding index %d, expected %d", d.Index, i)
+		}
+	}
+	return out, nil
 }

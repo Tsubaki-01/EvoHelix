@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
@@ -222,5 +223,90 @@ func TestProxyBackendErrors(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 502 || body.Error.Code != tc.code || publishes != tc.publishes {
 			t.Fatalf("publishes=%d response=%d %s", publishes, w.Code, w.Body)
 		}
+	}
+}
+
+type embeddingQuota struct {
+	wait          time.Duration
+	calls, tokens int
+	cancel        context.CancelFunc
+}
+
+func (q *embeddingQuota) Reserve(_ context.Context, _, _ string, _ model.Limits, tokens int) (time.Duration, error) {
+	q.calls++
+	q.tokens = tokens
+	if q.cancel != nil {
+		q.cancel()
+	}
+	return q.wait, nil
+}
+
+func TestDirectEmbedding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/embeddings" {
+			t.Error(r.URL)
+		}
+		var req model.EmbeddingRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if req.Input[0] == "busy" {
+			w.Header().Set("Retry-After", "7")
+			http.Error(w, "busy", 429)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[1]}],"usage":{"prompt_tokens":2,"total_tokens":2}}`)
+	}))
+	defer srv.Close()
+	t.Setenv("MODELS_CONFIG", "")
+	t.Setenv("MODEL_BASE_URL", srv.URL+"/v1")
+	models, err := model.LoadRegistryFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, cache := newMuxRedis(t)
+	q := &embeddingQuota{}
+	h := (&Proxy{Models: models, Cache: cache, Limiter: q}).Handler()
+	post := func(ctx context.Context, input, budget string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/embeddings", strings.NewReader(`{"model":"gpt4o","input":`+input+`}`)).WithContext(ctx)
+		r.Header.Set("X-EvoHelix-Execution-ID", "emb")
+		r.Header.Set("X-EvoHelix-Max-Cost-Micros", budget)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	ctx := context.Background()
+	for _, input := range []string{`[]`, `[` + strings.Repeat(`"x",`, 128) + `"x"]`} {
+		if w := post(ctx, input, ""); w.Code != 400 {
+			t.Fatal(w.Code)
+		}
+	}
+	if w := post(ctx, `"hello"`, "1"); w.Code != 200 || q.tokens != 2 || !strings.Contains(w.Body.String(), `"object":"list"`) {
+		t.Fatal(w.Code, w.Body, q)
+	}
+	key := usagePrefix + "emb"
+	fields, err := cache.HGetAll(ctx, key).Result()
+	ttl, _ := db.values.Load("ttl:" + key)
+	if err != nil || fields["prompt_tokens"] != "2" || fields["total_tokens"] != "2" || fields["llm_turns"] != "1" || ttl != "86400" {
+		t.Fatal(fields, ttl, err)
+	}
+	if w := post(ctx, `"hello"`, "1"); w.Code != 429 || !strings.Contains(w.Body.String(), "budget_exceeded") || q.calls != 1 {
+		t.Fatal(w.Code, w.Body)
+	}
+	q.wait = 6 * time.Second
+	if w := post(ctx, `"x"`, ""); w.Code != 429 || w.Header().Get("Retry-After") != "6" {
+		t.Fatal(w.Code, w.Header())
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	q.wait = time.Second
+	q.cancel = cancel
+	if w := post(canceled, `"x"`, ""); w.Body.Len() != 0 || q.calls != 3 {
+		t.Fatal(w.Body, q)
+	}
+	q.cancel = nil
+	q.wait = 0
+	if w := post(ctx, `"busy"`, ""); w.Code != 429 || w.Header().Get("Retry-After") != "7" {
+		t.Fatal(w.Code, w.Header())
 	}
 }

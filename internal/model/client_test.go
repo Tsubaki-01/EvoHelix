@@ -62,3 +62,18 @@ func TestClientDefaultHTTPReusesConnection(t *testing.T) {
 		t.Fatalf("new TCP connections = %d, want 1", got)
 	}
 }
+
+func TestEmbedOrdering(t *testing.T) {
+	for _, data := range []string{`[{"index":1,"embedding":[2]},{"index":0,"embedding":[1]}]`, `[{"index":0},{"index":0}]`, `[]`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"data":`+data+`}`) }))
+		res, err := (Client{BaseURL: srv.URL}).Embed(context.Background(), EmbeddingRequest{Input: []string{"", "hello"}})
+		srv.Close()
+		if strings.Contains(data, "embedding") {
+			if err != nil || res.Data[0].Embedding[0] != 1 || ReserveEmbeddingTokens([]string{"", "hello"}) != 3 {
+				t.Fatal(res, err)
+			}
+		} else if err == nil {
+			t.Fatal(data)
+		}
+	}
+}

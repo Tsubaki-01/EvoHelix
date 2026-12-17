@@ -13,6 +13,8 @@ type PlatformEndpoints struct {
 }
 
 type FailureCluster struct {
+	SemanticLabel       string   `json:"semantic_label,omitempty"`
+	FamilyCount         int      `json:"family_count,omitempty"`
 	ErrorType           string   `json:"error_type"`
 	ToolName            string   `json:"tool_name"`
 	SignalType          string   `json:"signal_type"`

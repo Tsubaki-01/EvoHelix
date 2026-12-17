@@ -50,6 +50,14 @@ func onlineConfig(slowMS int64) (benchmark.OnlineEvalConfig, error) {
 }
 
 func run() error {
+	dedup, err := strconv.ParseFloat(platform.Env("EMBEDDING_DEDUP_THRESHOLD", "0.90"), 64)
+	if err != nil || !(dedup > 0 && dedup <= 1) {
+		return errors.New("EMBEDDING_DEDUP_THRESHOLD must be in (0, 1]")
+	}
+	cluster, err := strconv.ParseFloat(platform.Env("EMBEDDING_CLUSTER_THRESHOLD", "0.75"), 64)
+	if err != nil || !(cluster > 0 && cluster <= dedup) {
+		return errors.New("EMBEDDING_CLUSTER_THRESHOLD must be positive and <= EMBEDDING_DEDUP_THRESHOLD")
+	}
 	objects, err := storage.OpenObjects(storage.MinIOConfigFromEnv())
 	if err != nil {
 		return err
@@ -78,6 +86,10 @@ func run() error {
 		base += "/v1"
 	}
 	s := &benchmark.Service{
+		EmbeddingModel:    os.Getenv("EMBEDDING_MODEL"),
+		DedupThreshold:    dedup,
+		ClusterThreshold:  cluster,
+		MaxDedupFamilies:  5000,
 		ClickHouse:        storage.NewClickHouse(storage.ClickHouseConfigFromEnv(), client),
 		Objects:           objects,
 		PlatformEndpoints: endpoints,

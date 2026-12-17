@@ -53,7 +53,7 @@ func clickHouseRows(t *testing.T, rows string) *storage.ClickHouse {
 		if err != nil {
 			t.Error(err)
 		}
-		for _, clause := range []string{"FROM traces", "FROM trace_evaluations", "semantic_fail = 1", "evaluated_at >=", "loop_detected = 1", "event_type = 'feedback'", "signal_type != ''", "correction_text", "latency_ms >=", "JSONExtractArrayRaw(tools)", "FORMAT JSONEachRow"} {
+		for _, clause := range []string{"FROM traces", "FROM trace_evaluations", "argMax(rubric_results, evaluated_at)", "semantic_fail = 1", "evaluated_at >=", "loop_detected = 1", "event_type = 'feedback'", "signal_type != ''", "correction_text", "latency_ms >=", "JSONExtractArrayRaw(tools)", "FORMAT JSONEachRow"} {
 			if !strings.Contains(string(q), clause) {
 				t.Errorf("missing %s in %s", clause, q)
 			}
@@ -249,4 +249,11 @@ func TestMineHTTPFailures(t *testing.T) {
 	}
 	s.Optimizer = HTTPOptimizerClient{BaseURL: scheduler.URL}
 	call(t, h, "POST", "/v2/benchmark/mine", `{"annotations":{"t":{"oracle":{"expected":"ok"}}},"trigger_optimizer":true}`, 409)
+}
+
+func TestFailedRubrics(t *testing.T) {
+	rows, err := ScanBadcases(context.Background(), clickHouseRows(t, `{"trace_id":"r","event_type":"request_finished","semantic_fail":1,"rubric_results":"[{\"id\":\"ok\",\"passed\":true},{\"id\":\"first\",\"evidence\":\"missing\"},{\"id\":\"second\",\"evidence\":\"late\"}]"}`), 60, 100)
+	if err != nil || len(rows) != 1 || rows[0].FailedRubricID != "first" || rows[0].FailureContext != "first: missing | second: late" {
+		t.Fatal(rows, err)
+	}
 }

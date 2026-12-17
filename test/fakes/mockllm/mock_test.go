@@ -1,6 +1,7 @@
 package mockllm
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -77,5 +78,36 @@ func TestChatRateLimit(t *testing.T) {
 		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), `"code":"rate_limit"`) {
 			t.Fatalf("limits %+v: %d %s", limits, w.Code, w.Body)
 		}
+	}
+}
+
+func TestEmbeddingVectors(t *testing.T) {
+	m := New(map[string]model.Limits{"test": {RPM: 1, TPM: 6000}})
+	srv := httptest.NewServer(m.Handler())
+	defer srv.Close()
+	client := model.Client{BaseURL: srv.URL + "/v1"}
+	const a = "please return the latest shipment tracking number for my online purchase"
+	req := model.EmbeddingRequest{Model: "test", Input: []string{a, strings.ToUpper(a), a + "!", "winter forest snow and pine trees", "\u732b"}}
+	res, err := client.Embed(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dot := func(i, j int) float64 {
+		var sum float64
+		for k, x := range res.Data[i].Embedding {
+			sum += x * res.Data[j].Embedding[k]
+		}
+		return sum
+	}
+	for i, v := range res.Data {
+		if len(v.Embedding) != 64 || dot(i, i) < .999999 || dot(i, i) > 1.000001 {
+			t.Fatal(i, v)
+		}
+	}
+	if !reflect.DeepEqual(res.Data[0].Embedding, res.Data[1].Embedding) || dot(0, 2) < .9 || dot(0, 3) > .35 {
+		t.Fatal(dot(0, 2), dot(0, 3))
+	}
+	if _, err = client.Embed(context.Background(), req); err == nil || err.(*model.HTTPError).Status != 429 {
+		t.Fatal(err)
 	}
 }

@@ -28,7 +28,7 @@ func run() error {
 	defer infBus.Close()
 	reg := prometheus.NewRegistry()
 	infBus.RegisterMetrics(reg)
-	proxy := &inference.Proxy{Bus: infBus, Models: models, Cache: cache, Registry: reg}
+	proxy := &inference.Proxy{Bus: infBus, Models: models, Cache: cache, Limiter: inference.RedisQuotaLimiter{Client: cache}, Registry: reg}
 
 	ctx, cancel := platform.Signal()
 	defer cancel()

@@ -65,6 +65,8 @@ func maskOracle(o protocol.Oracle) protocol.Oracle {
 }
 
 type Badcase struct {
+	FailedRubricID string `json:"failed_rubric_id,omitempty"`
+	FailureContext string `json:"failure_context,omitempty"`
 	TraceID        string `json:"trace_id"`
 	ErrorType      string `json:"error_type"`
 	ToolName       string `json:"tool_name"`
@@ -77,13 +79,14 @@ type Badcase struct {
 
 type traceRow struct {
 	Badcase
-	EventType    string `json:"event_type"`
-	Tools        string `json:"tools"`
-	Status       string `json:"status"`
-	Slow         uint8  `json:"slow"`
-	LoopDetected uint8  `json:"loop_detected"`
-	SemanticFail uint8  `json:"semantic_fail"`
-	Recent       uint8  `json:"recent"`
+	EventType     string `json:"event_type"`
+	Tools         string `json:"tools"`
+	Status        string `json:"status"`
+	Slow          uint8  `json:"slow"`
+	LoopDetected  uint8  `json:"loop_detected"`
+	RubricResults string `json:"rubric_results"`
+	SemanticFail  uint8  `json:"semantic_fail"`
+	Recent        uint8  `json:"recent"`
 }
 
 func ScanBadcases(ctx context.Context, ck *storage.ClickHouse, windowSeconds int, slowThresholdMS int64) ([]Badcase, error) {
@@ -97,21 +100,21 @@ func ScanBadcases(ctx context.Context, ck *storage.ClickHouse, windowSeconds int
 	query := fmt.Sprintf(`
 WITH now() - INTERVAL %[1]d SECOND AS cutoff,
 suspects AS (
-  SELECT trace_id, 0 AS semantic FROM traces
+  SELECT trace_id, 0 AS semantic, '' AS rubric_results FROM traces
   WHERE occurred_at >= cutoff AND (
     error_type != '' OR status = 'error' OR latency_ms >= %[2]d
     OR loop_detected = 1 OR event_type = 'feedback' OR signal_type != ''
     OR arrayExists(x -> JSONExtractString(x,'error_type') != '' OR JSONExtractInt(x,'status') >= 400, JSONExtractArrayRaw(tools))
   )
   UNION ALL
-  SELECT trace_id, 1 AS semantic FROM trace_evaluations
-  WHERE evaluated_at >= cutoff AND semantic_fail = 1
+  SELECT trace_id, 1 AS semantic, argMax(rubric_results, evaluated_at) AS rubric_results FROM trace_evaluations
+  WHERE evaluated_at >= cutoff AND semantic_fail = 1 GROUP BY trace_id
 )
 SELECT event_id, trace_id, event_type, error_type, tool_name, signal_type, correction_text,
-       input, input_ref, recording_set_id, tools, status, loop_detected, semantic_fail,
+       input, input_ref, recording_set_id, tools, status, loop_detected, semantic_fail, rubric_results,
        toUInt8(latency_ms >= %[2]d) AS slow, toUInt8(occurred_at >= cutoff) AS recent
 FROM traces
-INNER JOIN (SELECT trace_id, max(semantic) AS semantic_fail FROM suspects GROUP BY trace_id) USING (trace_id)
+INNER JOIN (SELECT trace_id, max(semantic) AS semantic_fail, max(rubric_results) AS rubric_results FROM suspects GROUP BY trace_id) USING (trace_id)
 WHERE occurred_at >= cutoff OR event_type = 'request_finished'
 ORDER BY occurred_at, event_id
 LIMIT 1 BY event_id
@@ -145,10 +148,25 @@ FORMAT JSONEachRow`, windowSeconds, slowThresholdMS)
 			b.Input, b.InputRef, b.RecordingSetID = src.Input, src.InputRef, src.RecordingSetID
 		}
 		if ev.SemanticFail != 0 && ev.EventType == "request_finished" {
-			bad = append(bad, Badcase{
+			semantic := Badcase{
 				TraceID: b.TraceID, Input: b.Input, InputRef: b.InputRef,
 				RecordingSetID: b.RecordingSetID, ErrorType: "semantic_fail",
-			})
+			}
+			if ev.RubricResults != "" {
+				var results []protocol.RubricItemResult
+				if err := json.Unmarshal([]byte(ev.RubricResults), &results); err != nil {
+					return nil, fmt.Errorf("trace %s rubric_results: %w", b.TraceID, err)
+				}
+				var failed []string
+				for _, item := range results {
+					if !item.Passed {
+						semantic.FailedRubricID = cmp.Or(semantic.FailedRubricID, item.ID)
+						failed = append(failed, item.ID+": "+item.Evidence)
+					}
+				}
+				semantic.FailureContext = strings.Join(failed, " | ")
+			}
+			bad = append(bad, semantic)
 		}
 		if ev.Recent == 0 {
 			continue
@@ -217,7 +235,8 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 	seen := map[string]bool{}
 	inputs := map[string]string{}
 	dataset := protocol.Dataset{JudgeVersion: req.JudgeVersion}
-	for _, b := range rows {
+	for i := range rows {
+		b := &rows[i]
 		if b.InputRef != "" {
 			input, ok := inputs[b.InputRef]
 			if !ok {
@@ -233,7 +252,19 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 			b.Input = MaskPII(b.Input)
 		}
 		b.CorrectionText = MaskPII(b.CorrectionText)
-		addCluster(&report, clusters, b)
+		b.FailureContext = MaskPII(b.FailureContext)
+	}
+	var assignments []assignment
+	if s.EmbeddingModel != "" && s.Judge != nil && len(rows) > 0 {
+		assignments, report.Clusters, err = s.embedFailures(ctx, rows)
+		if err != nil {
+			return report, err
+		}
+	}
+	for i, b := range rows {
+		if assignments == nil {
+			addCluster(&report, clusters, b)
+		}
 
 		ann := req.Annotations[b.TraceID]
 		if !ann.Oracle.HasScoringRule() || b.Input == "" {
@@ -246,12 +277,20 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 			}
 			continue
 		}
-		identity := normalizedIdentity(b.Input)
+		var identity string
+		var train bool
+		if assignments != nil {
+			identity = assignments[i].id
+			train = assignments[i].split == "train"
+		} else {
+			identity = normalizedIdentity(b.Input)
+			train = trainingIdentity(identity)
+		}
 		if seen[identity] {
 			continue
 		}
 		seen[identity] = true
-		if trainingIdentity(identity) {
+		if train {
 			report.TrainingSplit = append(report.TrainingSplit, b.TraceID)
 			continue
 		}
