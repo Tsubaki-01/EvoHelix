@@ -110,6 +110,14 @@ Forwards a non-streaming OpenAI Chat Completions request (preserving `tools`, `t
   - `X-EvoHelix-Max-Cost-Micros` — Positive integer micro-dollar ceiling; returns `429 Too Many Requests` (`{"error":{"code":"budget_exceeded","message":"..."}}`) once accumulated `cost_micros >= max`.
 - **Status Codes:** `200 OK`, `400 Bad Request` (invalid request, unknown lane, or `stream: true`), `404 Not Found` (unregistered model), `413 Request Entity Too Large`, `429 Too Many Requests` (`budget_exceeded`), `502 Bad Gateway`, `504 Gateway Timeout`.
 
+### `POST /v1/embeddings`
+
+Direct OpenAI-compatible embeddings endpoint (**bypasses the Kafka chat bus** to keep multi-megabyte embedding batches off online reply channels) while enforcing distributed `RedisQuotaLimiter` RPM/TPM buckets and authoritative `inference:usage:<id>` budget/cost metering.
+
+- **Request Body (`application/json`):** `{"model": "...", "input": "single text" | ["text-1", ...]}` (1 to `128` inputs per request).
+- **Optional Request Headers:** `X-EvoHelix-Execution-ID`, `X-EvoHelix-Max-Cost-Micros` (`429 budget_exceeded` when exhausted).
+- **Status Codes:** `200 OK`, `400 Bad Request` (missing model or batch outside `1..128`), `404 Not Found` (unregistered model), `413 Request Entity Too Large`, `429 Too Many Requests` (`rate_limit` with `Retry-After` or `budget_exceeded`), `502 Bad Gateway`, `504 Gateway Timeout`.
+
 ### `GET /internal/executions/{id}/usage`
 
 Returns authoritative metered `protocol.ExecutionUsage` from Redis for execution `{id}` (supports attempt-scoped IDs containing `/` such as `task-1/2` and URL-encoded `%2F`):
@@ -160,7 +168,7 @@ Acquires an exclusive PostgreSQL transaction advisory lock on `{set}`, sorts all
 
 ### `GET /v2/executions/{id}/writes`
 
-Returns the ordered JSON array of `protocol.WriteIntent` records captured during replay mode for execution `{id}` (supports attempt-scoped IDs containing `/` such as `task-1/2` or URL-encoded `%2F`; captures both `L1`-matched writes and `mock_write` intercepts; returns `[]` when none exist; bounded FIFO retention up to `4,096` executions). Replay writes also populate the execution-scoped `SessionOverlay` so subsequent reads within the same `{id}` observe updated fields without mutating sealed recordings.
+Returns the ordered JSON array of `protocol.WriteIntent` records captured during replay mode for execution `{id}` (supports attempt-scoped IDs containing `/` such as `task-1/2` or URL-encoded `%2F`; captures both `L1`-matched writes and `mock_write` intercepts; returns `[]` when none exist). In production (`cmd/replay-proxy`), both `SessionOverlay` (`replay:overlay:{<id>}`) and `WriteAudit` (`replay:audit:{<id>}`) are persisted in shared Redis with TTL `REPLAY_STATE_TTL` (default `2h`) and updated atomically via a single `EVALSHA` Lua script so horizontally scaled replicas observe consistent read-after-write state and complete write audits.
 
 ```json
 [
@@ -176,7 +184,7 @@ Returns the ordered JSON array of `protocol.WriteIntent` records captured during
 ]
 ```
 
-- **Status Codes:** `200 OK`.
+- **Status Codes:** `200 OK`, `502 Bad Gateway` (fail-closed on Redis state failure; `/readyz` pings Redis and returns `503` when unavailable).
 
 ### `GET /metrics`
 
@@ -188,14 +196,14 @@ All dataset, config, and job endpoints are mounted at both `/...` and `/v2/...`.
 
 ### `PUT /v2/datasets/{version}` *(also `PUT /datasets/{version}`)*
 
-Creates an immutable visible evaluation dataset at `datasets/visible/{version}.json` in MinIO (`If-None-Match: *`). Cases support deterministic rules (`pattern`, `schema`, `expected`), structured `rubric_items` (`essential`, `important`, `pitfall`, `veto`), `write_intents`, `prefix_history`, `budget`, and `code` (`files`, `protected_paths`, `overlay_files`, `command`, `timeout_seconds`).
+Creates an immutable visible evaluation dataset at `datasets/visible/{version}.json` in MinIO (`If-None-Match: *`). Cases support deterministic rules (`pattern`, `schema`, `expected`), structured `rubric_items` (`essential`, `important`, `pitfall`, `veto`), `write_intents`, `prefix_history`, `budget`, and `code` (`files`, `protected_paths`, `overlay_files`, `interactive`, `command`, `timeout_seconds`).
 
 - **Status Codes:** `200 OK`, `400 Bad Request`, `409 Conflict`, `413 Request Entity Too Large`.
 
 ### `GET /v2/datasets/{version}` & `GET /v2/datasets/{version}/summary`
 
 - `GET /v2/datasets/{version}` returns the visible `protocol.Dataset` JSON (never serves `datasets/sealed/*`).
-- `GET /v2/datasets/{version}/summary` returns lightweight `protocol.DatasetSummary` consumed by `release-controller`.
+- `GET /v2/datasets/{version}/summary` returns lightweight `protocol.DatasetSummary` (`version`, `case_count`, `case_ids`, `uses_tools`, `uses_judge`, `judge_version`) consumed by `release-controller`.
 
 ### `PUT /v2/configs/{version}` & `GET /v2/configs/{version}`
 
@@ -232,7 +240,15 @@ Returns the visible `eval_jobs` record with `summary` (`pass_rate`, `pass_at_k`,
 
 Stateless micro-evaluation comparison (zero extra PostgreSQL tables):
 - `POST /v2/jobs/ab-compare` accepts `{"dataset_version","baseline_config","candidate_config","trials_per_case","mode","early_abort"}`, submits two normal visible jobs, and returns `{"baseline_job_id","candidate_job_id"}`.
-- `GET /v2/jobs/compare?a=<idA>&b=<idB>` computes `protocol.RunComparison` (`baseline`, `candidate`, `wins`, `losses`, `ties`, `pass_rate_delta`, `pass_pow_k_delta`, `cost_micros_delta`, `p99_delta`). Returns `403 Forbidden` if either job is sealed.
+- `GET /v2/jobs/compare?a=<idA>&b=<idB>` computes `protocol.RunComparison` (`baseline`, `candidate`, `wins`, `losses`, `ties`, `pass_rate_delta`, `pass_pow_k_delta`, `cost_micros_delta`, `p99_delta`, and `significance` via Exact McNemar or Paired Cluster Bootstrap). Returns `403 Forbidden` if either job is sealed.
+
+### Worker Interactive Sandbox Sessions (`cmd/worker` — `:8092`)
+
+When `SANDBOX_ENABLED=true`, each worker exposes `POST /v2/sandbox/sessions/{escaped_execution_id}/exec` authenticated by the one-time 256-bit `X-EvoHelix-Sandbox-Token` header for `CodeSpec.Interactive` cases.
+
+- **Request Body:** `{"command": ["pytest", "-q"], "timeout_seconds": 30}`
+- **Response (`200 OK`):** `{"exit_code": 0, "stdout": "...", "stderr": "...", "timed_out": false, "duration_ms": 142}`
+- **Status Codes:** `200 OK`, `400 Bad Request` (empty command), `401 Unauthorized` (token mismatch), `404 Not Found` (unknown or closed session), `500 Internal Server Error`.
 
 ### `GET /metrics`
 
@@ -270,6 +286,10 @@ Creates a paired cross-model-capable release with optional two-stage L3 sealed g
   "options": {
     "trials_per_case": 3,
     "max_overfit_gap": 0.15,
+    "significance_alpha": 0.05,
+    "min_stat_cases": 20,
+    "low_power_policy": "fallback_deterministic",
+    "non_inferiority_margin": 0.02,
     "observe_seconds": 60,
     "min_samples": 200,
     "error_tolerance": 0.01,
@@ -284,7 +304,8 @@ Creates a paired cross-model-capable release with optional two-stage L3 sealed g
 ```
 
 - `primary_metric`: One of `pass_rate` (default), `pass_pow_k`, `pass_at_k`, `tool_error_rate`, `avg_agent_tokens`, `cost_micros`, `p99_latency_ms`.
-- **Two-Stage Gate Flow:** `GATE_PENDING` (visible jobs) → if failed, immediate `GATE_REJECTED` / `REJECTED_SAFETY` (zero sealed jobs created); if passed and `sealed_dataset_version` is set, expands `is_sealed=true` jobs (`SEALED_GATE_PENDING`) → `READY_FOR_CANARY` / `REJECTED_OVERFIT` / `REJECTED_SAFETY` / `GATE_REJECTED`.
+- **Statistical Gating:** `GateResult.significance` is always computed (`exact_mcnemar` for single-trial `pass_rate`, deterministic `paired_cluster_bootstrap` for multi-trial and continuous metrics, and `ratio_bound` fallback for `p99_latency_ms` below 30 cases). Setting `significance_alpha` (e.g., `0.05`; default `0` retains deterministic gating for small smoke tests) enables statistical enforcement on the primary metric and non-inferiority bounds on secondary metrics; `low_power_policy` controls `"fallback_deterministic"` (default) vs. `"reject"`. When `REQUIRE_JUDGE_CALIBRATION=true` and `summary.uses_judge` is true, uncalibrated, failed, or expired `judge_version` reports are rejected fail-fast (`400`) on creation and (`GATE_REJECTED`, `uncalibrated_judge`) at visible gate evaluation.
+- **Two-Stage Gate Flow:** `GATE_PENDING` (visible jobs) → if failed, immediate `GATE_REJECTED` / `REJECTED_SAFETY` (zero sealed jobs created); if passed and `sealed_dataset_version` is set, expands `is_sealed=true` jobs (`SEALED_GATE_PENDING`) → `READY_FOR_CANARY` / `REJECTED_OVERFIT` / `REJECTED_SAFETY` / `GATE_REJECTED` (returning aggregate `generalization_gap_ci_low`/`generalization_gap_ci_high` and `sealed_significance` with zero case IDs).
 - **Response (`200 OK`):** `{"release_id": "<uuid>"}`.
 
 ### `GET /releases/{id}`
@@ -311,7 +332,11 @@ Pure benchmark, diagnostics, HITL triage, experiment audit, online semantic eval
 
 ### `POST /v2/benchmark/mine`
 
-Scans ClickHouse `traces` and `trace_evaluations` over `window_seconds`, redacts PII (email, 18-digit ID, phone, tokens/secrets), clusters failures, enqueues unannotated leads into MinIO `benchmark/triage/`, freezes an 80% held-out visible dataset via `scheduler` (`PUT /v2/datasets/{version}`), and fires `POST <OPTIMIZER_URL>/v1/optimize` when threshold or `trigger_optimizer: true` is met.
+Scans ClickHouse `traces` and `trace_evaluations` (including failed `rubric_results`) over `window_seconds`, redacts PII (email, 18-digit ID, phone, tokens/secrets), clusters failures, enqueues unannotated leads into MinIO `benchmark/triage/`, freezes an 80% held-out visible dataset via `scheduler` (`PUT /v2/datasets/{version}`), and fires `POST <OPTIMIZER_URL>/v1/optimize` when threshold or `trigger_optimizer: true` is met. When `EMBEDDING_MODEL` is configured, badcases are embedded in batches (`<= 64`) via `inference-proxy` `/v1/embeddings` to assign persistent near-duplicate families in `benchmark/dedup/families.json` (preserving permanent `train`/`eval` splits across mining windows) and split semantic failure modes via Greedy Centroid clustering (`semantic_label`, `family_count`).
+
+### `POST /v2/judge/calibrate` & `GET /v2/judge/calibrations/{version}`
+
+Evaluates a labeled calibration set using the unified Layer 0 Rubric Judge prompt (`protocol.BuildRubricJudgeRequest`) over the `eval` lane and persists an immutable calibration report at `benchmark/calibrations/{judge_version}.json` (`409 Conflict` on duplicate version, `404 Not Found` on missing `GET`). Reports include `confusion` (`tp`, `tn`, `fp`, `fn`), `accuracy`, `tpr`, `tnr`, `cohens_kappa` (`kappa_undefined: true` fails calibration on degenerate sets), `veto_fnr`, `length_bias_rate` (for `bias_trap: "verbose_wrong"`), and `passed`.
 
 ### `GET /v2/jobs/{id}/diagnostics`
 
@@ -353,6 +378,7 @@ Unified fake runner backed by `test/fakes/{mockllm,demotools,mockagent,mockoptim
 - **`POST /v1/chat/completions`**: OpenAI-compatible chat completions endpoint (both JSON and `stream: true` 3-chunk SSE) guarded by an in-memory continuous dual RPM/TPM token bucket. Special system prompt prefix:
   - `EVOHELIX_JUDGE:` returns `{"score":1}` when `output` (or legacy `answer`) contains `expected`, else `{"score":0}`.
   - Status codes: `200 OK`, `400 Bad Request` (`max_tokens` outside `0..4096` or empty messages), `404 Not Found` (unregistered model), `429 Too Many Requests` (with `Retry-After` header).
+- **`POST /v1/embeddings`**: Deterministic 64-dimensional unit-vector embeddings via character 3-gram feature hashing (`1..128` inputs per batch, dual RPM/TPM quota enforced) for reproducible local and CI semantic clustering tests.
 - **`GET /metrics`**: Exposes `evohelix_mock_requests_total`, `evohelix_mock_429_total`, `evohelix_mock_completed_total`, and `evohelix_mock_actual_tokens_total`.
 
 ### `demo-tools`

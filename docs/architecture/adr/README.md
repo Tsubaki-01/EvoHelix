@@ -14,6 +14,7 @@ This directory documents the major engineering decisions in **EvoHelix**—captu
 | [ADR-0006](./0006-dual-path-canary-and-offline-gate.md) | Paired 4-Metric Offline Gate & Fast/Slow Dual-Path Canary Rollback | Accepted | `internal/release`, `internal/configcenter` |
 | [ADR-0007](./0007-high-concurrency-ha-cloud-native-hardening.md) | High-Concurrency, High-Availability & Cloud-Native Production Hardening | Accepted | `internal/inference`, `internal/collector`, `internal/proxy`, `internal/configcenter`, `internal/platform`, `internal/sandbox`, `deploy/k8s/` |
 | [ADR-0008](./0008-double-spi-and-sealed-isolation.md) | Pure-Platform Double-SPI Architecture, Standalone Inference Proxy & Compile-Time Sealed Isolation | Accepted | `internal/protocol`, `internal/runner`, `internal/inference`, `cmd/inference-proxy`, `internal/eval`, `internal/proxy`, `internal/release`, `internal/benchmark`, `cmd/benchmark-service` |
+| [ADR-0009](./0009-statistical-gating-meta-eval-and-interactive-sandbox.md) | Stateless Replay State, Statistical Gating, Judge Meta-Eval, Semantic Clustering & Interactive Sandbox SPI | Accepted | `internal/proxy`, `internal/protocol`, `internal/release`, `internal/inference`, `internal/benchmark`, `internal/sandbox`, `internal/eval`, `cmd/worker`, `sdk/python` |
 
 ## Adding a New ADR
 

@@ -53,7 +53,7 @@ Shared across all services that connect to infrastructure backends:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LISTEN_ADDR` | `:8089` | HTTP listen address (`/v1/chat/completions`, `/internal/executions/{id}/usage`, `/metrics`, `/healthz`, `/readyz`) |
+| `LISTEN_ADDR` | `:8089` | HTTP listen address (`/v1/chat/completions`, `/v1/embeddings`, `/internal/executions/{id}/usage`, `/metrics`, `/healthz`, `/readyz`) |
 | `MODELS_CONFIG` | `""` *(built-in local models)* | JSON array of `model.Spec` entries including per-million token pricing (`input_price_per_million_micros`, `output_price_per_million_micros`) |
 | `MODEL_BASE_URL` | `http://localhost:18080/v1` | Fallback provider URL when `MODELS_CONFIG` is unset |
 
@@ -61,9 +61,10 @@ Shared across all services that connect to infrastructure backends:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LISTEN_ADDR` | `:8084` | HTTP listen address (`/tools/{name}`, `/recordings/{set}/seal`, `/metrics`) |
+| `LISTEN_ADDR` | `:8084` | HTTP listen address (`/tools/{name}`, `/recordings/{set}/seal`, `/v2/executions/{id}/writes`, `/metrics`, `/healthz`, `/readyz` with Redis ping) |
 | `TOOLS_URL` | `http://localhost:8083` | Live downstream tool backend base URL (used in `record` mode and `L3_live_read` fallback) |
 | `TOOL_POLICIES_FILE` | `""` *(built-in defaults)* | Path to JSON tool policies file (see Section 4 below) |
+| `REPLAY_STATE_TTL` | `2h` | Positive Go duration TTL for shared Redis replay state (`replay:overlay:{id}` and `replay:audit:{id}`), renewed on every write |
 
 ### `cmd/scheduler`
 
@@ -92,6 +93,10 @@ Shared across all services that connect to infrastructure backends:
 | `WORKER_DRAIN_TIMEOUT` | `90s` | Maximum graceful drain wait on `SIGTERM` before canceling in-flight invocations and releasing PG leases (match K8s `terminationGracePeriodSeconds: 120`) |
 | `SANDBOX_ENABLED` | `false` | Enable executing `code` assertions via the Kubernetes sandbox pool |
 | `SANDBOX_NAMESPACE` / `SANDBOX_IMAGE` / `SANDBOX_MODE` / `SANDBOX_CAPACITY` / `SANDBOX_MAX_TIMEOUT_SECONDS` | Same as `scheduler` | Sandbox pool client settings (worker uses `SharedInformer` to claim warm pods) |
+| `SANDBOX_SESSION_ADDR` | `:8092` | Worker HTTP listen address for interactive sandbox session execution (`POST /v2/sandbox/sessions/{id}/exec`) when `SANDBOX_ENABLED=true` |
+| `SANDBOX_SESSION_ADVERTISE_URL` | `""` *(auto from `POD_IP` or `127.0.0.1`)* | Explicit base URL advertised in `InvokeEndpoints.SandboxExecURL` (for Compose/local setups) |
+| `POD_IP` | `""` *(K8s Downward API `status.podIP`)* | Pod IP used to construct direct peer-to-peer `http://<POD_IP>:<port>` session URLs in Kubernetes |
+| `SANDBOX_RLIMIT_AS_MB` / `SANDBOX_RLIMIT_NPROC` | `128` / `32` | Per-process virtual memory (MiB) and process-count `rlimit` enforced inside `deploy/k8s/sandbox/run.py` |
 | `WORKER_METRICS_ADDR` | `""` *(disabled)* | Optional Prometheus `/metrics` listen address (e.g., `:8090` in K8s) |
 
 ### `cmd/model-consumer`
@@ -109,6 +114,9 @@ Shared across all services that connect to infrastructure backends:
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `:8088` | HTTP listen address (`/releases`, `/releases/{id}`, `/releases/{id}/promote`, `/gateway-seconds`, `/metrics`) |
 | `SCHEDULER_URL` | `http://localhost:8081` | Scheduler HTTP base URL for `GET /datasets/{version}/summary` |
+| `BENCHMARK_SERVICE_URL` | `http://localhost:8086` | Benchmark service HTTP base URL for `GET /v2/judge/calibrations/{version}` |
+| `REQUIRE_JUDGE_CALIBRATION` | `false` | When `true`, datasets with `uses_judge: true` require a fresh, passing calibration report for `judge_version` at release creation (`400`) and visible gate evaluation (`GATE_REJECTED`, `uncalibrated_judge`) |
+| `JUDGE_CALIBRATION_MAX_AGE` | `720h` | Positive Go duration maximum age allowed for Judge calibration reports |
 | `GATEWAY_INSTANCES` | `gateway` | Static fallback CSV when dynamic etcd gateway discovery (`/evohelix/gateways/`) has no live entries |
 | `PROMETHEUS_URL` | `http://localhost:9090` | Prometheus HTTP API base URL queried by the 30s slow-path detector |
 
@@ -116,7 +124,10 @@ Shared across all services that connect to infrastructure backends:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LISTEN_ADDR` | `:8086` | HTTP listen address (`/v2/benchmark/mine`, `/v2/jobs/{id}/diagnostics`, `/v2/datasets/draft-rubrics`, `/v2/triage`, `/v2/experiments`, `/v2/experiments/pareto`, `/metrics`) |
+| `LISTEN_ADDR` | `:8086` | HTTP listen address (`/v2/benchmark/mine`, `/v2/jobs/{id}/diagnostics`, `/v2/judge/calibrate`, `/v2/judge/calibrations/{version}`, `/v2/datasets/draft-rubrics`, `/v2/triage`, `/v2/experiments`, `/v2/experiments/pareto`, `/metrics`) |
+| `EMBEDDING_MODEL` | `""` *(rule clustering & CRC32 fallback)* | Model ID called via `INFERENCE_PROXY_URL` `/v1/embeddings` during `Mine` for cross-window anti-leakage dedup and Greedy Centroid semantic clustering |
+| `EMBEDDING_DEDUP_THRESHOLD` | `0.90` | Cosine similarity threshold in `(0, 1]` for assigning badcases to persistent near-duplicate families (`benchmark/dedup/families.json`) |
+| `EMBEDDING_CLUSTER_THRESHOLD` | `0.75` | Cosine similarity threshold in `(0, EMBEDDING_DEDUP_THRESHOLD]` for Greedy Centroid semantic failure sub-clustering |
 | `SCHEDULER_URL` | `http://localhost:8081` | Scheduler HTTP base URL for visible dataset upload and visible job fetches |
 | `BENCHMARK_SERVICE_URL` | `http://localhost:8086` | Self URL advertised inside `RSIOptimizer` webhook `platform_endpoints` |
 | `RELEASE_CONTROLLER_URL` | `http://localhost:8088` | Release controller URL advertised inside `RSIOptimizer` webhook `platform_endpoints` |

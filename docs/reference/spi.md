@@ -60,13 +60,15 @@ Any external agent framework (e.g., `mini-swe-agent`, LangGraph, OpenAI Agents S
   },
   "endpoints": {
     "llm_base_url": "http://inference-proxy:8089",
-    "tool_proxy_url": "http://replay-proxy:8084"
+    "tool_proxy_url": "http://replay-proxy:8084",
+    "sandbox_exec_url": "http://10.42.0.18:8092/v2/sandbox/sessions/task-8c1e%2F2/exec"
   },
   "inject_headers": {
     "X-EvoHelix-Lane": "eval",
     "X-EvoHelix-Execution-ID": "task-8c1e/2",
     "X-EvoHelix-Session-ID": "task-8c1e/2",
     "X-EvoHelix-Max-Cost-Micros": "50000",
+    "X-EvoHelix-Sandbox-Token": "<one-time-256-bit-hex-token>",
     "X-Replay-Mode": "replay",
     "X-Recording-Set": "orders-set-v1",
     "X-Case-ID": "order-refund-01",
@@ -87,7 +89,8 @@ Any external agent framework (e.g., `mini-swe-agent`, LangGraph, OpenAI Agents S
 | :--- | :--- |
 | `mode` | `"full"` (fresh task execution) or `"prefix_fork"` (continue from `prefix_history` checkpoint to evaluate counterfactual forks). |
 | `endpoints.llm_base_url` | OpenAI-compatible base URL (`<llm_base_url>/v1/chat/completions`) hosted by `cmd/inference-proxy`. Agents **must** send all LLM calls here with `inject_headers` attached so EvoHelix meters authoritative token/cost usage and enforces `9:1` fair scheduling. |
-| `endpoints.tool_proxy_url` | Deterministic replay proxy base URL (`<tool_proxy_url>/tools/{name}`). Agents **must** forward `inject_headers` (and `X-Occurrence` if repeating identical tool calls) so L1/L2/L3 replay, `SessionOverlay`, and `WriteAudit` remain active. |
+| `endpoints.tool_proxy_url` | Deterministic replay proxy base URL (`<tool_proxy_url>/tools/{name}`). Agents **must** forward `inject_headers` (and 0-based `X-Occurrence` per `(tool, canonical_args)` if repeating identical tool calls) so L1/L2/L3 replay, Redis-backed `SessionOverlay`, and `WriteAudit` remain active across replicas. |
+| `endpoints.sandbox_exec_url` | Present when `CodeSpec.Interactive == true`. Worker-hosted exploration session endpoint (`POST /v2/sandbox/sessions/{escaped_execution_id}/exec`) authenticated by `X-EvoHelix-Sandbox-Token`. Runs commands inside a persistent `/tmp/workspace` Exploration Pod (`Files` only, zero `OverlayFiles`, `egress: []`). On completion or lease cancellation, `worker` safely exports modified files (no symlink traversal, `<= 500` files / `<= 8 MiB`) into `artifacts.patch_files` / `git_diff`, destroys the Exploration Pod, and grades patches in a brand-new Verification Pod with `ProtectedPaths` stripped and read-only `OverlayFiles` (`0444`). |
 | `config_payload` | Opaque JSON envelope stored in etcd (`ConfigEnvelope.Payload`). EvoHelix never parses prompt templates or agent-internal hyperparameters. |
 | `workspace` | Present for coding tasks. `protected_paths` signals files/directories (e.g., `tests/`) that the verification sandbox will strip from agent patches and replace with read-only `overlay_files`. |
 | `budget` | Soft/hard limits. `cmd/worker` enforces `timeout_seconds` on the HTTP context and renews its PostgreSQL lease every `10s`; if lease Fencing CAS is lost, `cmd/worker` immediately cancels the HTTP request. `cmd/inference-proxy` returns HTTP `429` (`code: "budget_exceeded"`) once accumulated `cost_micros >= max_cost_micros`. |
@@ -176,14 +179,15 @@ Expected response (`200 OK`, `protocol.OptimizeTriggerResponse`):
 
 An external optimizer interacts strictly with public/visible HTTP APIs:
 
-1. **Inspect Visible Diagnostics & Triage (`benchmark-service`)**
+1. **Inspect Visible Diagnostics, Calibration & Triage (`benchmark-service`)**
    - `GET /v2/jobs/{id}/diagnostics` — Aggregated failed Rubric items (with verbatim Judge `evidence` quotes), Write-Intent failures, tool errors, and visible `artifacts/*` references.
+   - `POST /v2/judge/calibrate` & `GET /v2/judge/calibrations/{version}` — Run or inspect immutable Judge calibration reports (confusion matrix, Cohen's $\kappa$, `veto_fnr`, `length_bias_rate`).
    - `GET /v2/triage?status=approved` — Human-approved badcase leads and curated oracles.
    - `POST /v2/datasets/draft-rubrics` — Optional LLM-assisted structured Rubric drafting for new visible datasets.
 2. **Publish Candidate Config & Run Visible Micro-Evals (`scheduler`)**
    - `PUT /v2/configs/{version}` — Store immutable `ConfigEnvelope` (supports cross-model candidates).
    - `POST /v2/jobs` — Submit visible multi-trial (`trials_per_case`), `prefix_fork`, or Funnel `early_abort` evaluation jobs.
-   - `POST /v2/jobs/ab-compare` & `GET /v2/jobs/compare?a=<idA>&b=<idB>` — Stateless A/B micro-evaluation between baseline and candidate configs.
+   - `POST /v2/jobs/ab-compare` & `GET /v2/jobs/compare?a=<idA>&b=<idB>` — Stateless A/B micro-evaluation with paired statistical significance (`significance`: Exact McNemar or Paired Cluster Bootstrap `p_value` and 95% CI).
 3. **Record Causal Lineage & Query Pareto Frontier (`benchmark-service`)**
    - `POST /v2/experiments` — Append immutable causal experiment record (`parent_id`, `hypothesis`, `mutation_summary`, `metrics`, `status`) to MinIO `benchmark/experiments/`.
    - `GET /v2/experiments/pareto?dataset_version=<v>` — Retrieve the deterministic 4-dimensional non-dominated frontier (`pass_rate`, `pass^k`, `cost_micros`, `p99_latency_ms`; safety-veto records excluded).
@@ -202,7 +206,19 @@ External optimizers and `benchmark-service` **cannot** access L3 sealed holdout 
 
 ---
 
-## 4. Reference Test Doubles (`cmd/testbed`)
+## 4. Python Adapter SDK & Reference Examples
+
+To integrate external Python agents and optimizers without duplicating SPI plumbing, use the zero-dependency Python 3.10+ stdlib SDK under [`sdk/python/`](../../sdk/python/pyproject.toml):
+
+- **`EvoHelixAgentServer` & `ExecutionContext` (`evohelix_sdk.agent`)**: Hosts `POST /v1/invoke` and `GET /healthz` with graceful `SIGTERM` handling, exposes `llm_client_kwargs()` / `chat_completions()` (mapping `429 budget_exceeded` automatically to `status: "budget_exceeded"`), and provides `ToolClient` with automatic 0-based canonical JSON `X-Occurrence` tracking and step/source collection.
+- **`EvoHelixSandboxEnv` (`evohelix_sdk.sandbox`)**: Drop-in `execute(cmd, timeout=...)` adapter forwarding `X-EvoHelix-Sandbox-Token` and `X-Execution-ID` to `endpoints.sandbox_exec_url`.
+- **`EvoHelixOptimizerServer` & `PlatformClient` (`evohelix_sdk.optimizer`)**: Hosts `POST /v1/optimize` and wraps scheduler, benchmark (diagnostics, calibration, mining, experiments, Pareto), and release APIs.
+
+Runnable standalone reference implementations live outside the Go core binaries under:
+- [`examples/mini-swe-adapter/adapter.py`](../../examples/mini-swe-adapter/adapter.py) — Bridging a tool/coding agent with interactive sandbox execution onto `TargetAgent` SPI.
+- [`examples/reflective-optimizer/optimizer.py`](../../examples/reflective-optimizer/optimizer.py) — Consuming calibration/diagnostics/cluster summaries, running `ab-compare`, recording causal experiment lineage, and submitting two-stage sealed releases.
+
+## 5. Reference Test Doubles (`cmd/testbed`)
 
 For CI and local smoke tests, `cmd/testbed` provides minimal Go SPI protocol doubles (not production agents or optimizers):
 - `testbed mock-agent` (`test/fakes/mockagent`, default `:8082`) — Minimal `TargetAgent` SPI double implementing `POST /v1/invoke`.

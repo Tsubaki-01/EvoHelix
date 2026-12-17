@@ -2,7 +2,7 @@
 
 EvoHelix validates every architectural claim—throughput, latency overhead, memory safety, determinism, rate-limit precision, crash recovery, container hardening, autoscaling, and trace linkage—through an automated **9-suite benchmark & chaos harness** (`bench/run.py`).
 
-All figures summarized here are directly audited from full-scale (`full_scale: true`, non-`--quick`) archived runs of the infrastructure baseline (`M0–M8`). Double-SPI interoperability (`TargetAgent` & `RSIOptimizer`), `SessionOverlay`, structured Rubrics, Write-Intent assertions, two-stage L3 sealed isolation, compile-time package boundaries, and sandbox tamper guards are additionally verified via `go test -count=1 ./...` (`test/spi_integration_test.go`, `internal/arch_test.go`) and `python -m unittest discover -s deploy/k8s/sandbox`. For raw artifact links, exact JSON paths, and `pprof` dumps, see the [Audited Benchmark & Chaos Report (`M0–M8`)](../../bench/results/REPORT.md).
+All figures summarized here are directly audited from full-scale (`full_scale: true`, non-`--quick`) archived runs of the infrastructure baseline (`M0–M8`), supplemented by host microbenchmarks and live Go+Python closed-loop integration tests (`go test -race -count=1 ./...`, `TestDoubleSPI`, `TestEndToEndRSIClosedLoop`, `internal/arch_test.go`, `deploy/k8s/sandbox`, `sdk/python/tests`, `examples/`). For raw container artifact links, exact JSON paths, and `pprof` dumps, see the [Audited Benchmark & Chaos Report (`M0–M8`)](../../bench/results/REPORT.md).
 
 ---
 
@@ -54,6 +54,18 @@ All figures summarized here are directly audited from full-scale (`full_scale: t
 | **M7** | Paired offline gate & Token ROI accuracy | `11/11` checks PASS (`+9.9%` pass, `+10.0%` reject); Agent (`18`) & Judge (`42`) tokens strictly isolated; `100%` session stickiness |
 | **M8** | End-to-end W3C OTel trace linkage | Single `trace_id` verified end-to-end across Gateway → ClickHouse → MinIO (`131,072 B`) → Recording → Eval Job (`L1: 1`) → Canary Release |
 
+### 2.4 Host Microbenchmarks & Go+Python Closed-Loop Verification
+
+Measured directly on the same host (`Intel Core i7-13650HX`, `go1.27.4 windows/amd64`, 3-run median) and under Linux WSL `-race`:
+
+| Verification | Scope | Measured Result |
+| :--- | :--- | :--- |
+| **Replay Proxy Redis State (`BenchmarkProxyReplay*`)** | `L1` baseline vs. `RedisStateStore` (`NoExecution`, `Miss`, `Hit`) | `L1`: `2,309 ns/op`, `1,329 B/op`, `26 allocs/op`<br/>`Redis/NoExecution`: **`1,329 B/op`, `26 allocs/op`** (`0` Redis calls, `0` extra allocs)<br/>`Redis/Miss` (`HMGET`): `10,734 ns/op`, `2,708 B/op`, `65 allocs/op` (no base clone)<br/>`Redis/Hit` (`HMGET` + merge): `13,088 ns/op`, `3,958 B/op`, `89 allocs/op` |
+| **Inference & Collector Microbenchmarks** | `FairSlotSchedulerChoose`, `CollectorOptimized`, `WALReplay` | `FairSlotSchedulerChoose`: **`4.73 ns/op`, `0 B/op`, `0 allocs/op`**<br/>`CollectorOptimized`: `3,602 ns/op` (`10,468 B/op`) vs `Naive` `4,271 ns/op` (`13,814 B/op`)<br/>`WALReplay`: **`393.32 MB/s`** median |
+| **End-to-End Go + Python RSI Loop (`TestEndToEndRSIClosedLoop`)** | Real Python `sdk/python` agent & optimizer subprocesses + Go `mockllm`, `inference.Proxy`, 2-replica `proxy.Service`, `benchmark.Service`, `sandbox.SessionRouter`, `eval.Engine`, statistical & sealed gates | `0.62 s` under `-race` (`0` races): Judge calibration (`κ = 1.00`, `VetoFNR = 0`, `LengthBias = 0`) → direct `/v1/embeddings` (`Bus == nil`, 64-dim) cross-window dedup (`0` train/eval leaks, 2 Greedy Centroid clusters) → 4 evolution rounds (`v1-noisy` rejected `p = 0.3813`, `v2-overfit` rejected `REJECTED_OVERFIT`, `v3-unsafe` rejected `REJECTED_SAFETY`, `v4-generalized` promoted `p = 0.0005`, `READY_FOR_CANARY`) → immutable lineage & Pareto frontier |
+
+*(Note: Containerized `M1–M8` cluster numbers in Sections 2.1–2.3 reflect the last full-scale Docker/K3s run; re-run `python bench/run.py --suite all` whenever Docker Desktop and K3s are active to refresh containerized cluster baselines.)*
+
 ---
 
 ## 3. Production Bottlenecks Caught & Resolved by Benchmarking
@@ -81,9 +93,11 @@ Running full-scale stress suites uncovered four genuine production bottlenecks, 
 # 1. Start the full stack (add -f deploy/compose.windows.yml on Windows)
 docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 
-# 2. Verify Go unit, AST architecture, Double-SPI integration, and sandbox tamper-guard tests
-go test -count=1 ./...
+# 2. Verify Go unit, AST architecture, Double-SPI & Go+Python RSI tests, and Python suites
+go test -race -count=1 ./...
 python -m unittest discover -s deploy/k8s/sandbox -p "test_*.py" -v
+python -m unittest discover -s sdk/python/tests -p "test_*.py" -v
+python -m unittest discover -s examples -p "test_*.py" -v
 
 # 3. Run individual full-scale suites (append --quick for fast smoke checks)
 python bench/run.py --suite m0
