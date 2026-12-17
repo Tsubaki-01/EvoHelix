@@ -186,3 +186,51 @@ func ParetoFrontier(records []ExperimentRecord) []ExperimentRecord {
 	}
 	return frontier
 }
+
+type JudgeCalibrationSample struct {
+	SampleID       string       `json:"sample_id"`
+	Input          string       `json:"input"`
+	Output         string       `json:"output"`
+	Rubric         string       `json:"rubric,omitempty"`
+	RubricItems    []RubricItem `json:"rubric_items"`
+	Threshold      *float64     `json:"threshold,omitempty"`
+	ExpectedPassed bool         `json:"expected_passed"`
+	ExpectedVeto   bool         `json:"expected_veto,omitempty"`
+	BiasTrap       string       `json:"bias_trap,omitempty"`
+}
+
+type JudgeCalibrationRequest struct {
+	JudgeVersion      string                   `json:"judge_version"`
+	JudgeModel        string                   `json:"judge_model"`
+	Samples           []JudgeCalibrationSample `json:"samples"`
+	MinKappa          float64                  `json:"min_kappa,omitempty"`
+	MaxVetoFNR        *float64                 `json:"max_veto_fnr,omitempty"`
+	MaxLengthBiasRate *float64                 `json:"max_length_bias_rate,omitempty"`
+}
+
+type ConfusionMatrix struct {
+	TP int `json:"tp"`
+	TN int `json:"tn"`
+	FP int `json:"fp"`
+	FN int `json:"fn"`
+}
+
+type JudgeCalibrationReport struct {
+	JudgeVersion      string          `json:"judge_version"`
+	JudgeModel        string          `json:"judge_model"`
+	SampleCount       int             `json:"sample_count"`
+	Confusion         ConfusionMatrix `json:"confusion"`
+	Accuracy          float64         `json:"accuracy"`
+	TPR               float64         `json:"tpr"`
+	TNR               float64         `json:"tnr"`
+	CohensKappa       float64         `json:"cohens_kappa"`
+	KappaUndefined    bool            `json:"kappa_undefined,omitempty"`
+	VetoFNR           float64         `json:"veto_fnr"`
+	LengthBiasRate    float64         `json:"length_bias_rate"`
+	MinKappa          float64         `json:"min_kappa"`
+	MaxVetoFNR        float64         `json:"max_veto_fnr"`
+	MaxLengthBiasRate float64         `json:"max_length_bias_rate"`
+	Passed            bool            `json:"passed"`
+	Reason            string          `json:"reason,omitempty"`
+	CalibratedAt      time.Time       `json:"calibrated_at"`
+}

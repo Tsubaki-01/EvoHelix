@@ -18,6 +18,13 @@ import (
 )
 
 func run() error {
+	maxAge, err := platform.EnvDuration("JUDGE_CALIBRATION_MAX_AGE", 720*time.Hour)
+	if err != nil {
+		return err
+	}
+	if maxAge <= 0 {
+		return errors.New("JUDGE_CALIBRATION_MAX_AGE must be positive")
+	}
 	root, cancel := platform.Signal()
 	defer cancel()
 	db, err := storage.OpenPostgres(root, storage.PostgresConfigFromEnv())
@@ -44,6 +51,12 @@ func run() error {
 			BaseURL: platform.Env("SCHEDULER_URL", "http://localhost:8081"),
 			Client:  platform.Client(30 * time.Second),
 		},
+		Calibrations: release.HTTPCalibrationClient{
+			BaseURL: platform.Env("BENCHMARK_SERVICE_URL", "http://localhost:8086"),
+			Client:  platform.Client(10 * time.Second),
+		},
+		RequireJudgeCalibration: platform.EnvBool("REQUIRE_JUDGE_CALIBRATION", false),
+		JudgeCalibrationMaxAge:  maxAge,
 		Prom: release.Prom{
 			URL:    platform.Env("PROMETHEUS_URL", "http://localhost:9090"),
 			Client: platform.Client(3 * time.Second),

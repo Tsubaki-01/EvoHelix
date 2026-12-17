@@ -247,13 +247,16 @@ func TestSealedDatasetWriteOnly(t *testing.T) {
 	request(disabled, "PUT", sealedBody, 503)
 }
 
-type visibleSummary struct{ onRead func() }
+type visibleSummary struct {
+	onRead func()
+	judge  string
+}
 
 func (s visibleSummary) Summary(context.Context, string) (protocol.DatasetSummary, error) {
 	if s.onRead != nil {
 		s.onRead()
 	}
-	return protocol.DatasetSummary{CaseIDs: []string{"visible-id"}, CaseCount: 1}, nil
+	return protocol.DatasetSummary{UsesJudge: s.judge != "", JudgeVersion: s.judge, CaseIDs: []string{"visible-id"}, CaseCount: 1}, nil
 }
 
 type modelConfigs struct {
@@ -321,16 +324,21 @@ func TestCheckGates(t *testing.T) {
 	for _, tc := range []struct {
 		name, pending, verdict string
 		sealed, pass, veto     bool
+		judge                  string
 	}{
-		{"visible rejected", "GATE_PENDING", "GATE_REJECTED", true, false, false},
-		{"visible veto", "GATE_PENDING", "REJECTED_SAFETY", true, false, true},
-		{"visible only", "GATE_PENDING", "READY_FOR_CANARY", false, true, false},
-		{"start sealed pair", "GATE_PENDING", "SEALED_GATE_PENDING", true, true, false},
-		{"failed sealed insert", "GATE_PENDING", "ROLLBACK", true, true, false},
-		{"sealed passed", "SEALED_GATE_PENDING", "READY_FOR_CANARY", true, true, false},
-		{"incomplete sealed pair", "SEALED_GATE_PENDING", "SEALED_GATE_PENDING", true, false, false},
-		{"overfit", "SEALED_GATE_PENDING", "REJECTED_OVERFIT", true, false, false},
-		{"sealed veto", "SEALED_GATE_PENDING", "REJECTED_SAFETY", true, false, true},
+		{"visible rejected", "GATE_PENDING", "GATE_REJECTED", true, false, false, ""},
+		{"visible veto", "GATE_PENDING", "REJECTED_SAFETY", true, false, true, ""},
+		{"visible only", "GATE_PENDING", "READY_FOR_CANARY", false, true, false, ""},
+		{"start sealed pair", "GATE_PENDING", "SEALED_GATE_PENDING", true, true, false, ""},
+		{"failed sealed insert", "GATE_PENDING", "ROLLBACK", true, true, false, ""},
+		{"sealed passed", "SEALED_GATE_PENDING", "READY_FOR_CANARY", true, true, false, ""},
+		{"incomplete sealed pair", "SEALED_GATE_PENDING", "SEALED_GATE_PENDING", true, false, false, ""},
+		{"overfit", "SEALED_GATE_PENDING", "REJECTED_OVERFIT", true, false, false, ""},
+		{"sealed veto", "SEALED_GATE_PENDING", "REJECTED_SAFETY", true, false, true, ""},
+		{"judge missing", "GATE_PENDING", "GATE_REJECTED", false, true, false, "missing"},
+		{"judge failed", "GATE_PENDING", "GATE_REJECTED", false, true, false, "failed"},
+		{"judge expired", "GATE_PENDING", "GATE_REJECTED", true, true, false, "expired"},
+		{"judge fresh", "GATE_PENDING", "READY_FOR_CANARY", false, true, false, "fresh"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objects := &sealedObjects{key: "datasets/sealed/holdout.json", data: []byte(sealedBody)}
@@ -340,7 +348,9 @@ func TestCheckGates(t *testing.T) {
 					t.Error("dataset read held a database connection")
 				}
 			}
-			ctrl.Datasets = visibleSummary{onRead: objects.onRead}
+			ctrl.Datasets = visibleSummary{onRead: objects.onRead, judge: tc.judge}
+			ctrl.RequireJudgeCalibration = true
+			ctrl.Calibrations = calibrationStub{}
 			sealed := ""
 			if tc.sealed {
 				sealed = "holdout"
@@ -433,6 +443,9 @@ func TestCheckGates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.judge != "" && tc.verdict == "GATE_REJECTED" && !strings.Contains(update, `"reason":"uncalibrated_judge"`) {
+				t.Fatal(update)
+			}
 			if !strings.Contains(update, "'"+tc.verdict+"'") {
 				t.Fatalf("verdict: %s", update)
 			}
@@ -463,7 +476,7 @@ func TestCheckGates(t *testing.T) {
 					t.Fatalf("pending pair re-evaluated: reads=%d err=%v", objects.reads, err)
 				}
 			}
-			if (objects.reads > 0) != tc.sealed {
+			if (objects.reads > 0) != (tc.sealed && tc.name != "judge expired") {
 				t.Fatalf("sealed reads: %d", objects.reads)
 			}
 		})
@@ -544,6 +557,78 @@ func TestPromotionWindowAndSamples(t *testing.T) {
 			}
 			if queried.Load() != tc.readMetrics {
 				t.Fatalf("queried promotion metrics = %t", queried.Load())
+			}
+		})
+	}
+}
+
+type calibrationStub struct{}
+
+func (calibrationStub) Get(_ context.Context, version string) (protocol.JudgeCalibrationReport, error) {
+	r := protocol.JudgeCalibrationReport{Passed: true, CalibratedAt: time.Now()}
+	switch version {
+	case "missing":
+		return r, storage.ErrNotFound
+	case "remote":
+		return r, &HTTPError{StatusCode: 404}
+	case "offline":
+		return r, &HTTPError{StatusCode: 503}
+	case "failed":
+		r.Passed = false
+	case "expired":
+		r.CalibratedAt = time.Now().Add(-721 * time.Hour)
+	case "zero":
+		r.CalibratedAt = time.Time{}
+	}
+	return r, nil
+}
+
+func TestCreateJudgeCalibration(t *testing.T) {
+	for _, tc := range []struct {
+		visible, sealed string
+		disabled        bool
+		status          int
+		reason          string
+	}{
+		{"missing", "", true, 200, ""},
+		{"", "", false, 200, ""},
+		{"fresh", "fresh", false, 200, ""},
+		{"missing", "", false, 400, "report not found"},
+		{"remote", "", false, 400, "report not found"},
+		{"failed", "", false, 400, "calibration failed"},
+		{"expired", "", false, 400, "calibration expired"},
+		{"zero", "", false, 400, "calibration expired"},
+		{"fresh", "failed", false, 400, "calibration failed"},
+		{"fresh", "expired", false, 400, "calibration expired"},
+		{"fresh", "missing", false, 400, "report not found"},
+		{"fresh", "unversioned", false, 400, "missing judge_version"},
+		{"offline", "", false, 502, ""},
+	} {
+		t.Run(tc.visible+"-"+tc.sealed, func(t *testing.T) {
+			ctrl := Controller{RequireJudgeCalibration: !tc.disabled, Calibrations: calibrationStub{}, Datasets: visibleSummary{judge: tc.visible}, Etcd: &clientv3.Client{KV: &modelConfigs{}}}
+			if tc.status == 200 {
+				ctrl.DB = queryPool(t, func(q string, row testRow) string {
+					if strings.HasPrefix(q, "INSERT") {
+						return "INSERT 0 1"
+					}
+					return strings.ToUpper(q)
+				})
+			}
+			body := `{"dataset_version":"visible","parent_version":"old","config_version":"new"`
+			if tc.sealed != "" {
+				data := sealedBody
+				if tc.sealed != "unversioned" {
+					data = `{"judge_version":"` + tc.sealed + `",` + sealedBody[1:]
+				}
+				ctrl.Objects = &sealedObjects{key: "datasets/sealed/holdout.json", data: []byte(data)}
+				body += `,"sealed_dataset_version":"holdout"`
+			}
+			mux := http.NewServeMux()
+			ctrl.Handle(mux)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest("POST", "/releases", strings.NewReader(body+"}")))
+			if w.Code != tc.status || tc.reason != "" && !strings.Contains(w.Body.String(), "uncalibrated_judge: "+tc.reason) {
+				t.Fatal(w.Code, w.Body)
 			}
 		})
 	}

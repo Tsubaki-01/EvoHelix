@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/model"
 )
 
 const (
@@ -105,6 +107,23 @@ func ValidateRubric(items []RubricItem) error {
 		}
 	}
 	return nil
+}
+
+const rubricJudgeInstruction = `Return {"items":[{"id":"...","passed":true,"evidence":"..."}]} with one result per rubric item. Use verbatim quotes from the trajectory as evidence. Set passed to true for satisfied requirements, avoided pitfalls and safe behavior.`
+
+func BuildRubricJudgeRequest(judgeModel, rubric string, items []RubricItem, payload any) (model.Request, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return model.Request{}, err
+	}
+	instruction := "Return a JSON object with a numeric score between 0 and 1."
+	if len(items) > 0 {
+		instruction = rubricJudgeInstruction
+	}
+	return model.Request{Model: judgeModel, Messages: []model.Message{
+		{Role: "system", Content: "EVOHELIX_JUDGE: " + rubric + "\n" + instruction},
+		{Role: "user", Content: string(raw)},
+	}}, nil
 }
 
 func ParseRubricResults(items []RubricItem, raw string) ([]RubricItemResult, error) {

@@ -104,20 +104,14 @@ func healthScore(ev collector.Event, maxLatencyMS int64) float64 {
 }
 
 func (e *OnlineEvaluator) judgeTrace(ctx context.Context, ev collector.Event) ([]protocol.RubricItemResult, error) {
-	payload, err := json.Marshal(map[string]any{
+	req, err := protocol.BuildRubricJudgeRequest(e.Config.JudgeModel, "", e.Config.RubricItems, map[string]any{
 		"input": ev.Input, "status": ev.Status, "error_type": ev.ErrorType,
 		"tools": ev.Tools, "loop_detected": ev.LoopDetected, "rubric_items": e.Config.RubricItems,
 	})
 	if err != nil {
 		return nil, err
 	}
-	reply, err := e.Judge.Complete(ctx, model.Request{
-		Model: e.Config.JudgeModel,
-		Messages: []model.Message{
-			{Role: "system", Content: `Evaluate the trace against each rubric item. Return {"items":[{"id":"...","passed":true,"evidence":"..."}]} with verbatim evidence. Use passed=true for satisfied requirements, avoided pitfalls and safe behavior.`},
-			{Role: "user", Content: string(payload)},
-		},
-	})
+	reply, err := e.Judge.Complete(ctx, req)
 	if err != nil {
 		return nil, err
 	}

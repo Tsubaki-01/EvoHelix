@@ -5,6 +5,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -152,5 +153,26 @@ func TestCompareRuns(t *testing.T) {
 	if got.BaselineJobID != "base" || got.CandidateJobID != "cand" || got.Wins != 1 || got.Losses != 1 || got.Ties != 1 ||
 		got.PassRateDelta != got.Candidate.PassRate-.5 || got.PassPowKDelta != got.Candidate.PassPowK-.5 || got.CostMicrosDelta != -4 || got.P99Delta != 4 {
 		t.Fatalf("comparison: %+v", got)
+	}
+}
+
+func TestBuildRubricJudgeRequest(t *testing.T) {
+	for _, items := range [][]RubricItem{nil, {{ID: "a", Level: "essential"}}} {
+		r, err := BuildRubricJudgeRequest("m", "criteria", items, map[string]string{"input": "q"})
+		if err != nil || r.Model != "m" || len(r.Messages) != 2 || r.Messages[0].Role != "system" || r.Messages[1].Role != "user" || r.Messages[1].Content != `{"input":"q"}` {
+			t.Fatal(r, err)
+		}
+		prefix := "EVOHELIX_JUDGE: criteria\n"
+		system := r.Messages[0].Content
+		if len(items) == 0 {
+			if system != prefix+"Return a JSON object with a numeric score between 0 and 1." {
+				t.Fatal(system)
+			}
+		} else if !strings.HasPrefix(system, prefix) || !strings.Contains(system, "verbatim") || !strings.Contains(system, "items") {
+			t.Fatal(system)
+		}
+	}
+	if _, err := BuildRubricJudgeRequest("m", "", nil, make(chan int)); err == nil {
+		t.Fatal("invalid payload accepted")
 	}
 }

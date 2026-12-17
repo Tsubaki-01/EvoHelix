@@ -84,6 +84,10 @@ func TestOnlineRubricBatch(t *testing.T) {
 			t.Errorf("judge: %+v %v", req, err)
 			return
 		}
+		want, _ := protocol.BuildRubricJudgeRequest(req.Model, "", []protocol.RubricItem{{ID: "truth"}}, nil)
+		if req.Messages[0].Content != want.Messages[0].Content {
+			t.Error(req.Messages[0])
+		}
 		var trace struct {
 			Input     string                `json:"input"`
 			Status    string                `json:"status"`

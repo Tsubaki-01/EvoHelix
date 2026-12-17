@@ -1,13 +1,16 @@
 package eval
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 func TestReduceReply(t *testing.T) {
@@ -85,14 +88,33 @@ func TestStructuredJudgeReply(t *testing.T) {
 
 func TestSummarizeDataset(t *testing.T) {
 	d := protocol.Dataset{JudgeVersion: "j", Cases: []protocol.EvalCase{
-		{ID: "b"}, {ID: "a", Tools: []protocol.ToolCall{{Name: "read"}}},
+		{ID: "b", Oracle: protocol.Oracle{Rubric: "check"}}, {ID: "a", Tools: []protocol.ToolCall{{Name: "read"}}},
 	}}
-	want := protocol.DatasetSummary{Version: "v", CaseCount: 2, CaseIDs: []string{"b", "a"}, UsesTools: true, JudgeVersion: "j"}
+	want := protocol.DatasetSummary{Version: "v", CaseCount: 2, CaseIDs: []string{"b", "a"}, UsesTools: true, UsesJudge: true, JudgeVersion: "j"}
 	if got := SummarizeDataset("v", d); !reflect.DeepEqual(got, want) {
 		t.Fatalf("summary: %+v", got)
 	}
+	d.Cases[0].Oracle = protocol.Oracle{}
 	d.Cases[1].Tools = nil
-	if got := SummarizeDataset("v", d); got.UsesTools {
+	if got := SummarizeDataset("v", d); got.UsesTools || got.UsesJudge {
 		t.Fatalf("tool-free summary: %+v", got)
+	}
+}
+
+func TestOfflineJudgePrompt(t *testing.T) {
+	queries := make(chan string, 1)
+	store := evalStore(t, func(q string, b *pgproto3.Backend) {
+		queries <- q
+		b.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 1")})
+	})
+	e := Engine{Store: &store}
+	oracle := protocol.Oracle{Model: "judge", Rubric: "criteria", RubricItems: []protocol.RubricItem{{ID: "a", Level: "essential"}}}
+	if err := e.enqueueJudge(context.Background(), execution{Task: workflow.Task{ID: "t"}, Case: protocol.EvalCase{Input: "q", Oracle: oracle}}); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := protocol.BuildRubricJudgeRequest(oracle.Model, oracle.Rubric, oracle.RubricItems, nil)
+	system, _ := json.Marshal(want.Messages[0].Content)
+	if q := <-queries; !strings.Contains(q, string(system)) {
+		t.Fatal(q)
 	}
 }

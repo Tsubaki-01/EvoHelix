@@ -46,6 +46,7 @@ func SummarizeDataset(version string, d protocol.Dataset) protocol.DatasetSummar
 	}
 	for i, c := range d.Cases {
 		summary.CaseIDs[i] = c.ID
+		summary.UsesJudge = summary.UsesJudge || c.Oracle.HasRubric()
 		summary.UsesTools = summary.UsesTools || len(c.Tools) > 0
 	}
 	return summary

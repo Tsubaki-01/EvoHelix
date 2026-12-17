@@ -118,6 +118,7 @@ func validateCase(c EvalCase) error {
 }
 
 type DatasetSummary struct {
+	UsesJudge    bool     `json:"uses_judge,omitempty"`
 	Version      string   `json:"version"`
 	CaseCount    int      `json:"case_count"`
 	CaseIDs      []string `json:"case_ids"`

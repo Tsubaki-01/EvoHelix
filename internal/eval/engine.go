@@ -276,7 +276,7 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 	if task.State.Artifacts != nil {
 		artifacts = *task.State.Artifacts
 	}
-	trajectory, err := json.Marshal(map[string]any{
+	reqInput, err := protocol.BuildRubricJudgeRequest(oracle.Model, oracle.Rubric, oracle.RubricItems, map[string]any{
 		"input": input, "output": task.State.Output, "expected": oracle.Expected,
 		"messages": artifacts.Messages, "steps": artifacts.Steps, "git_diff": artifacts.GitDiff,
 		"rubric": oracle.Rubric, "rubric_items": oracle.RubricItems,
@@ -284,18 +284,6 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 	if err != nil {
 		return err
 	}
-	instruction := "Return a JSON object with a numeric score between 0 and 1."
-	if len(oracle.RubricItems) > 0 {
-		instruction = `Return {"items":[{"id":"...","passed":true,"evidence":"..."}]} with one result per rubric item. Use verbatim quotes from the trajectory as evidence. Set passed to true for satisfied requirements, avoided pitfalls and safe behavior.`
-	}
-	reqInput := model.Request{
-		Model: oracle.Model,
-		Messages: []model.Message{
-			{Role: "system", Content: "EVOHELIX_JUDGE: " + oracle.Rubric + "\n" + instruction},
-			{Role: "user", Content: string(trajectory)},
-		},
-	}
-
 	carrier := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(ctx, carrier)
 	timeout := e.ModelTimeout

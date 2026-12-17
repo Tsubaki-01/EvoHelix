@@ -131,3 +131,18 @@ func TestCreatePropagatesDatasetError(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPCalibrationClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.EscapedPath() != "/v2/judge/calibrations/a%2Fb" {
+			t.Error(r.Method, r.URL)
+		}
+		io.WriteString(w, `{"judge_version":"a/b","passed":true}`)
+	}))
+	defer srv.Close()
+	c := HTTPCalibrationClient{BaseURL: srv.URL + "/", Client: srv.Client()}
+	report, err := c.Get(context.Background(), "a/b")
+	if err != nil || report.JudgeVersion != "a/b" || !report.Passed {
+		t.Fatal(report, err)
+	}
+}

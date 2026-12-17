@@ -51,13 +51,16 @@ type SealedStore interface {
 // Controller drives offline regression gates, stepped canary promotion (5/25/50/100%),
 // etcd route synchronization, and fast/slow automatic circuit-breaking rollback.
 type Controller struct {
-	DB        *pgxpool.Pool
-	Etcd      *clientv3.Client
-	Datasets  DatasetClient
-	Objects   SealedStore
-	Prom      Prom
-	Instances []string
-	Discovery interface{ Active() []string }
+	DB                      *pgxpool.Pool
+	Etcd                    *clientv3.Client
+	Datasets                DatasetClient
+	Calibrations            CalibrationClient
+	RequireJudgeCalibration bool
+	JudgeCalibrationMaxAge  time.Duration
+	Objects                 SealedStore
+	Prom                    Prom
+	Instances               []string
+	Discovery               interface{ Active() []string }
 }
 
 func (c Controller) activeParticipants() []string {
@@ -133,6 +136,37 @@ func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metr
 	return c.CreateWithSealed(ctx, dataset, "", parent, candidate, metric, opts)
 }
 
+func (c Controller) checkJudgeCalibration(ctx context.Context, usesJudge bool, judgeVersion string) (bool, string, error) {
+	if !c.RequireJudgeCalibration || !usesJudge {
+		return true, "", nil
+	}
+	if judgeVersion == "" {
+		return false, "uncalibrated_judge: missing judge_version", nil
+	}
+	if c.Calibrations == nil {
+		return false, "uncalibrated_judge: calibration client unavailable", nil
+	}
+	report, err := c.Calibrations.Get(ctx, judgeVersion)
+	if err != nil {
+		var remote *platform.HTTPError
+		if errors.Is(err, storage.ErrNotFound) || errors.As(err, &remote) && remote.StatusCode == http.StatusNotFound {
+			return false, "uncalibrated_judge: report not found", nil
+		}
+		return false, "", err
+	}
+	if !report.Passed {
+		return false, "uncalibrated_judge: calibration failed", nil
+	}
+	maxAge := c.JudgeCalibrationMaxAge
+	if maxAge <= 0 {
+		maxAge = 720 * time.Hour
+	}
+	if report.CalibratedAt.IsZero() || time.Since(report.CalibratedAt) > maxAge {
+		return false, "uncalibrated_judge: calibration expired", nil
+	}
+	return true, "", nil
+}
+
 func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset, parent, candidate, metric string, opts Options) (string, error) {
 	if metric == "" {
 		metric = DefaultMetric
@@ -147,6 +181,7 @@ func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset
 	if opts.LowPowerPolicy != "fallback_deterministic" && opts.LowPowerPolicy != "reject" {
 		return "", invalidInput("invalid low_power_policy")
 	}
+	var sealedSummary protocol.DatasetSummary
 	if sealedDataset != "" {
 		d, err := c.sealedDataset(ctx, sealedDataset)
 		if err != nil {
@@ -155,10 +190,26 @@ func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset
 		if err := protocol.ValidateDataset(d, true); err != nil {
 			return "", invalidInput(err.Error())
 		}
+		sealedSummary.JudgeVersion = d.JudgeVersion
+		for _, item := range d.Cases {
+			if item.Oracle.HasRubric() {
+				sealedSummary.UsesJudge = true
+				break
+			}
+		}
 	}
 	summary, err := c.Datasets.Summary(ctx, dataset)
 	if err != nil {
 		return "", err
+	}
+	for _, d := range []protocol.DatasetSummary{summary, sealedSummary} {
+		ok, reason, err := c.checkJudgeCalibration(ctx, d.UsesJudge, d.JudgeVersion)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", invalidInput(reason)
+		}
 	}
 	for _, version := range []string{parent, candidate} {
 		if _, err := configcenter.Get(ctx, c.Etcd, version); err != nil {
@@ -191,9 +242,13 @@ func (c Controller) checkVisibleGate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	calibrated, _, err := c.checkJudgeCalibration(ctx, summary.UsesJudge, summary.JudgeVersion)
+	if err != nil {
+		return err
+	}
 	var holdout protocol.Dataset
 	var holdoutErr error
-	if sealed != "" {
+	if calibrated && sealed != "" {
 		holdout, holdoutErr = c.sealedDataset(ctx, sealed)
 	}
 
@@ -206,6 +261,9 @@ func (c Controller) checkVisibleGate(ctx context.Context) error {
 			return err
 		}
 
+		if !calibrated {
+			return saveVisibleGate(ctx, tx, rel.ID, protocol.GateResult{Status: "GATE_REJECTED", Reason: "uncalibrated_judge"})
+		}
 		baseRows, candRows, err := c.store().loadJobPair(ctx, tx, rel.BaselineJob, rel.CandidateJob)
 		if err != nil {
 			return err
