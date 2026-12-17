@@ -23,6 +23,7 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/runner"
+	"github.com/Tsubaki-01/EvoHelix/internal/sandbox"
 	"github.com/Tsubaki-01/EvoHelix/internal/workflow"
 	"github.com/jackc/pgx/v5"
 	"github.com/santhosh-tekuri/jsonschema/v5"
@@ -70,22 +71,30 @@ func (task execution) executionID() string {
 	return fmt.Sprintf("%s/%d", task.ID, task.Attempt)
 }
 
+type SandboxSession interface {
+	ExecURL() string
+	Token() string
+	Export(ctx context.Context) (map[string]string, error)
+	Close()
+}
+
 // Engine executes individual durable steps for an evaluation task.
 type Engine struct {
-	Store             *workflow.Store
-	Models            *model.Registry
-	Config            func(ctx context.Context, version string) (protocol.ConfigEnvelope, error)
-	ReadObject        func(ctx context.Context, key string) ([]byte, error)
-	PutObject         func(ctx context.Context, key string, data []byte) error
-	FetchWrites       func(ctx context.Context, executionID string) ([]protocol.WriteIntent, error)
-	Agent             runner.TargetAgent
-	InferenceProxyURL string
-	AgentTimeout      time.Duration
-	LeaseInterval     time.Duration
-	FetchUsage        func(context.Context, string) (protocol.ExecutionUsage, error)
-	ProxyURL          string
-	ModelTimeout      time.Duration
-	RunCode           func(ctx context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error)
+	StartSandboxSession func(context.Context, protocol.SandboxExecSpec) (SandboxSession, error)
+	Store               *workflow.Store
+	Models              *model.Registry
+	Config              func(ctx context.Context, version string) (protocol.ConfigEnvelope, error)
+	ReadObject          func(ctx context.Context, key string) ([]byte, error)
+	PutObject           func(ctx context.Context, key string, data []byte) error
+	FetchWrites         func(ctx context.Context, executionID string) ([]protocol.WriteIntent, error)
+	Agent               runner.TargetAgent
+	InferenceProxyURL   string
+	AgentTimeout        time.Duration
+	LeaseInterval       time.Duration
+	FetchUsage          func(context.Context, string) (protocol.ExecutionUsage, error)
+	ProxyURL            string
+	ModelTimeout        time.Duration
+	RunCode             func(ctx context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error)
 }
 
 // RulesPass evaluates deterministic assertions (regex, JSON Schema, exact match)
@@ -208,11 +217,46 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 	if req.Budget.MaxCostMicros > 0 {
 		req.InjectHeaders["X-EvoHelix-Max-Cost-Micros"] = strconv.FormatInt(req.Budget.MaxCostMicros, 10)
 	}
+	var sess SandboxSession
+	if code := c.Code; code != nil && code.Interactive {
+		if e.StartSandboxSession == nil {
+			return state, errors.New("interactive sandbox session router not configured")
+		}
+		sess, err = e.StartSandboxSession(ctx, protocol.SandboxExecSpec{
+			ExecutionID: id, Profile: code.Profile, Files: code.Files, ProtectedPaths: code.ProtectedPaths,
+			TimeoutSeconds: req.Budget.TimeoutSeconds,
+			LeaseTags: map[string]string{
+				"evohelix.io/role":    "explore",
+				"evohelix.io/attempt": strconv.FormatInt(task.Attempt, 10),
+				"evohelix.io/step":    strconv.Itoa(task.Step),
+			},
+		})
+		if err != nil {
+			return state, err
+		}
+		defer sess.Close()
+		req.Endpoints.SandboxExecURL = sess.ExecURL()
+		req.InjectHeaders[sandbox.SandboxTokenHeader] = sess.Token()
+	}
 	resp, err := e.Agent.Invoke(ctx, req)
 	if err != nil {
 		return state, err
 	}
 	state.Artifacts = &resp.Artifacts
+	if sess != nil {
+		exportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		files, exportErr := sess.Export(exportCtx)
+		cancel()
+		sess.Close()
+		if exportErr != nil {
+			if resp.Status == "ok" {
+				return state, fmt.Errorf("export sandbox workspace: %w", exportErr)
+			}
+			slog.WarnContext(ctx, "eval.sandbox_export_skipped", "execution_id", id, "status", resp.Status, "error", exportErr)
+		} else {
+			mergeWorkspace(state.Artifacts, c.Code.Files, files)
+		}
+	}
 	state.ToolCalls = resp.ToolCalls
 	state.ToolErrors = resp.ToolErrors
 	state.Sources = resp.Sources
@@ -233,6 +277,33 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 		state.CostMicros = u.CostMicros
 	}
 	return state, nil
+}
+
+func mergeWorkspace(a *protocol.InvokeArtifacts, original, files map[string]string) {
+	var diff strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		content := files[name]
+		old, exists := original[name]
+		if exists && old == content {
+			continue
+		}
+		if a.PatchFiles == nil {
+			a.PatchFiles = make(map[string]string)
+		}
+		if _, explicit := a.PatchFiles[name]; !explicit {
+			a.PatchFiles[name] = content
+		}
+		if a.GitDiff == "" {
+			from := "/dev/null"
+			if exists {
+				from = "a/" + name
+			}
+			fmt.Fprintf(&diff, "--- %s\n+++ b/%s\n@@ %d -> %d bytes @@\n", from, name, len(old), len(a.PatchFiles[name]))
+		}
+	}
+	if a.GitDiff == "" {
+		a.GitDiff = diff.String()
+	}
 }
 
 func (e *Engine) verifySandbox(ctx context.Context, task execution) (CaseState, error) {

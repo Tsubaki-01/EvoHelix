@@ -18,8 +18,9 @@ type WorkspaceSpec struct {
 }
 
 type InvokeEndpoints struct {
-	LLMBaseURL   string `json:"llm_base_url"`
-	ToolProxyURL string `json:"tool_proxy_url"`
+	SandboxExecURL string `json:"sandbox_exec_url,omitempty"`
+	LLMBaseURL     string `json:"llm_base_url"`
+	ToolProxyURL   string `json:"tool_proxy_url"`
 }
 
 type InvokeBudget struct {

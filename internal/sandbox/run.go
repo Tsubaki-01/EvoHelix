@@ -91,15 +91,21 @@ func buildExecPayload(spec protocol.SandboxExecSpec, seconds float64) ([]byte, e
 // JSON escaping can expand a 256 KiB output to six times its raw size.
 const execOutputLimit = 2 << 20
 
-type execBuffer []byte
+type execBuffer struct {
+	data  []byte
+	limit int
+}
 
 func (b *execBuffer) Write(p []byte) (int, error) {
 	// Drain the stream even after reaching the capture limit.
-	*b = append(*b, p[:min(len(p), execOutputLimit-len(*b))]...)
+	b.data = append(b.data, p[:min(len(p), b.limit-len(b.data))]...)
 	return len(p), nil
 }
 
-func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.SandboxExecSpec, until time.Time) (protocol.SandboxExecResult, error) {
+func (p *Pool) execRaw(ctx context.Context, pod *v1.Pod, cmd []string, stdin []byte, limit int) ([]byte, []byte, error) {
+	if p.execFn != nil {
+		return p.execFn(ctx, pod, cmd, stdin, limit)
+	}
 	req := p.restAPI.Post().
 		Resource("pods").
 		Name(pod.Name).
@@ -107,7 +113,7 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.Sandbox
 		SubResource("exec")
 	req.VersionedParams(&v1.PodExecOptions{
 		Container: "sandbox",
-		Command:   []string{"python", "/opt/evohelix/run.py"},
+		Command:   cmd,
 		Stdin:     true,
 		Stdout:    true,
 		Stderr:    true,
@@ -116,19 +122,29 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.Sandbox
 	// Prefer modern WebSocket executor with automatic fallback to SPDY on older clusters.
 	wsExec, err := remotecommand.NewWebSocketExecutor(p.restCfg, http.MethodGet, req.URL().String())
 	if err != nil {
-		return protocol.SandboxExecResult{}, err
+		return nil, nil, err
 	}
 	spdyExec, err := remotecommand.NewSPDYExecutor(p.restCfg, http.MethodPost, req.URL())
 	if err != nil {
-		return protocol.SandboxExecResult{}, err
+		return nil, nil, err
 	}
 	executor, err := remotecommand.NewFallbackExecutor(wsExec, spdyExec, func(err error) bool {
 		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 	})
 	if err != nil {
-		return protocol.SandboxExecResult{}, err
+		return nil, nil, err
 	}
 
+	out, errOut := execBuffer{limit: limit}, execBuffer{limit: execOutputLimit}
+	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
+		Stdin:  bytes.NewReader(stdin),
+		Stdout: &out,
+		Stderr: &errOut,
+	})
+	return out.data, errOut.data, err
+}
+
+func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.SandboxExecSpec, until time.Time) (protocol.SandboxExecResult, error) {
 	seconds := time.Until(until).Seconds() - 0.25
 	if seconds <= 0 {
 		return protocol.SandboxExecResult{}, context.DeadlineExceeded
@@ -138,12 +154,7 @@ func (p *Pool) execInPod(ctx context.Context, pod *v1.Pod, spec protocol.Sandbox
 		return protocol.SandboxExecResult{}, err
 	}
 
-	var stdout, stderr execBuffer
-	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdin:  bytes.NewReader(payload),
-		Stdout: &stdout,
-		Stderr: &stderr,
-	})
+	stdout, stderr, err := p.execRaw(ctx, pod, []string{"python", "/opt/evohelix/run.py"}, payload, execOutputLimit)
 	if err != nil {
 		return protocol.SandboxExecResult{}, fmt.Errorf("exec %s: %w: %s", pod.Name, err, stderr)
 	}
@@ -162,6 +173,45 @@ func (p *Pool) maxTimeoutSeconds() int {
 	return p.cfg.MaxTimeoutSeconds
 }
 
+func (p *Pool) releasePod(ctx context.Context, pod *v1.Pod, timeout time.Duration) {
+	releaseCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer stop()
+	if err := p.deletePod(releaseCtx, pod); err != nil {
+		slog.Warn("sandbox.delete_failed", "pod_uid", pod.UID, "error", err)
+	}
+}
+
+func (p *Pool) leasePod(ctx context.Context, spec protocol.SandboxExecSpec, until time.Time) (*v1.Pod, bool, int, error) {
+	start := time.Now()
+	var pod *v1.Pod
+	var waited bool
+	var conflicts int
+	var err error
+	if p.cfg.Mode == "cold" {
+		cold, buildErr := p.buildPodSpec(spec.Profile)
+		if buildErr != nil {
+			return nil, false, 0, buildErr
+		}
+		annotateLease(cold, spec, until.Add(time.Second))
+		pod, err = p.pods.Create(ctx, cold, metav1.CreateOptions{})
+	} else {
+		pod, waited, conflicts, err = p.acquireWarmPod(ctx, spec, until.Add(time.Second))
+	}
+	if err != nil {
+		return nil, false, 0, fmt.Errorf("acquire sandbox: %w", err)
+	}
+	slog.InfoContext(ctx, "sandbox.leased", "task_id", spec.ExecutionID, "pod_uid", pod.UID, "mode", p.cfg.Mode)
+	if p.cfg.Mode == "cold" {
+		if err := p.waitPodReady(ctx, pod); err != nil {
+			p.releasePod(ctx, pod, 3*time.Second)
+			return nil, false, 0, err
+		}
+	}
+
+	p.acquireMS.WithLabelValues(p.cfg.Mode, strconv.FormatBool(waited)).Observe(float64(time.Since(start).Milliseconds()))
+	return pod, waited, conflicts, nil
+}
+
 // Run leases a single-use sandbox Pod, runs the code assertion, and destroys the Pod on exit.
 func (p *Pool) Run(ctx context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error) {
 	if len(spec.Command) == 0 {
@@ -177,39 +227,11 @@ func (p *Pool) Run(ctx context.Context, spec protocol.SandboxExecSpec) (protocol
 	stepCtx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 
-	var pod *v1.Pod
-	var waited bool
-	var conflicts int
-	var err error
-	if p.cfg.Mode == "cold" {
-		cold, buildErr := p.buildPodSpec(spec.Profile)
-		if buildErr != nil {
-			return protocol.SandboxExecResult{}, buildErr
-		}
-		annotateLease(cold, spec, until.Add(time.Second))
-		pod, err = p.pods.Create(stepCtx, cold, metav1.CreateOptions{})
-	} else {
-		pod, waited, conflicts, err = p.acquireWarmPod(stepCtx, spec, until.Add(time.Second))
-	}
+	pod, waited, conflicts, err := p.leasePod(stepCtx, spec, until)
 	if err != nil {
-		return protocol.SandboxExecResult{}, fmt.Errorf("acquire sandbox: %w", err)
+		return protocol.SandboxExecResult{}, err
 	}
-	defer func() {
-		releaseCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer stop()
-		if err := p.deletePod(releaseCtx, pod); err != nil {
-			slog.Warn("sandbox.delete_failed", "pod_uid", pod.UID, "error", err)
-		}
-	}()
-
-	slog.InfoContext(ctx, "sandbox.leased", "task_id", spec.ExecutionID, "pod_uid", pod.UID, "mode", p.cfg.Mode)
-	if p.cfg.Mode == "cold" {
-		if err := p.waitPodReady(stepCtx, pod); err != nil {
-			return protocol.SandboxExecResult{}, err
-		}
-	}
-
-	p.acquireMS.WithLabelValues(p.cfg.Mode, strconv.FormatBool(waited)).Observe(float64(time.Since(start).Milliseconds()))
+	defer p.releasePod(ctx, pod, 3*time.Second)
 	res, err := p.execInPod(stepCtx, pod, spec, until)
 	if err != nil {
 		return protocol.SandboxExecResult{}, err

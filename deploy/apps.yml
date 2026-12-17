@@ -104,6 +104,8 @@ services:
       <<: *runtime
       TARGET_AGENT_URL: http://mock-agent:8082
       INFERENCE_PROXY_URL: http://inference-proxy:8089
+      SANDBOX_SESSION_ADDR: ":8092"
+      SANDBOX_SESSION_ADVERTISE_URL: http://worker:8092
       WORKER_DRAIN_TIMEOUT: "90s"
     deploy: {replicas: 2}
     stop_grace_period: 120s
@@ -139,6 +141,7 @@ services:
       MINIO_ADDR: minio:9000
       PROMETHEUS_URL: http://prometheus:9090
       SCHEDULER_URL: http://scheduler:8081
+      BENCHMARK_SERVICE_URL: http://benchmark-service:8086
       GATEWAY_INSTANCES: gateway,gateway-b
     ports: ["8088:8088"]
 

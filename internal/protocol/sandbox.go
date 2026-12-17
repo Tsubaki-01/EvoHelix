@@ -24,3 +24,16 @@ type SandboxExecResult struct {
 	Waited       bool   `json:"pool_wait"`
 	Mode         string `json:"mode"`
 }
+
+type SandboxSessionExecRequest struct {
+	Command        []string `json:"command"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
+}
+
+type SandboxSessionExecResponse struct {
+	ExitCode   int    `json:"exit_code"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	TimedOut   bool   `json:"timed_out"`
+	DurationMS int64  `json:"duration_ms"`
+}

@@ -11,14 +11,14 @@ import (
 )
 
 func TestExecOutputLimit(t *testing.T) {
-	var out execBuffer
+	out := execBuffer{limit: execOutputLimit}
 	for _, chunk := range [][]byte{[]byte("prefix"), bytes.Repeat([]byte("x"), execOutputLimit), []byte("more")} {
 		if n, err := out.Write(chunk); n != len(chunk) || err != nil {
 			t.Fatalf("write: %d %v", n, err)
 		}
 	}
-	if len(out) != execOutputLimit || !bytes.HasPrefix(out, []byte("prefix")) {
-		t.Fatalf("captured %d bytes", len(out))
+	if len(out.data) != execOutputLimit || !bytes.HasPrefix(out.data, []byte("prefix")) {
+		t.Fatalf("captured %d bytes", len(out.data))
 	}
 }
 

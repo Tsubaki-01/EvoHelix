@@ -2,9 +2,11 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import run
 
@@ -83,6 +85,74 @@ class SandboxRunTests(unittest.TestCase):
                     case = {"files": {}, field: {name: "invalid"}}
                     with self.assertRaisesRegex(ValueError, "relative path"):
                         self.execute("pass", **case)
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "workspace"
+
+    def mode(self, mode, **data):
+        output = io.StringIO()
+        with patch("sys.stdin", io.StringIO(json.dumps(data))), redirect_stdout(output):
+            run.main(["--mode", mode, "--workspace-dir", str(self.root)])
+        return json.loads(output.getvalue())
+
+    def execute(self, script, seconds=5):
+        return self.mode("exec", command=[sys.executable, "-c", script], seconds=seconds)
+
+    def test_limits(self):
+        for mb, n, expected in [("256", "48", (256, 48)), ("bad", "0", (128, 32))]:
+            resource = Mock()
+            with patch.dict(sys.modules, resource=resource), patch.dict(
+                os.environ, SANDBOX_RLIMIT_AS_MB=mb, SANDBOX_RLIMIT_NPROC=n
+            ):
+                run._apply_child_limits()
+            size = expected[0] << 20
+            resource.setrlimit.assert_any_call(resource.RLIMIT_AS, (size, size))
+            resource.setrlimit.assert_any_call(resource.RLIMIT_NPROC, (expected[1], expected[1]))
+
+    def test_persistence(self):
+        self.assertEqual(self.mode("init", files={"src/a": "a"}), {"ok": True, "files": 1})
+        self.assertEqual(self.execute("open('src/a','a').write('b')")["exit_code"], 0)
+        res = self.execute("import sys; print(open('src/a').read()); print('err', file=sys.stderr)")
+        self.assertEqual((res["stdout"].strip(), res["stderr"].strip()), ("ab", "err"))
+        for cache in ("__pycache__", ".pytest_cache"):
+            run._write_file(self.root, cache + "/file", "skip")
+        (self.root / "binary").write_bytes(b"\xff")
+        self.assertEqual(self.mode("export")["files"], {"src/a": "ab"})
+        self.mode("init")
+        self.assertEqual(self.mode("export")["files"], {})
+
+    def test_timeout_and_capture(self):
+        self.mode("init")
+        self.assertTrue(self.execute("import time; time.sleep(10)", 0.1)["timed_out"])
+        res = self.execute("import sys; [s.buffer.write('中'.encode()*100000) for s in (sys.stdout, sys.stderr)]")
+        for key in ("stdout", "stderr"):
+            self.assertTrue(res[key].endswith("[truncated]"))
+            self.assertLessEqual(len(res[key].encode()), run.OUTPUT_LIMIT)
+
+    def test_reject_overlay(self):
+        with self.assertRaises(ValueError):
+            self.mode("init", overlay_files={"hidden": "secret"})
+
+    def test_symlinks(self):
+        self.mode("init")
+        outside = self.root.parent / "outside"
+        outside.write_text("secret")
+        try:
+            (self.root / "link").symlink_to(outside)
+            (self.root / "dir").symlink_to(outside.parent, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlink creation unavailable")
+        self.assertEqual(self.mode("export"), {"files": {}, "skipped_symlinks": 2})
+
+    def test_export_limits(self):
+        self.mode("init", files={"a": "中", "b": "1"})
+        for name, limit in (("MAX_EXPORT_FILES", 1), ("MAX_EXPORT_BYTES", 3)):
+            with patch.object(run, name, limit), self.assertRaises(ValueError):
+                self.mode("export")
 
 
 if __name__ == "__main__":

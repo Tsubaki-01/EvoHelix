@@ -41,6 +41,7 @@ func (o Oracle) JudgeThreshold() float64 {
 }
 
 type CodeSpec struct {
+	Interactive    bool              `json:"interactive,omitempty"`
 	Profile        string            `json:"profile,omitempty"`
 	Files          map[string]string `json:"files"`
 	ProtectedPaths []string          `json:"protected_paths,omitempty"`

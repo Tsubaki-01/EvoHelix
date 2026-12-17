@@ -525,3 +525,70 @@ func TestVisibleUploadFailure(t *testing.T) {
 		t.Fatalf("upload error: %v", err)
 	}
 }
+
+type explorationSession struct{ closed, exported bool }
+
+func (*explorationSession) ExecURL() string { return "http://worker/v2/sandbox/sessions/task%2F2/exec" }
+func (*explorationSession) Token() string   { return "test-token" }
+func (s *explorationSession) Close()        { s.closed = true }
+func (s *explorationSession) Export(context.Context) (map[string]string, error) {
+	s.exported = true
+	return map[string]string{"main": "new", "empty": "", "same": "same", "explicit": "workspace"}, nil
+}
+
+func TestInteractiveIsolation(t *testing.T) {
+	ctx := context.Background()
+	code := &protocol.CodeSpec{Interactive: true, Profile: "python", Files: map[string]string{"main": "old", "same": "same"}, ProtectedPaths: []string{"tests"}, OverlayFiles: map[string]string{"tests/check": "hidden"}, Command: []string{"verify"}}
+	task := execution{Task: workflow.Task{ID: "task", Attempt: 2}, Case: protocol.EvalCase{Code: code}}
+	sess := &explorationSession{}
+	e := Engine{Config: func(context.Context, string) (protocol.ConfigEnvelope, error) { return protocol.ConfigEnvelope{}, nil },
+		Agent: agentFunc(func(_ context.Context, req protocol.InvokeRequest) (protocol.InvokeResponse, error) {
+			if req.Endpoints.SandboxExecURL != sess.ExecURL() || req.InjectHeaders["X-EvoHelix-Sandbox-Token"] != sess.Token() {
+				t.Fatal("missing sandbox credentials")
+			}
+			return protocol.InvokeResponse{Status: "ok", Artifacts: protocol.InvokeArtifacts{PatchFiles: map[string]string{"explicit": "agent"}}}, nil
+		})}
+	if _, err := e.invokeAgent(ctx, task); err == nil || err.Error() != "interactive sandbox session router not configured" {
+		t.Fatal(err)
+	}
+	e.StartSandboxSession = func(_ context.Context, spec protocol.SandboxExecSpec) (SandboxSession, error) {
+		if spec.ExecutionID != "task/2" || spec.Profile != "python" || spec.OverlayFiles != nil || spec.LeaseTags["evohelix.io/role"] != "explore" || !reflect.DeepEqual(spec.ProtectedPaths, code.ProtectedPaths) || !reflect.DeepEqual(spec.Files, code.Files) {
+			t.Fatal("incorrect exploration inputs")
+		}
+		return sess, nil
+	}
+	state, err := e.invokeAgent(ctx, task)
+	if err != nil || !sess.closed || !sess.exported {
+		t.Fatal("session lifecycle", err)
+	}
+	if !reflect.DeepEqual(state.Artifacts.PatchFiles, map[string]string{"main": "new", "empty": "", "explicit": "agent"}) || !strings.Contains(state.Artifacts.GitDiff, "+++ b/main") {
+		t.Fatal(state.Artifacts)
+	}
+	task.Step, task.State = 1, state
+	if resolveStep(task) != stepVerifySandbox {
+		t.Fatal("verification skipped")
+	}
+	e.RunCode = func(_ context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error) {
+		if !sess.closed || spec.Files["main"] != "new" || spec.LeaseTags["evohelix.io/role"] == "explore" || !reflect.DeepEqual(spec.OverlayFiles, code.OverlayFiles) || !reflect.DeepEqual(spec.Command, code.Command) {
+			t.Fatal("incorrect verification inputs")
+		}
+		return protocol.SandboxExecResult{Passed: true, UID: "verification"}, nil
+	}
+	verified, err := e.verifySandbox(ctx, task)
+	if err != nil || verified.CodeResult.UID != "verification" {
+		t.Fatal(err)
+	}
+	for _, transport := range []bool{false, true} {
+		sess = &explorationSession{}
+		e.Agent = agentFunc(func(context.Context, protocol.InvokeRequest) (protocol.InvokeResponse, error) {
+			if transport {
+				return protocol.InvokeResponse{}, context.DeadlineExceeded
+			}
+			return protocol.InvokeResponse{Status: "budget_exceeded"}, nil
+		})
+		state, err = e.invokeAgent(ctx, task)
+		if !sess.closed || sess.exported == transport || (err != nil) != transport || (!transport && state.Artifacts.PatchFiles["main"] != "new") {
+			t.Fatal("timeout lifecycle", err)
+		}
+	}
+}

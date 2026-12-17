@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -24,6 +25,20 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/sync/errgroup"
 )
+
+func sandboxSessionAdvertiseURL(listenAddr string) string {
+	if raw := os.Getenv("SANDBOX_SESSION_ADVERTISE_URL"); raw != "" {
+		return raw
+	}
+	host, port, _ := net.SplitHostPort(listenAddr)
+	if ip := os.Getenv("POD_IP"); ip != "" {
+		host = ip
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
 
 func run() error {
 	ctx, cancel := platform.Signal()
@@ -97,15 +112,21 @@ func run() error {
 		ModelTimeout:      timeout,
 	}
 
+	group, ctx := errgroup.WithContext(ctx)
 	if platform.EnvBool("SANDBOX_ENABLED", false) {
 		pool, err := sandbox.OpenFromEnv(ctx, reg)
 		if err != nil {
 			return err
 		}
 		engine.RunCode = pool.Run
+		sessionAddr := platform.Env("SANDBOX_SESSION_ADDR", ":8092")
+		sessions := sandbox.NewSessionRouter(pool, sandboxSessionAdvertiseURL(sessionAddr))
+		engine.StartSandboxSession = func(ctx context.Context, spec protocol.SandboxExecSpec) (eval.SandboxSession, error) {
+			return sessions.Start(ctx, spec)
+		}
+		group.Go(func() error { return platform.ServeContext(ctx, sessionAddr, sessions.Handler()) })
 	}
 
-	group, ctx := errgroup.WithContext(ctx)
 	if addr := platform.Env("WORKER_METRICS_ADDR", ""); addr != "" {
 		mux := http.NewServeMux()
 		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))

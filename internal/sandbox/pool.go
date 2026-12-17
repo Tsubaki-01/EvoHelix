@@ -104,6 +104,7 @@ func (cfg Config) resolveProfile(profile string) (string, string, error) {
 
 // Pool coordinates single-use isolated sandbox Pods via a local Informer cache.
 type Pool struct {
+	execFn    func(context.Context, *v1.Pod, []string, []byte, int) ([]byte, []byte, error)
 	clientset kubernetes.Interface
 	pods      corev1.PodInterface
 	lister    listersv1.PodNamespaceLister

@@ -114,7 +114,11 @@ spec:
           env:
             - {name: OTEL_SERVICE_NAME, value: eval-worker}
             - {name: WORKER_METRICS_ADDR, value: ":8090"}
-          ports: [{name: http, containerPort: 8090}]
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: SANDBOX_SESSION_ADDR, value: ":8092"}
+          ports:
+            - {name: http, containerPort: 8090}
+            - {name: sandbox-session, containerPort: 8092}
           livenessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 10
