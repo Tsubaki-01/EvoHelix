@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 )
 
@@ -124,7 +125,16 @@ func (t httpTransport) writes(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	platform.WriteJSON(w, http.StatusOK, t.service.audit.writes(executionID))
+	if t.service.Audit == nil {
+		platform.WriteJSON(w, http.StatusOK, []protocol.WriteIntent{})
+		return
+	}
+	rows, err := t.service.Audit.Writes(r.Context(), executionID)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	platform.WriteJSON(w, http.StatusOK, rows)
 }
 
 func (t httpTransport) call(w http.ResponseWriter, r *http.Request) {

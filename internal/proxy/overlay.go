@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"sync"
@@ -35,10 +36,10 @@ func entityKey(fields patch) string {
 	return "*"
 }
 
-func (o *SessionOverlay) ApplyWrite(executionID, tool string, args json.RawMessage) {
+func (o *SessionOverlay) ApplyWrite(_ context.Context, executionID, tool string, args json.RawMessage) error {
 	var fields patch
 	if json.Unmarshal(args, &fields) != nil || len(fields) == 0 {
-		return
+		return nil
 	}
 	key := entityKey(fields)
 	o.mu.Lock()
@@ -55,23 +56,33 @@ func (o *SessionOverlay) ApplyWrite(executionID, tool string, args json.RawMessa
 		fields = merged
 	}
 	session[key] = fields
+	return nil
 }
 
-func (o *SessionOverlay) OverlayRead(executionID, tool string, args json.RawMessage, base []byte) ([]byte, bool) {
+func (o *SessionOverlay) OverlayRead(_ context.Context, executionID, tool string, args json.RawMessage, base []byte) ([]byte, bool, error) {
 	o.mu.RLock()
 	session := o.sessions.values[executionID]
 	o.mu.RUnlock()
 	if session == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	var fields patch
 	if json.Unmarshal(args, &fields) != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	key := entityKey(fields)
 	o.mu.RLock()
-	common, specific := session["*"], session[key]
+	common := session["*"]
+	var specific patch
+	if key != "*" {
+		specific = session[key]
+	}
 	o.mu.RUnlock()
+	body, ok := mergeOverlay(base, common, specific)
+	return body, ok, nil
+}
+
+func mergeOverlay(base []byte, common, specific patch) ([]byte, bool) {
 	if common == nil && specific == nil {
 		return nil, false
 	}
@@ -80,9 +91,7 @@ func (o *SessionOverlay) OverlayRead(executionID, tool string, args json.RawMess
 		return nil, false
 	}
 	maps.Copy(result, common)
-	if key != "*" {
-		maps.Copy(result, specific)
-	}
+	maps.Copy(result, specific)
 	raw, err := json.Marshal(result)
 	return raw, err == nil
 }

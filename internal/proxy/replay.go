@@ -3,7 +3,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -107,7 +106,7 @@ type Service struct {
 	cache     *redis.Client
 	locker    SetLocker
 	manifests manifestCache
-	audit     writeAudit
+	Audit     AuditStore
 	Overlay   OverlayStore
 	requests  *prometheus.CounterVec
 	latencyMS *prometheus.HistogramVec
@@ -127,6 +126,7 @@ func NewServiceWithCacheSize(objects ObjectStore, cache *redis.Client, locker Se
 		policies = DefaultPolicies()
 	}
 	return &Service{
+		Audit:     &writeAudit{},
 		manifests: manifestCache{capacity: max(1, capacity)},
 		requests:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_proxy_requests_total", Help: "Proxy calls by mode and resolved tier."}, []string{"mode", "tier"}),
 		latencyMS: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "evohelix_proxy_latency_ms", Help: "Proxy call latency in milliseconds.", Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}}, []string{"mode", "tier"}),
@@ -351,17 +351,36 @@ func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, 
 		return resp, tier, err
 	}
 	if !policy.ReadOnly {
-		s.audit.record(in, source)
-		if s.Overlay != nil {
-			s.Overlay.ApplyWrite(in.Execution, in.Tool, in.Args)
-		}
+		err = s.recordWrite(ctx, in, source)
 	} else if s.Overlay != nil {
-		// A plugin may edit its input in place. Keep the sealed response immutable.
-		if body, ok := s.Overlay.OverlayRead(in.Execution, in.Tool, in.Args, bytes.Clone(resp.Body)); ok {
+		var body []byte
+		var ok bool
+		body, ok, err = s.Overlay.OverlayRead(ctx, in.Execution, in.Tool, in.Args, resp.Body)
+		if ok {
 			resp.Body = body
 		}
 	}
+	if err != nil {
+		return Response{}, "error", err
+	}
 	return resp, tier, nil
+}
+
+func (s *Service) recordWrite(ctx context.Context, in Invocation, source string) error {
+	if s.Overlay != nil && s.Audit != nil && any(s.Overlay) == any(s.Audit) {
+		if atomic, ok := s.Overlay.(atomicWriteStore); ok {
+			return atomic.RecordWriteAndApplyOverlay(ctx, in, source)
+		}
+	}
+	if s.Audit != nil {
+		if err := s.Audit.Record(ctx, in, source); err != nil {
+			return err
+		}
+	}
+	if s.Overlay != nil {
+		return s.Overlay.ApplyWrite(ctx, in.Execution, in.Tool, in.Args)
+	}
+	return nil
 }
 
 func matchSimilarity(entries []recordedEntry, queryTokens []string, occurrence int, minScore float64) string {

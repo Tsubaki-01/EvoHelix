@@ -97,3 +97,39 @@ func BenchmarkProxyReplayL1(b *testing.B)             { benchmarkReplay(b, 1, fa
 func BenchmarkProxyReplayL2(b *testing.B)             { benchmarkReplay(b, 1, true) }
 func BenchmarkProxyReplayL1_100Calls(b *testing.B)    { benchmarkReplay(b, 100, false) }
 func BenchmarkProxyReplayL2Biz_100Calls(b *testing.B) { benchmarkReplay(b, 100, true) }
+
+func BenchmarkProxyReplayRedis(b *testing.B) {
+	for _, mode := range []string{"NoExecution", "Miss", "Hit"} {
+		b.Run(mode, func(b *testing.B) {
+			svc, in := replayFixture(b)
+			f, c := newFakeState(b)
+			state := NewRedisStateStore(c, 0)
+			svc.Overlay, svc.Audit = state, state
+			ctx := context.Background()
+			if mode != "NoExecution" {
+				in.Execution = "id"
+			}
+			if mode == "Hit" {
+				if err := state.ApplyWrite(ctx, in.Execution, "write", json.RawMessage(`{"id":"42","v":1}`)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if _, err := svc.Call(ctx, in, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if resp, err := svc.Call(ctx, in, nil); err != nil || resp.Source != "L1" {
+					b.Fatalf("source=%s err=%v", resp.Source, err)
+				}
+			}
+			b.StopTimer()
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if mode == "NoExecution" && f.calls != 0 {
+				b.Fatalf("redis calls=%d", f.calls)
+			}
+		})
+	}
+}

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,17 +20,19 @@ type testOverlay struct {
 	reads  []string
 }
 
-func (o *testOverlay) ApplyWrite(id, tool string, args json.RawMessage) {
+func (o *testOverlay) ApplyWrite(_ context.Context, id, tool string, args json.RawMessage) error {
 	o.writes = append(o.writes, id+"/"+tool+"/"+string(args))
+	return nil
 }
 
-func (o *testOverlay) OverlayRead(id, tool string, args json.RawMessage, base []byte) ([]byte, bool) {
+func (o *testOverlay) OverlayRead(_ context.Context, id, tool string, args json.RawMessage, base []byte) ([]byte, bool, error) {
 	o.reads = append(o.reads, id+"/"+tool+"/"+string(args)+"/"+string(base))
 	if id != "run-1" {
-		return nil, false
+		return nil, false, nil
 	}
+	base = bytes.Clone(base)
 	base[0] = '9'
-	return base, true
+	return base, true, nil
 }
 
 func TestWriteIntentHTTP(t *testing.T) {
@@ -125,7 +128,7 @@ func TestOverlayStore(t *testing.T) {
 	if len(overlay.writes) != 2 || overlay.writes[1] != `run-1/write/{"id":"43"}` || len(overlay.reads) != 5 {
 		t.Fatalf("overlay=%+v", overlay)
 	}
-	if len(svc.audit.writes("")) != 0 || len(svc.audit.writes("run-1")) != 2 {
+	if len(auditRows(t, svc.Audit, "")) != 0 || len(auditRows(t, svc.Audit, "run-1")) != 2 {
 		t.Fatal("incorrect write audit scope")
 	}
 }
@@ -134,15 +137,15 @@ func TestWriteAuditFIFO(t *testing.T) {
 	var audit writeAudit
 	args := json.RawMessage(`{"id":1}`)
 	for i := range 4096 {
-		audit.record(Invocation{Execution: fmt.Sprint(i), Args: args}, "L1")
+		audit.Record(context.Background(), Invocation{Execution: fmt.Sprint(i), Args: args}, "L1")
 	}
 	args[6] = '2'
-	if string(audit.writes("1")[0].Args) != `{"id":1}` {
+	if string(auditRows(t, &audit, "1")[0].Args) != `{"id":1}` {
 		t.Fatal("audit retained caller buffer")
 	}
-	audit.record(Invocation{Execution: "0", Args: args}, "L1")
-	audit.record(Invocation{Execution: "new", Args: args}, "mock_write")
-	if len(audit.writes("0")) != 0 || len(audit.writes("1")) != 1 || len(audit.writes("new")) != 1 {
+	audit.Record(context.Background(), Invocation{Execution: "0", Args: args}, "L1")
+	audit.Record(context.Background(), Invocation{Execution: "new", Args: args}, "mock_write")
+	if len(auditRows(t, &audit, "0")) != 0 || len(auditRows(t, &audit, "1")) != 1 || len(auditRows(t, &audit, "new")) != 1 {
 		t.Fatal("expected FIFO eviction of execution 0")
 	}
 	var wg sync.WaitGroup
@@ -150,12 +153,21 @@ func TestWriteAuditFIFO(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			audit.record(Invocation{Execution: "new", Args: args}, "mock_write")
-			_ = audit.writes("new")
+			audit.Record(context.Background(), Invocation{Execution: "new", Args: args}, "mock_write")
+			_ = auditRows(t, &audit, "new")
 		}()
 	}
 	wg.Wait()
-	if n := len(audit.writes("new")); n != 33 {
+	if n := len(auditRows(t, &audit, "new")); n != 33 {
 		t.Fatalf("concurrent writes=%d", n)
 	}
+}
+
+func auditRows(t *testing.T, a AuditStore, id string) []protocol.WriteIntent {
+	t.Helper()
+	rows, err := a.Writes(context.Background(), id)
+	if err != nil || rows == nil {
+		t.Errorf("writes=%v err=%v", rows, err)
+	}
+	return rows
 }
