@@ -1,0 +1,8 @@
+[project]
+name = "evohelix-sdk"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+openai = ["openai>=1.0"]
