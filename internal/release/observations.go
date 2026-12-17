@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
 
 type Cohort struct {
@@ -21,6 +23,10 @@ func (c Cohort) SemanticAvg() float64 { return rate(c.SemanticScoreSum, c.Semant
 
 type Observation struct{ Control, Candidate Cohort }
 type Options struct {
+	SignificanceAlpha      float64 `json:"significance_alpha,omitempty"`
+	MinStatCases           int     `json:"min_stat_cases,omitempty"`
+	LowPowerPolicy         string  `json:"low_power_policy,omitempty"`
+	NonInferiorityMargin   float64 `json:"non_inferiority_margin,omitempty"`
 	ObserveSeconds         int     `json:"observe_seconds"`
 	MinSamples             int     `json:"min_samples"`
 	ErrorTolerance         float64 `json:"error_tolerance"`
@@ -37,11 +43,24 @@ type Options struct {
 func Defaults() Options {
 	return Options{ObserveSeconds: 60, MinSamples: 200, ErrorTolerance: .01, LatencyTolerance: .10, Consecutive: 2,
 		TrialsPerCase: 1, MaxOverfitGap: .15,
+		MinStatCases: protocol.DefaultMinStatCases, LowPowerPolicy: "fallback_deterministic", NonInferiorityMargin: protocol.DefaultNonInferiorityMargin,
 		SemanticMinSamples: 20, SemanticScoreTolerance: .10, SemanticScoreFloor: .70}
 }
 
 func (o Options) withDefaults() Options {
 	d := Defaults()
+	if o.MinStatCases <= 0 {
+		o.MinStatCases = d.MinStatCases
+	}
+	if o.LowPowerPolicy == "" {
+		o.LowPowerPolicy = d.LowPowerPolicy
+	}
+	if o.NonInferiorityMargin <= 0 {
+		o.NonInferiorityMargin = d.NonInferiorityMargin
+	}
+	if o.LatencyTolerance <= 0 {
+		o.LatencyTolerance = d.LatencyTolerance
+	}
 	if o.SemanticMinSamples <= 0 {
 		o.SemanticMinSamples = d.SemanticMinSamples
 	}

@@ -77,17 +77,18 @@ type RunStats struct {
 }
 
 type RunComparison struct {
-	BaselineJobID   string   `json:"baseline_job_id"`
-	CandidateJobID  string   `json:"candidate_job_id"`
-	Baseline        RunStats `json:"baseline"`
-	Candidate       RunStats `json:"candidate"`
-	Wins            int      `json:"wins"`
-	Losses          int      `json:"losses"`
-	Ties            int      `json:"ties"`
-	PassRateDelta   float64  `json:"pass_rate_delta"`
-	PassPowKDelta   float64  `json:"pass_pow_k_delta"`
-	CostMicrosDelta int64    `json:"cost_micros_delta"`
-	P99Delta        int64    `json:"p99_delta"`
+	Significance    *StatSignificance `json:"significance,omitempty"`
+	BaselineJobID   string            `json:"baseline_job_id"`
+	CandidateJobID  string            `json:"candidate_job_id"`
+	Baseline        RunStats          `json:"baseline"`
+	Candidate       RunStats          `json:"candidate"`
+	Wins            int               `json:"wins"`
+	Losses          int               `json:"losses"`
+	Ties            int               `json:"ties"`
+	PassRateDelta   float64           `json:"pass_rate_delta"`
+	PassPowKDelta   float64           `json:"pass_pow_k_delta"`
+	CostMicrosDelta int64             `json:"cost_micros_delta"`
+	P99Delta        int64             `json:"p99_delta"`
 }
 
 var defaultWeights = map[string]float64{RubricEssential: 3, RubricImportant: 1, RubricPitfall: 2, RubricVeto: 1}
@@ -381,19 +382,16 @@ func CompareRuns(baseJobID, candJobID string, baseRows, candRows []EvalResult, b
 		PassRateDelta: cand.PassRate - base.PassRate, PassPowKDelta: cand.PassPowK - base.PassPowK,
 		CostMicrosDelta: cand.CostMicros - base.CostMicros, P99Delta: cand.P99 - base.P99,
 	}
-	for id, b := range candidate {
-		a, ok := baseline[id]
-		if !ok {
-			continue
+	var common []string
+	for id := range candidate {
+		if _, ok := baseline[id]; ok {
+			common = append(common, id)
 		}
-		switch diff := b.passed*a.total - a.passed*b.total; {
-		case diff > 0:
-			result.Wins++
-		case diff < 0:
-			result.Losses++
-		default:
-			result.Ties++
-		}
+	}
+	if len(common) > 0 {
+		paired := PairRuns(baseRows, candRows, common, StatConfig{BaseTrials: baseTrials, CandTrials: candTrials})
+		result.Wins, result.Losses, result.Ties = paired.Wins, paired.Losses, paired.Ties
+		result.Significance = paired.Significance("pass_rate")
 	}
 	return result
 }

@@ -1,7 +1,9 @@
 package release
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -217,5 +219,125 @@ func TestGateJudgeScores(t *testing.T) {
 				t.Fatalf("status=%s reason=%q", got.Status, got.Reason)
 			}
 		})
+	}
+}
+
+func statisticalRows(n int) ([]string, []protocol.EvalResult, []protocol.EvalResult) {
+	var ids []string
+	var base, cand []protocol.EvalResult
+	for i := range n {
+		id := fmt.Sprintf("secret-%d", i)
+		ids = append(ids, id)
+		r := protocol.EvalResult{CaseID: id, TokenUsage: 100, LatencyMS: 100, ToolCallCount: 100}
+		base = append(base, r)
+		r.Passed = true
+		cand = append(cand, r)
+	}
+	return ids, base, cand
+}
+
+func TestStatisticalGateModesAndP99(t *testing.T) {
+	ids, a, b := statisticalRows(20)
+	opts := Options{}
+	run := func(metric string) protocol.GateResult { return EvaluateGateWithOptions(metric, a, b, ids, true, opts) }
+	b[0].LatencyMS = 105
+	if g := run("pass_rate"); g.Status != "GATE_REJECTED" || !g.Significance.Significant {
+		t.Fatal(g)
+	}
+	opts.SignificanceAlpha = .05
+	g := run("pass_rate")
+	c := g.Significance.SecondaryChecks["p99_latency_ms"]
+	if g.Status != "READY_FOR_CANARY" || c.Method != "ratio_bound" || !c.LowPower || !c.Passed {
+		t.Fatal(g, c)
+	}
+	for i := range b {
+		b[i].LatencyMS = 90
+		b[i].ToolErrorCount = 3
+	}
+	if g := run("pass_rate"); g.Reason != "tool_error_rate outside release bounds" {
+		t.Fatal(g)
+	}
+	opts.NonInferiorityMargin = .04
+	if g := run("pass_rate"); g.Status != "READY_FOR_CANARY" {
+		t.Fatal(g)
+	}
+	for i := range b {
+		b[i].ToolErrorCount = 0
+	}
+	if g := run("p99_latency_ms"); g.Status != "READY_FOR_CANARY" || g.Significance.Method != "ratio_bound" || g.Significance.PValue != 1 || g.Significance.Gain != .1 {
+		t.Fatal(g)
+	}
+	opts.LowPowerPolicy = "reject"
+	if g := run("p99_latency_ms"); g.Reason != "p99_latency_ms insufficient statistical power" || g.Checks["p99_latency_ms"] {
+		t.Fatal(g)
+	}
+	for i := range b {
+		a[i].Passed = i >= 6
+		b[i].Passed = i < 6 || i >= 11
+	}
+	if g := run("pass_rate"); g.Reason != "pass_rate improvement not statistically significant" {
+		t.Fatal(g)
+	}
+}
+
+func TestSealedStatisticalGapAndRedaction(t *testing.T) {
+	ids, a, b := statisticalRows(20)
+	v := protocol.GateResult{Candidate: protocol.GateTotals{PassRate: 1}}
+	opts := Options{SignificanceAlpha: .05}
+	run := func() protocol.SealedGateResult { return EvaluateSealedGateWithOptions(v, a, b, ids, opts) }
+	for i := range b {
+		b[i].Passed = i < 16
+	}
+	g := run()
+	data, err := json.Marshal(g)
+	if err != nil || strings.Contains(string(data), "secret-") || strings.Contains(string(data), "case_id") || g.SealedSignificance == nil || g.Status != "READY_FOR_CANARY" || g.GeneralizationGapCILow >= .15 || g.GeneralizationGapCIHigh <= .2 {
+		t.Fatal(g, string(data), err)
+	}
+	for i := range b {
+		b[i].Passed = false
+	}
+	if g := run(); g.Status != "REJECTED_OVERFIT" || g.GeneralizationGapCILow != 1 {
+		t.Fatal(g)
+	}
+	v.Candidate.PassRate = 0
+	a[0].Passed = true
+	if g := run(); g.Status != "GATE_REJECTED" {
+		t.Fatal(g)
+	}
+	opts.MinStatCases = 21
+	opts.LowPowerPolicy = "reject"
+	if g := run(); g.Reason != "sealed evaluation insufficient statistical power" {
+		t.Fatal(g)
+	}
+	opts.LowPowerPolicy = "fallback_deterministic"
+	if g := run(); g.Reason != "sealed pass_rate regressed below baseline" {
+		t.Fatal(g)
+	}
+	b[0].SafetyVeto = true
+	if g := run(); g.Status != "REJECTED_SAFETY" {
+		t.Fatal(g)
+	}
+}
+
+func TestInvalidStatisticalOptions(t *testing.T) {
+	for _, alpha := range []float64{-1, 1, math.NaN(), .05} {
+		o := Defaults()
+		o.SignificanceAlpha = alpha
+		if alpha == .05 {
+			o.LowPowerPolicy = "unknown"
+		}
+		_, err := (Controller{}).CreateWithSealed(context.Background(), "", "", "", "", "", o)
+		if _, ok := err.(invalidInput); !ok {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestGateEarlyPairCounts(t *testing.T) {
+	ids, a, b := statisticalRows(2)
+	b[0].SafetyVeto = true
+	g := EvaluateGate("pass_rate", a, b, ids, true)
+	if g.Wins != 2 || g.Significance != nil || g.Status != "REJECTED_SAFETY" {
+		t.Fatal(g)
 	}
 }

@@ -140,7 +140,13 @@ func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset
 	if !validMetric(metric) || opts.MinSamples <= 0 || opts.ObserveSeconds < 1 || opts.Consecutive < 1 {
 		return "", invalidInput("invalid metric, observation window, sample count, or consecutive count")
 	}
+	if !(opts.SignificanceAlpha >= 0 && opts.SignificanceAlpha < 1) {
+		return "", invalidInput("significance_alpha must be in [0, 1)")
+	}
 	opts = opts.withDefaults()
+	if opts.LowPowerPolicy != "fallback_deterministic" && opts.LowPowerPolicy != "reject" {
+		return "", invalidInput("invalid low_power_policy")
+	}
 	if sealedDataset != "" {
 		d, err := c.sealedDataset(ctx, sealedDataset)
 		if err != nil {
@@ -205,8 +211,7 @@ func (c Controller) checkVisibleGate(ctx context.Context) error {
 			return err
 		}
 
-		trials := rel.Options.TrialsPerCase
-		gate := EvaluateGateWithTrials(rel.Primary, baseRows, candRows, summary.CaseIDs, summary.UsesTools, trials)
+		gate := EvaluateGateWithOptions(rel.Primary, baseRows, candRows, summary.CaseIDs, summary.UsesTools, rel.Options)
 		if gate.Status == "READY_FOR_CANARY" && rel.SealedDataset != "" {
 			if holdoutErr != nil {
 				return holdoutErr
@@ -247,7 +252,7 @@ func (c Controller) checkSealedGate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		gate := EvaluateSealedGate(visible, base, cand, ids, rel.Options.TrialsPerCase, rel.Options.MaxOverfitGap)
+		gate := EvaluateSealedGateWithOptions(visible, base, cand, ids, rel.Options)
 		return saveSealedGate(ctx, tx, rel.ID, gate)
 	})
 }

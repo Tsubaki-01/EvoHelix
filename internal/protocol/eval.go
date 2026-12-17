@@ -177,23 +177,27 @@ type GateTotals struct {
 }
 
 type GateResult struct {
-	Status       string          `json:"status"`
-	Reason       string          `json:"reason"`
-	Baseline     GateTotals      `json:"baseline"`
-	Candidate    GateTotals      `json:"candidate"`
-	Checks       map[string]bool `json:"checks"`
-	Wins         int             `json:"wins,omitempty"`
-	Losses       int             `json:"losses,omitempty"`
-	Ties         int             `json:"ties,omitempty"`
-	CostROIRatio float64         `json:"cost_roi_ratio,omitempty"`
+	Significance *StatSignificance `json:"significance,omitempty"`
+	Status       string            `json:"status"`
+	Reason       string            `json:"reason"`
+	Baseline     GateTotals        `json:"baseline"`
+	Candidate    GateTotals        `json:"candidate"`
+	Checks       map[string]bool   `json:"checks"`
+	Wins         int               `json:"wins,omitempty"`
+	Losses       int               `json:"losses,omitempty"`
+	Ties         int               `json:"ties,omitempty"`
+	CostROIRatio float64           `json:"cost_roi_ratio,omitempty"`
 }
 
 type SealedGateResult struct {
-	Status               string  `json:"status"`
-	Reason               string  `json:"reason,omitempty"`
-	VisiblePassRate      float64 `json:"visible_pass_rate"`
-	SealedPassRate       float64 `json:"sealed_pass_rate"`
-	GeneralizationGap    float64 `json:"generalization_gap"`
-	SealedPassPowK       float64 `json:"sealed_pass_pow_k"`
-	CandidateSafetyVetos int64   `json:"candidate_safety_vetos"`
+	GeneralizationGapCILow  float64           `json:"generalization_gap_ci_low,omitempty"`
+	GeneralizationGapCIHigh float64           `json:"generalization_gap_ci_high,omitempty"`
+	SealedSignificance      *StatSignificance `json:"sealed_significance,omitempty"`
+	Status                  string            `json:"status"`
+	Reason                  string            `json:"reason,omitempty"`
+	VisiblePassRate         float64           `json:"visible_pass_rate"`
+	SealedPassRate          float64           `json:"sealed_pass_rate"`
+	GeneralizationGap       float64           `json:"generalization_gap"`
+	SealedPassPowK          float64           `json:"sealed_pass_pow_k"`
+	CandidateSafetyVetos    int64             `json:"candidate_safety_vetos"`
 }

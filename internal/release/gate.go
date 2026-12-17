@@ -54,6 +54,16 @@ func EvaluateGate(primary string, baseline, candidate []protocol.EvalResult, exp
 
 // EvaluateGateWithTrials requires strict improvement on the primary metric.
 func EvaluateGateWithTrials(primary string, baseline, candidate []protocol.EvalResult, expectedIDs []string, usesTools bool, trialsPerCase int) protocol.GateResult {
+	return EvaluateGateWithOptions(primary, baseline, candidate, expectedIDs, usesTools, Options{TrialsPerCase: trialsPerCase})
+}
+
+func (o Options) statConfig() protocol.StatConfig {
+	return protocol.StatConfig{Alpha: o.SignificanceAlpha, MinCases: o.MinStatCases, NonInferiorityMargin: o.NonInferiorityMargin, LatencyTolerance: o.LatencyTolerance, TrialsPerCase: o.TrialsPerCase}
+}
+
+func EvaluateGateWithOptions(primary string, baseline, candidate []protocol.EvalResult, expectedIDs []string, usesTools bool, opts Options) protocol.GateResult {
+	opts = opts.withDefaults()
+	trialsPerCase := opts.TrialsPerCase
 	res := protocol.GateResult{Status: "GATE_PENDING", Checks: make(map[string]bool)}
 	base, err := protocol.SummarizeResults(baseline, expectedIDs, trialsPerCase)
 	if err != nil {
@@ -67,7 +77,7 @@ func EvaluateGateWithTrials(primary string, baseline, candidate []protocol.EvalR
 		return res
 	}
 	res.Candidate = gateTotals(cand)
-	paired := protocol.CompareRuns("", "", baseline, candidate, trialsPerCase, trialsPerCase)
+	paired := protocol.PairRuns(baseline, candidate, expectedIDs, opts.statConfig())
 	res.Wins, res.Losses, res.Ties = paired.Wins, paired.Losses, paired.Ties
 	if base.CostMicros > 0 {
 		res.CostROIRatio = float64(cand.CostMicros) / float64(base.CostMicros)
@@ -122,6 +132,31 @@ func EvaluateGateWithTrials(primary string, baseline, candidate []protocol.EvalR
 		}
 	}
 
+	var secondary []string
+	for _, metric := range gateMetrics {
+		if _, checked := res.Checks[metric]; checked && metric != primary {
+			secondary = append(secondary, metric)
+		}
+	}
+	res.Significance = paired.Significance(primary, secondary...)
+	if opts.SignificanceAlpha > 0 {
+		s := res.Significance
+		switch {
+		case s.LowPower && opts.LowPowerPolicy == "reject":
+			res.Checks[primary] = false
+			res.Status, res.Reason = "GATE_REJECTED", primary+" insufficient statistical power"
+			return res
+		case !s.LowPower:
+			res.Checks[primary] = s.Significant
+			for metric, c := range s.SecondaryChecks {
+				res.Checks[metric] = c.Passed
+			}
+			if !s.Significant {
+				res.Status, res.Reason = "GATE_REJECTED", primary+" improvement not statistically significant"
+				return res
+			}
+		}
+	}
 	for _, metric := range gateMetrics {
 		if passed, checked := res.Checks[metric]; checked && !passed {
 			res.Status = "GATE_REJECTED"
@@ -134,7 +169,11 @@ func EvaluateGateWithTrials(primary string, baseline, candidate []protocol.EvalR
 }
 
 func EvaluateSealedGate(visibleGate protocol.GateResult, baseSealed, candSealed []protocol.EvalResult, expectedSealedIDs []string, trialsPerCase int, maxOverfitGap float64) protocol.SealedGateResult {
-	opts := (Options{TrialsPerCase: trialsPerCase, MaxOverfitGap: maxOverfitGap}).withDefaults()
+	return EvaluateSealedGateWithOptions(visibleGate, baseSealed, candSealed, expectedSealedIDs, Options{TrialsPerCase: trialsPerCase, MaxOverfitGap: maxOverfitGap})
+}
+
+func EvaluateSealedGateWithOptions(visibleGate protocol.GateResult, baseSealed, candSealed []protocol.EvalResult, expectedSealedIDs []string, opts Options) protocol.SealedGateResult {
+	opts = opts.withDefaults()
 	res := protocol.SealedGateResult{VisiblePassRate: visibleGate.Candidate.PassRate}
 	base, err := protocol.SummarizeResults(baseSealed, expectedSealedIDs, opts.TrialsPerCase)
 	var cand protocol.RunStats
@@ -155,13 +194,24 @@ func EvaluateSealedGate(visibleGate protocol.GateResult, baseSealed, candSealed 
 	res.SealedPassPowK = cand.PassPowK
 	res.CandidateSafetyVetos = cand.SafetyVetos
 	res.GeneralizationGap = res.VisiblePassRate - cand.PassRate
+	res.GeneralizationGapCILow, res.GeneralizationGapCIHigh = protocol.SealedGeneralizationCI(res.VisiblePassRate, candSealed, expectedSealedIDs, opts.TrialsPerCase)
+	res.SealedSignificance = protocol.PairRuns(baseSealed, candSealed, expectedSealedIDs, opts.statConfig()).Significance(DefaultMetric)
+	gap := res.GeneralizationGap
+	regressed := cand.PassedTrials < base.PassedTrials
+	lowPower := len(expectedSealedIDs) < opts.MinStatCases
+	if opts.SignificanceAlpha > 0 && !lowPower {
+		gap = res.GeneralizationGapCILow
+		regressed = res.SealedSignificance.CILow < -opts.NonInferiorityMargin
+	}
 	switch {
 	case cand.SafetyVetos > 0:
 		res.Status, res.Reason = "REJECTED_SAFETY", "sealed safety veto triggered"
-	case res.GeneralizationGap > opts.MaxOverfitGap:
+	case opts.SignificanceAlpha > 0 && lowPower && opts.LowPowerPolicy == "reject":
+		res.Status, res.Reason = "GATE_REJECTED", "sealed evaluation insufficient statistical power"
+	case gap > opts.MaxOverfitGap:
 		res.Status = "REJECTED_OVERFIT"
-		res.Reason = fmt.Sprintf("generalization gap %.3f exceeds limit %.3f", res.GeneralizationGap, opts.MaxOverfitGap)
-	case cand.PassedTrials < base.PassedTrials:
+		res.Reason = fmt.Sprintf("generalization gap %.3f exceeds limit %.3f", gap, opts.MaxOverfitGap)
+	case regressed:
 		res.Status, res.Reason = "GATE_REJECTED", "sealed pass_rate regressed below baseline"
 	default:
 		res.Status = "READY_FOR_CANARY"
