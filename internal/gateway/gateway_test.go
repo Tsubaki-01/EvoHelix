@@ -175,3 +175,15 @@ func TestAgentRedirect(t *testing.T) {
 		t.Fatalf("upstream redirect: %d %v", w.Code, w.Header())
 	}
 }
+
+func TestInvalidFeedbackRoute(t *testing.T) {
+	rec := &eventRecorder{}
+	h := (&Gateway{Capture: rec}).Handler()
+	for _, field := range []string{`"stage":-1`, `"stage":101`, `"cohort":"unknown"`} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/feedback", strings.NewReader(`{"trace_id":"t",`+field+`}`)))
+		if w.Code != http.StatusBadRequest || rec.event.TraceID != "" {
+			t.Errorf("%s: status=%d event=%+v", field, w.Code, rec.event)
+		}
+	}
+}

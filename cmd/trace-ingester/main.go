@@ -36,6 +36,10 @@ func insertBatch(ctx context.Context, ck *storage.ClickHouse, records []*kgo.Rec
 			slog.Warn("trace.malformed", "partition", rec.Partition, "offset", rec.Offset, "error", err)
 			continue
 		}
+		if ev.Stage < 0 || ev.Stage > 255 {
+			slog.Warn("trace.invalid_stage", "partition", rec.Partition, "offset", rec.Offset, "stage", ev.Stage)
+			continue
+		}
 		row := traceRow{Event: ev, Tools: "[]"}
 		if len(ev.Tools) > 0 {
 			tools, err := json.Marshal(ev.Tools)

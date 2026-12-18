@@ -145,3 +145,54 @@ func TestQuotaRejection(t *testing.T) {
 		t.Fatalf("rejections=%v reserves=%d/%d elapsed=%s", errorsSeen, q.small, q.large, time.Since(start))
 	}
 }
+
+func TestUpstreamBackoff(t *testing.T) {
+	stats := &modelStats{}
+	e := &model.HTTPError{Status: 503}
+	for attempt := 1; attempt <= 5; attempt++ {
+		base := 100 * time.Millisecond << (attempt - 1)
+		retry, d := classifyRetry(e, stats, onlineLane, attempt)
+		if !retry || d < base || d >= base+base/4 {
+			t.Fatalf("attempt %d: %v %v", attempt, retry, d)
+		}
+	}
+	e.RetryAfter = time.Minute
+	if _, d := classifyRetry(e, stats, onlineLane, 1); d != time.Minute {
+		t.Fatal(d)
+	}
+	if retry, _ := classifyRetry(e, stats, onlineLane, 6); retry {
+		t.Fatal("retry limit exceeded")
+	}
+}
+
+func TestReplyPartitions(t *testing.T) {
+	for _, tc := range []struct {
+		syncCount, evalCount string
+		syncN, evalN         int32
+	}{{"", "", 2, 2}, {"3", "5", 3, 5}} {
+		t.Setenv("REPLY_SYNC_PARTITIONS", tc.syncCount)
+		t.Setenv("REPLY_EVAL_PARTITIONS", tc.evalCount)
+		b, err := Open([]string{"localhost:9092"}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(b.Close)
+		for _, key := range []string{"a", "b", "c", "d"} {
+			if b.replyPartition("gw", key) != hashPartition(key, tc.syncN) || b.replyPartition("", key) != tc.syncN+hashPartition(key, tc.evalN) {
+				t.Fatal(tc, key)
+			}
+		}
+	}
+}
+
+func TestInvalidReplyPartitions(t *testing.T) {
+	for _, name := range []string{"REPLY_SYNC_PARTITIONS", "REPLY_EVAL_PARTITIONS"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "0")
+			if b, err := Open([]string{"localhost:9092"}, nil, nil); err == nil {
+				b.Close()
+				t.Fatal("accepted zero partitions")
+			}
+		})
+	}
+}

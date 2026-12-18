@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"sync"
@@ -20,11 +21,14 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const maxUpstreamRetries = 5
+
 type workItem struct {
-	request protocol.InferenceRequest
-	queued  time.Time
-	ctx     context.Context
-	ack     func(error)
+	attempts int
+	request  protocol.InferenceRequest
+	queued   time.Time
+	ctx      context.Context
+	ack      func(error)
 }
 
 type retrySignal struct {
@@ -367,7 +371,8 @@ func (p *modelPool) executeItem(ctx context.Context, lane int, item *workItem, a
 
 		if err != nil {
 			span.RecordError(err)
-			if retry, backoff := classifyRetry(err, stats, lane); retry && time.Now().Add(backoff).Before(item.request.Deadline) {
+			item.attempts++
+			if retry, backoff := classifyRetry(err, stats, lane, item.attempts); retry && time.Now().Add(backoff).Before(item.request.Deadline) {
 				span.SetAttributes(attribute.String("error", err.Error()), attribute.Bool("retry", true))
 				select {
 				case p.done <- lane:
@@ -407,21 +412,22 @@ func (p *modelPool) executeItem(ctx context.Context, lane int, item *workItem, a
 	}
 }
 
-func classifyRetry(err error, stats *modelStats, lane int) (bool, time.Duration) {
-	backoff := 100 * time.Millisecond
+func classifyRetry(err error, stats *modelStats, lane, attempt int) (bool, time.Duration) {
+	base := 100 * time.Millisecond << min(attempt-1, 4)
+	backoff := base + rand.N(base/4)
 	var httpErr *model.HTTPError
 	if errors.As(err, &httpErr) {
 		if httpErr.Status == http.StatusTooManyRequests {
 			stats.rejected[lane].Add(1)
 		}
 		if httpErr.Status == http.StatusTooManyRequests || httpErr.Status >= 500 {
-			return true, max(backoff, httpErr.RetryAfter)
+			return attempt <= maxUpstreamRetries, max(backoff, httpErr.RetryAfter)
 		}
 		return false, 0
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
-		return true, backoff
+		return attempt <= maxUpstreamRetries, backoff
 	}
 	return false, 0
 }

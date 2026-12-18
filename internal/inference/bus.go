@@ -11,12 +11,14 @@ import (
 	"fmt"
 	"hash/crc32"
 	"log/slog"
+	"math"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/bus"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -35,13 +37,11 @@ const (
 	gatewayNotifyPrefix = "inference:notify:gw:"
 )
 
-// KEDA tracks partitions 2 and 3 for asynchronous worker replies.
-func replyPartition(replyTarget, key string) int32 {
-	part := hashPartition(key, 2)
+func (b *Bus) replyPartition(replyTarget, key string) int32 {
 	if replyTarget != "" {
-		return part
+		return hashPartition(key, b.syncReplyPartitions)
 	}
-	return 2 + part
+	return b.syncReplyPartitions + hashPartition(key, b.evalReplyPartitions)
 }
 
 func hashPartition(key string, numPartitions int32) int32 {
@@ -55,6 +55,8 @@ type recordWriter interface {
 
 // Bus produces inference requests/replies over Kafka and wakes synchronous callers via Redis.
 type Bus struct {
+	syncReplyPartitions, evalReplyPartitions int32
+
 	brokers     []string
 	writer      recordWriter
 	cache       *redis.Client
@@ -73,16 +75,29 @@ type Bus struct {
 
 // Open constructs a Bus with explicit Kafka brokers, Redis client, and model registry.
 func Open(brokers []string, cache *redis.Client, models *model.Registry) (*Bus, error) {
+	syncN, err := platform.EnvInt("REPLY_SYNC_PARTITIONS", 2)
+	if err != nil || syncN <= 0 || syncN > math.MaxInt32 {
+		return nil, errors.New("REPLY_SYNC_PARTITIONS must be a positive int32")
+	}
+	evalN, err := platform.EnvInt("REPLY_EVAL_PARTITIONS", 2)
+	if err != nil || evalN <= 0 || evalN > math.MaxInt32-syncN {
+		return nil, errors.New("REPLY_EVAL_PARTITIONS must be positive and total reply partitions must fit int32")
+	}
 	writer, err := bus.Producer(brokers, kgo.RecordPartitioner(kgo.ManualPartitioner()))
 	if err != nil {
 		return nil, err
 	}
-	return newBus(brokers, writer, cache, models), nil
+	b := newBus(brokers, writer, cache, models)
+	b.syncReplyPartitions, b.evalReplyPartitions = int32(syncN), int32(evalN)
+	return b, nil
 }
 
 func newBus(brokers []string, writer recordWriter, cache *redis.Client, models *model.Registry) *Bus {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Bus{
+		syncReplyPartitions: 2,
+		evalReplyPartitions: 2,
+
 		muxCtx:    ctx,
 		stopMux:   cancel,
 		brokers:   append([]string(nil), brokers...),
@@ -215,7 +230,7 @@ func (b *Bus) respond(ctx context.Context, reply protocol.InferenceReply) error 
 		key = cmp.Or(reply.SessionKey, key)
 	}
 	reply.Input = model.Request{}
-	return b.send(ctx, repliesTopic, key, replyPartition(reply.ReplyTarget, key), reply)
+	return b.send(ctx, repliesTopic, key, b.replyPartition(reply.ReplyTarget, key), reply)
 }
 
 // PublishEval sends a single evaluation request to its model topic.

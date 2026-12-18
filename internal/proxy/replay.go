@@ -287,16 +287,19 @@ func (s *Service) checkUnsealed(ctx context.Context, set string) error {
 }
 
 func (s *Service) record(ctx context.Context, in Invocation, row recordedEntry, live Downstream) (Response, error) {
+	if err := s.checkUnsealed(ctx, in.Set); err != nil {
+		return Response{}, err
+	}
+	resp, err := live(ctx, in)
+	if err != nil {
+		return Response{}, err
+	}
+	resp.Source = "record"
 	var out Response
-	err := s.locker.WithLock(ctx, in.Set, false, func() error {
+	err = s.locker.WithLock(ctx, in.Set, false, func() error {
 		if err := s.checkUnsealed(ctx, in.Set); err != nil {
 			return err
 		}
-		resp, err := live(ctx, in)
-		if err != nil {
-			return err
-		}
-		resp.Source = "record"
 		out, err = s.storeEntry(ctx, setRoot(in.Set)+"draft/", row, resp)
 		return err
 	})

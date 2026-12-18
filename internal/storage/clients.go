@@ -58,7 +58,9 @@ func OpenEtcd(cfg EtcdConfig) (*clientv3.Client, error) {
 		timeout = 5 * time.Second
 	}
 	return clientv3.New(clientv3.Config{
-		Endpoints:   cfg.Endpoints,
-		DialTimeout: timeout,
+		Endpoints:            cfg.Endpoints,
+		DialTimeout:          timeout,
+		DialKeepAliveTime:    10 * time.Second,
+		DialKeepAliveTimeout: 3 * time.Second,
 	})
 }

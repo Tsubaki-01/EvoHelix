@@ -91,7 +91,7 @@ def _output(output):
 def _execute(root, case, separate=True):
     started = time.time_ns() // 1_000_000
     begin = time.monotonic_ns()
-    group = separate and os.name == "posix"
+    group = os.name == "posix"
     proc = subprocess.Popen(
         case["command"], cwd=root, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE if separate else subprocess.STDOUT,

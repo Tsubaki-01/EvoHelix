@@ -57,7 +57,7 @@ func isSlowRegression(obs Observation, opts Options) bool {
 	if ctrl.Calls > 0 && cand.Calls > 0 && exceedsRate(rate(ctrl.ToolErrors, ctrl.Calls), rate(cand.ToolErrors, cand.Calls)) {
 		return true
 	}
-	return cand.P99 > ctrl.P99*(1+opts.LatencyTolerance)
+	return ctrl.P99 > 0 && cand.P99 > 0 && cand.P99 > ctrl.P99*(1+opts.LatencyTolerance)
 }
 
 // isStageHealthy verifies full post-convergence stage metrics before promoting to the next tier.
@@ -67,7 +67,7 @@ func isStageHealthy(obs Observation, opts Options) bool {
 		return false
 	}
 	errOK := rate(cand.Errors, cand.Completed) <= rate(ctrl.Errors, ctrl.Completed)+opts.ErrorTolerance
-	p99OK := cand.P99 <= ctrl.P99*(1+opts.LatencyTolerance)
+	p99OK := (ctrl.P99 == 0 && cand.P99 == 0) || (ctrl.P99 > 0 && cand.P99 > 0 && cand.P99 <= ctrl.P99*(1+opts.LatencyTolerance))
 	toolsOK := ctrl.Calls == 0 || cand.Calls == 0 || rate(cand.ToolErrors, cand.Calls) <= rate(ctrl.ToolErrors, ctrl.Calls)+opts.ErrorTolerance
 	return errOK && p99OK && toolsOK && !semanticRegression(obs, opts)
 }

@@ -101,3 +101,16 @@ func TestSemanticFailuresAndVetos(t *testing.T) {
 		}
 	}
 }
+
+func TestMissingLatency(t *testing.T) {
+	var obs Observation
+	obs.Control.Completed, obs.Candidate.Completed = 100, 100
+	obs.Candidate.P99 = 1
+	if isSlowRegression(obs, Options{}) || isStageHealthy(obs, Options{}) {
+		t.Error("missing control latency")
+	}
+	obs.Control.P99, obs.Candidate.P99 = 1, 0
+	if isStageHealthy(obs, Options{}) {
+		t.Error("missing candidate latency")
+	}
+}

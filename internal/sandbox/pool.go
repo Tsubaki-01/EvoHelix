@@ -149,6 +149,8 @@ func Open(cfg Config) (*Pool, error) {
 	if err != nil {
 		return nil, err
 	}
+	restCfg.QPS = 50
+	restCfg.Burst = 100
 	clientset, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
 		return nil, err

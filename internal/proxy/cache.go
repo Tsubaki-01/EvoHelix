@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -94,7 +95,9 @@ func (s *Service) loadManifest(ctx context.Context, set string) (*cachedManifest
 		if m := s.manifests.get(set); m != nil {
 			return m, nil
 		}
-		raw, err := s.readCached(ctx, setRoot(set)+"index")
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		raw, err := s.readCached(loadCtx, setRoot(set)+"index")
 		if err != nil {
 			return nil, err
 		}
@@ -126,7 +129,9 @@ func (c *sealedValues[T]) get(ctx context.Context, key string, load func(context
 		if cached, ok := c.items.Load(key); ok {
 			return cached, nil
 		}
-		value, err := load(ctx, key)
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		value, err := load(loadCtx, key)
 		if err == nil {
 			c.items.Store(key, value)
 		}

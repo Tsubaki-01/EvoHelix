@@ -119,6 +119,7 @@ func run() error {
 	}
 
 	group, ctx := errgroup.WithContext(ctx)
+	var serveSessions func(context.Context) error
 	if platform.EnvBool("SANDBOX_ENABLED", false) {
 		pool, err := sandbox.OpenFromEnv(ctx, reg)
 		if err != nil {
@@ -134,7 +135,9 @@ func run() error {
 		engine.StartSandboxSession = func(ctx context.Context, spec protocol.SandboxExecSpec) (eval.SandboxSession, error) {
 			return sessions.Start(ctx, spec)
 		}
-		group.Go(func() error { return platform.ServeContext(ctx, sessionAddr, sessions.Handler()) })
+		serveSessions = func(sessionCtx context.Context) error {
+			return platform.ServeContext(sessionCtx, sessionAddr, sessions.Handler())
+		}
 	}
 
 	if addr := platform.Env("WORKER_METRICS_ADDR", ""); addr != "" {
@@ -150,8 +153,21 @@ func run() error {
 		Slots:        slots,
 		Replies:      infBus.EvalReplies,
 	}
-	group.Go(func() error { return worker.Run(ctx) })
+	runWorkerWithSessions(group, ctx, worker.Run, serveSessions)
 	return group.Wait()
+}
+
+func runWorkerWithSessions(group *errgroup.Group, ctx context.Context, run, serve func(context.Context) error) {
+	if serve == nil {
+		group.Go(func() error { return run(ctx) })
+		return
+	}
+	sessionCtx, stopSessions := context.WithCancel(context.Background())
+	group.Go(func() error { return serve(sessionCtx) })
+	group.Go(func() error {
+		defer stopSessions()
+		return run(ctx)
+	})
 }
 
 func main() {

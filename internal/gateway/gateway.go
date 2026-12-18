@@ -262,6 +262,14 @@ func (g *Gateway) serveFeedback(w http.ResponseWriter, r *http.Request) {
 		platform.WriteDecodeError(w, err, "source trace_id required")
 		return
 	}
+	if in.Stage < 0 || in.Stage > 100 {
+		platform.WriteError(w, http.StatusBadRequest, "stage must be between 0 and 100")
+		return
+	}
+	if in.Cohort != "" && in.Cohort != "control" && in.Cohort != "candidate" {
+		platform.WriteError(w, http.StatusBadRequest, "cohort must be empty, control or candidate")
+		return
+	}
 	g.Metrics.Feedback(in.RouteTag)
 	if g.Capture != nil {
 		signalType := cmp.Or(in.SignalType, "thumbs_down")

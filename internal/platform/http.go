@@ -44,6 +44,7 @@ var pooledTransport = sync.OnceValue(func() *otelhttp.Transport {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.MaxIdleConns = 4096
 	base.MaxIdleConnsPerHost = 2048
+	base.ResponseHeaderTimeout = 60 * time.Second
 	base.IdleConnTimeout = 90 * time.Second
 	return otelhttp.NewTransport(base)
 })
@@ -198,6 +199,7 @@ func ServeContextWithReady(ctx context.Context, addr string, h http.Handler, rea
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           Handler(WithProbes(ctx, h, readyCheck)),
+		IdleTimeout:       120 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	done := make(chan struct{})

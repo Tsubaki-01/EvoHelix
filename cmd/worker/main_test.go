@@ -1,6 +1,14 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"golang.org/x/sync/errgroup"
+)
 
 func TestSandboxSessionAdvertiseURL(t *testing.T) {
 	for _, tc := range []struct{ listen, override, ip, want string }{
@@ -21,5 +29,51 @@ func TestSandboxSessionAdvertiseURL(t *testing.T) {
 		if _, err := sandboxSessionAdvertiseURL(addr); err == nil {
 			t.Errorf("accepted %q", addr)
 		}
+	}
+}
+
+func TestSessionServerDuringDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	group, ctx := errgroup.WithContext(ctx)
+	ready := make(chan string)
+	runWorkerWithSessions(group, ctx, func(ctx context.Context) error {
+		url := <-ready
+		cancel()
+		<-ctx.Done()
+		resp, err := http.Get(url)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("session status %d", resp.StatusCode)
+		}
+		return nil
+	}, func(sessionCtx context.Context) error {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if sessionCtx.Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}))
+		defer server.Close()
+		ready <- server.URL
+		<-sessionCtx.Done()
+		return nil
+	})
+	if err := group.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionListenFailureStopsWorker(t *testing.T) {
+	group, ctx := errgroup.WithContext(context.Background())
+	bindErr := errors.New("listen failed")
+	runWorkerWithSessions(group, ctx, func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}, func(context.Context) error { return bindErr })
+	if err := group.Wait(); err != bindErr {
+		t.Fatal(err)
 	}
 }

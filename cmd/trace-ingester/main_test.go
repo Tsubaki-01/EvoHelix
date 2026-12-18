@@ -46,7 +46,8 @@ func TestInsertBatchSkipsMalformed(t *testing.T) {
 	}
 	if err := insertBatch(context.Background(), ck, []*kgo.Record{
 		{Value: []byte(`{"tools":null,"traceparent":"old","extra":true}`)}, bad,
-		{Value: []byte(`{"output_ref":"ref","input_ref":"ref","tools":[{"name":"lookup"}]}`)},
+		{Value: []byte(`{"stage":-1}`)}, {Value: []byte(`{"stage":256}`)},
+		{Value: []byte(`{"stage":255,"output_ref":"ref","input_ref":"ref","tools":[{"name":"lookup"}]}`)},
 	}); err != nil {
 		t.Fatal(err)
 	}

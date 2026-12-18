@@ -21,6 +21,18 @@ class SandboxRunTests(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0, result["output"])
         return result["output"].strip()
 
+    def test_oneshot_timeout_kills_process_group(self):
+        proc = Mock(pid=123, stdout=io.BytesIO())
+        proc.wait.side_effect = [run.subprocess.TimeoutExpired("cmd", 1), -9]
+        with patch.object(run, "os") as system, patch.object(
+            run.subprocess, "Popen", return_value=proc
+        ) as spawn, patch.object(run.signal, "SIGKILL", 9, create=True):
+            system.name = "posix"
+            result = run._execute(".", {"command": ["cmd"], "seconds": 1}, separate=False)
+        self.assertTrue(result["timed_out"])
+        self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+        system.killpg.assert_called_once_with(123, 9)
+
     def test_normal_files(self):
         output = self.execute(
             "print(open('src/input.txt').read())", files={"src/input.txt": "original"}

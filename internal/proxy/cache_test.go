@@ -208,3 +208,40 @@ func TestReplayIndexParity100Calls(t *testing.T) {
 		})
 	}
 }
+
+type trackingLocker struct{ held bool }
+
+func (l *trackingLocker) WithLock(_ context.Context, _ string, _ bool, op func() error) error {
+	l.held = true
+	defer func() { l.held = false }()
+	return op()
+}
+
+func TestRecordSealDuringLive(t *testing.T) {
+	objects := memoryObjects{}
+	locker := &trackingLocker{}
+	svc := NewService(objects, nil, locker, nil)
+	_, err := svc.record(context.Background(), Invocation{Set: "set"}, recordedEntry{}, func(context.Context, Invocation) (Response, error) {
+		if locker.held {
+			t.Fatal("live call holds recording lock")
+		}
+		objects[setRoot("set")+"index"] = []byte("{}")
+		return Response{}, nil
+	})
+	if !errors.Is(err, storage.ErrExists) || len(objects) != 1 {
+		t.Fatalf("err=%v objects=%v", err, objects)
+	}
+}
+
+func TestSharedLoadSurvivesCancellation(t *testing.T) {
+	var values sealedValues[string]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := values.get(ctx, "key", func(loadCtx context.Context, _ string) (string, error) {
+		cancel()
+		return "ok", loadCtx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
