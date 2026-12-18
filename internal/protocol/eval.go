@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
 )
@@ -91,7 +93,21 @@ func ValidateDataset(d Dataset, redactCaseIDs bool) error {
 	return nil
 }
 
+func ValidateInputRef(ref string) error {
+	if ref == "" {
+		return nil
+	}
+	prefix, suffix, _ := strings.Cut(ref, "/")
+	if (prefix != "bodies" && prefix != "traces") || suffix == "" || strings.Contains(ref, `\`) || slices.Contains(strings.Split(suffix, "/"), "..") {
+		return errors.New("invalid input_ref")
+	}
+	return nil
+}
+
 func validateCase(c EvalCase) error {
+	if err := ValidateInputRef(c.InputRef); err != nil {
+		return err
+	}
 	if c.Input == "" && c.InputRef == "" {
 		return errors.New("requires input or input_ref")
 	}
@@ -119,12 +135,35 @@ func validateCase(c EvalCase) error {
 }
 
 type DatasetSummary struct {
+	JudgeModels  []string `json:"judge_models,omitempty"`
 	UsesJudge    bool     `json:"uses_judge,omitempty"`
 	Version      string   `json:"version"`
 	CaseCount    int      `json:"case_count"`
 	CaseIDs      []string `json:"case_ids"`
 	UsesTools    bool     `json:"uses_tools"`
 	JudgeVersion string   `json:"judge_version,omitempty"`
+}
+
+func (d Dataset) Summary(version string) DatasetSummary {
+	summary := DatasetSummary{
+		Version:      version,
+		CaseCount:    len(d.Cases),
+		CaseIDs:      make([]string, len(d.Cases)),
+		JudgeVersion: d.JudgeVersion,
+	}
+	for i, c := range d.Cases {
+		summary.CaseIDs[i] = c.ID
+		if c.Oracle.HasRubric() {
+			summary.UsesJudge = true
+			if c.Oracle.Model != "" {
+				summary.JudgeModels = append(summary.JudgeModels, c.Oracle.Model)
+			}
+		}
+		summary.UsesTools = summary.UsesTools || len(c.Tools) > 0
+	}
+	slices.Sort(summary.JudgeModels)
+	summary.JudgeModels = slices.Compact(summary.JudgeModels)
+	return summary
 }
 
 type JobSummary struct {

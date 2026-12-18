@@ -30,7 +30,7 @@ func TestValidateDataset(t *testing.T) {
 		{"empty", nil, "no cases"},
 		{"duplicate", []protocol.EvalCase{valid, valid}, "duplicate case_id"},
 		{"missing input", []protocol.EvalCase{{ID: "a", Oracle: valid.Oracle}}, "input or input_ref"},
-		{"object input", []protocol.EvalCase{{ID: "a", InputRef: "object/key", Oracle: valid.Oracle}}, ""},
+		{"object input", []protocol.EvalCase{{ID: "a", InputRef: "traces/key", Oracle: valid.Oracle}}, ""},
 		{"missing recording", []protocol.EvalCase{{ID: "a", Input: "hi", Tools: tools, Oracle: valid.Oracle}}, "recording_set_id"},
 		{"recorded tools", []protocol.EvalCase{{ID: "a", Input: "hi", Tools: tools, RecordingSetID: "set", Oracle: valid.Oracle}}, ""},
 		{"no oracle or code", []protocol.EvalCase{{ID: "a", Input: "hi"}}, "scoring oracle or code"},

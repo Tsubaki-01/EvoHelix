@@ -136,7 +136,7 @@ func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metr
 	return c.CreateWithSealed(ctx, dataset, "", parent, candidate, metric, opts)
 }
 
-func (c Controller) checkJudgeCalibration(ctx context.Context, usesJudge bool, judgeVersion string) (bool, string, error) {
+func (c Controller) checkJudgeCalibration(ctx context.Context, usesJudge bool, judgeVersion string, judgeModels []string) (bool, string, error) {
 	if !c.RequireJudgeCalibration || !usesJudge {
 		return true, "", nil
 	}
@@ -156,6 +156,11 @@ func (c Controller) checkJudgeCalibration(ctx context.Context, usesJudge bool, j
 	}
 	if !report.Passed {
 		return false, "uncalibrated_judge: calibration failed", nil
+	}
+	for _, m := range judgeModels {
+		if m != report.JudgeModel {
+			return false, "uncalibrated_judge: model mismatch", nil
+		}
 	}
 	maxAge := c.JudgeCalibrationMaxAge
 	if maxAge <= 0 {
@@ -190,20 +195,14 @@ func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset
 		if err := protocol.ValidateDataset(d, true); err != nil {
 			return "", invalidInput(err.Error())
 		}
-		sealedSummary.JudgeVersion = d.JudgeVersion
-		for _, item := range d.Cases {
-			if item.Oracle.HasRubric() {
-				sealedSummary.UsesJudge = true
-				break
-			}
-		}
+		sealedSummary = d.Summary(sealedDataset)
 	}
 	summary, err := c.Datasets.Summary(ctx, dataset)
 	if err != nil {
 		return "", err
 	}
 	for _, d := range []protocol.DatasetSummary{summary, sealedSummary} {
-		ok, reason, err := c.checkJudgeCalibration(ctx, d.UsesJudge, d.JudgeVersion)
+		ok, reason, err := c.checkJudgeCalibration(ctx, d.UsesJudge, d.JudgeVersion, d.JudgeModels)
 		if err != nil {
 			return "", err
 		}
@@ -242,7 +241,7 @@ func (c Controller) checkVisibleGate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	calibrated, _, err := c.checkJudgeCalibration(ctx, summary.UsesJudge, summary.JudgeVersion)
+	calibrated, _, err := c.checkJudgeCalibration(ctx, summary.UsesJudge, summary.JudgeVersion, summary.JudgeModels)
 	if err != nil {
 		return err
 	}
@@ -293,9 +292,10 @@ func (c Controller) checkSealedGate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ids := make([]string, len(d.Cases))
-	for i, item := range d.Cases {
-		ids[i] = item.ID
+	summary := d.Summary(sealed)
+	calibrated, reason, err := c.checkJudgeCalibration(ctx, summary.UsesJudge, summary.JudgeVersion, summary.JudgeModels)
+	if err != nil {
+		return err
 	}
 
 	return pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
@@ -306,11 +306,14 @@ func (c Controller) checkSealedGate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if !calibrated {
+			return saveSealedGate(ctx, tx, rel.ID, protocol.SealedGateResult{Status: "GATE_REJECTED", Reason: reason, VisiblePassRate: visible.Candidate.PassRate})
+		}
 		base, cand, err := c.store().loadJobPair(ctx, tx, rel.SealedBaselineJob, rel.SealedCandidateJob)
 		if err != nil {
 			return err
 		}
-		gate := EvaluateSealedGateWithOptions(visible, base, cand, ids, rel.Options)
+		gate := EvaluateSealedGateWithOptions(visible, base, cand, summary.CaseIDs, rel.Options)
 		return saveSealedGate(ctx, tx, rel.ID, gate)
 	})
 }

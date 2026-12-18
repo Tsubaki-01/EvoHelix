@@ -22,7 +22,7 @@ func TestReduceReply(t *testing.T) {
 		t.Fatalf("accepted agent reply: %s", next)
 	}
 	reply.SetTaskMeta("t", 1, 1, "judge")
-	reply.Output = `{"score":0}`
+	reply.Output = "```json\n" + `{"score":0}` + "\n```"
 	next, reason = ReduceReply(task, reply)
 	if reason != "" {
 		t.Fatal(reason)
@@ -116,5 +116,15 @@ func TestOfflineJudgePrompt(t *testing.T) {
 	system, _ := json.Marshal(want.Messages[0].Content)
 	if q := <-queries; !strings.Contains(q, string(system)) {
 		t.Fatal(q)
+	}
+}
+
+func TestJudgeModels(t *testing.T) {
+	d := protocol.Dataset{Cases: []protocol.EvalCase{{Oracle: protocol.Oracle{Model: "ignored"}}}}
+	for _, m := range []string{"z", "a", "z", ""} {
+		d.Cases = append(d.Cases, protocol.EvalCase{Oracle: protocol.Oracle{Model: m, Rubric: "check"}})
+	}
+	if got := SummarizeDataset("v", d).JudgeModels; !reflect.DeepEqual(got, []string{"a", "z"}) {
+		t.Fatal(got)
 	}
 }

@@ -120,10 +120,24 @@ func BuildRubricJudgeRequest(judgeModel, rubric string, items []RubricItem, payl
 	if len(items) > 0 {
 		instruction = rubricJudgeInstruction
 	}
-	return model.Request{Model: judgeModel, Messages: []model.Message{
+	return model.Request{Model: judgeModel, ResponseFormat: map[string]any{"type": "json_object"}, Messages: []model.Message{
 		{Role: "system", Content: "EVOHELIX_JUDGE: " + rubric + "\n" + instruction},
 		{Role: "user", Content: string(raw)},
 	}}, nil
+}
+
+func ExtractJSONObject(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if line, body, ok := strings.Cut(raw, "\n"); ok && strings.HasSuffix(body, "```") {
+		switch strings.TrimSpace(line) {
+		case "```json", "```":
+			raw = strings.TrimSpace(strings.TrimSuffix(body, "```"))
+		}
+	}
+	if first, last := strings.IndexByte(raw, '{'), strings.LastIndexByte(raw, '}'); first >= 0 && last > first {
+		return raw[first : last+1]
+	}
+	return raw
 }
 
 func ParseRubricResults(items []RubricItem, raw string) ([]RubricItemResult, error) {
@@ -134,7 +148,7 @@ func ParseRubricResults(items []RubricItem, raw string) ([]RubricItemResult, err
 			Evidence string `json:"evidence"`
 		} `json:"items"`
 	}
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+	if err := json.Unmarshal([]byte(ExtractJSONObject(raw)), &parsed); err != nil {
 		return nil, err
 	}
 	if len(parsed.Items) == 0 {

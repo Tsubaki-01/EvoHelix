@@ -25,7 +25,7 @@ func TestExactMcNemarReference(t *testing.T) {
 func TestPairedBootstrapDeterminismAndDirection(t *testing.T) {
 	var ids []string
 	var a, b []EvalResult
-	for i := range 30 {
+	for i := range 100 {
 		id := strconv.Itoa(i)
 		ids = append(ids, id)
 		for j := range 2 {
@@ -34,7 +34,7 @@ func TestPairedBootstrapDeterminismAndDirection(t *testing.T) {
 			r.CostMicros = 80
 			r.ToolErrorCount = 1
 			r.LatencyMS = 90
-			r.Passed = i < 24
+			r.Passed = i < 80
 			b = append(b, r)
 		}
 	}
@@ -98,7 +98,52 @@ func TestBootstrapOneSidedAlpha(t *testing.T) {
 		b = append(b, EvalResult{CaseID: id, Passed: i < 6})
 	}
 	s := PairRuns(a, b, ids, StatConfig{}).Significance("pass_at_k")
-	if !s.Significant || s.CILow > 0 || s.PValue >= .05 {
+	if s.Significant || s.CILow > 0 || math.Abs(s.PValue-.0625) > .02 {
 		t.Fatalf("%+v", s)
+	}
+}
+
+func TestSparsePairedGain(t *testing.T) {
+	var ids []string
+	var a, b []EvalResult
+	for i := range 20 {
+		id := strconv.Itoa(i)
+		ids = append(ids, id)
+		for j := range 2 {
+			r := EvalResult{CaseID: id, TrialIdx: j, CostMicros: 100}
+			a = append(a, r)
+			if i < 4 {
+				r.Passed = true
+				r.CostMicros = 80
+			}
+			b = append(b, r)
+		}
+	}
+	pairs := PairRuns(a, b, ids, StatConfig{TrialsPerCase: 2})
+	for _, m := range []string{"pass_rate", "cost_micros"} {
+		s := pairs.Significance(m)
+		if !s.LowPower || s.Significant || s.PValue != 126.0/2001 {
+			t.Error(s)
+		}
+	}
+}
+func TestAlphaAndP99Fallback(t *testing.T) {
+	var ids []string
+	var a, b []EvalResult
+	for i := range 50 {
+		id := strconv.Itoa(i)
+		ids = append(ids, id)
+		a = append(a, EvalResult{CaseID: id, LatencyMS: 100})
+		b = append(b, EvalResult{CaseID: id, LatencyMS: 105, Passed: i < 25})
+	}
+	run := func(alpha float64) *StatSignificance {
+		return PairRuns(a, b, ids, StatConfig{Alpha: alpha}).Significance("pass_rate", "p99_latency_ms")
+	}
+	wide, narrow := run(.05), run(.5)
+	if wide.CILow >= narrow.CILow || wide.CIHigh <= narrow.CIHigh {
+		t.Fatal(wide, narrow)
+	}
+	if c := wide.SecondaryChecks["p99_latency_ms"]; c.Method != "ratio_bound" || !c.Passed || !c.LowPower {
+		t.Fatal(c)
 	}
 }

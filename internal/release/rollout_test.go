@@ -331,6 +331,7 @@ func TestCheckGates(t *testing.T) {
 		{"visible only", "GATE_PENDING", "READY_FOR_CANARY", false, true, false, ""},
 		{"start sealed pair", "GATE_PENDING", "SEALED_GATE_PENDING", true, true, false, ""},
 		{"failed sealed insert", "GATE_PENDING", "ROLLBACK", true, true, false, ""},
+		{"sealed expired", "SEALED_GATE_PENDING", "GATE_REJECTED", true, true, false, "expired"},
 		{"sealed passed", "SEALED_GATE_PENDING", "READY_FOR_CANARY", true, true, false, ""},
 		{"incomplete sealed pair", "SEALED_GATE_PENDING", "SEALED_GATE_PENDING", true, false, false, ""},
 		{"overfit", "SEALED_GATE_PENDING", "REJECTED_OVERFIT", true, false, false, ""},
@@ -342,6 +343,13 @@ func TestCheckGates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objects := &sealedObjects{key: "datasets/sealed/holdout.json", data: []byte(sealedBody)}
+			if tc.pending == "SEALED_GATE_PENDING" {
+				version := tc.judge
+				if version == "" {
+					version = "fresh"
+				}
+				objects.data = []byte(`{"judge_version":"` + version + `",` + sealedBody[1:])
+			}
 			ctrl := Controller{Objects: objects}
 			objects.onRead = func() {
 				if ctrl.DB.Stat().AcquiredConns() != 0 {
@@ -443,7 +451,7 @@ func TestCheckGates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.judge != "" && tc.verdict == "GATE_REJECTED" && !strings.Contains(update, `"reason":"uncalibrated_judge"`) {
+			if tc.pending == "GATE_PENDING" && tc.judge != "" && tc.verdict == "GATE_REJECTED" && !strings.Contains(update, `"reason":"uncalibrated_judge"`) {
 				t.Fatal(update)
 			}
 			if !strings.Contains(update, "'"+tc.verdict+"'") {
@@ -462,6 +470,9 @@ func TestCheckGates(t *testing.T) {
 				t.Fatalf("unexpected jobs: %v", inserts)
 			}
 			if tc.pending == "SEALED_GATE_PENDING" {
+				if tc.judge == "expired" && !strings.Contains(update, "uncalibrated_judge: calibration expired") {
+					t.Fatal(update)
+				}
 				if !strings.Contains(update, "sealed_gate_result") || strings.Contains(update, "private-id") || strings.Contains(update, "sealed-base") || strings.Contains(update, "sealed-cand") {
 					t.Fatalf("sealed update: %s", update)
 				}
@@ -565,7 +576,7 @@ func TestPromotionWindowAndSamples(t *testing.T) {
 type calibrationStub struct{}
 
 func (calibrationStub) Get(_ context.Context, version string) (protocol.JudgeCalibrationReport, error) {
-	r := protocol.JudgeCalibrationReport{Passed: true, CalibratedAt: time.Now()}
+	r := protocol.JudgeCalibrationReport{JudgeModel: "m", Passed: true, CalibratedAt: time.Now()}
 	switch version {
 	case "missing":
 		return r, storage.ErrNotFound
@@ -585,7 +596,7 @@ func (calibrationStub) Get(_ context.Context, version string) (protocol.JudgeCal
 
 func TestCreateJudgeCalibration(t *testing.T) {
 	ctrl := Controller{RequireJudgeCalibration: true}
-	if ok, reason, err := ctrl.checkJudgeCalibration(context.Background(), true, "v"); ok || reason != "" || err == nil || err.Error() != "calibration client not configured" {
+	if ok, reason, err := ctrl.checkJudgeCalibration(context.Background(), true, "v", nil); ok || reason != "" || err == nil || err.Error() != "calibration client not configured" {
 		t.Fatal(ok, reason, err)
 	}
 	for _, tc := range []struct {
@@ -635,5 +646,18 @@ func TestCreateJudgeCalibration(t *testing.T) {
 				t.Fatal(w.Code, w.Body)
 			}
 		})
+	}
+}
+
+func TestCalibrationModelsAndDefaultAlpha(t *testing.T) {
+	if Defaults().SignificanceAlpha != protocol.DefaultStatAlpha || (Options{}).withDefaults().SignificanceAlpha != 0 {
+		t.Fatal(Defaults())
+	}
+	c := Controller{RequireJudgeCalibration: true, Calibrations: calibrationStub{}}
+	if ok, _, err := c.checkJudgeCalibration(context.Background(), true, "fresh", []string{"m"}); !ok || err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason, err := c.checkJudgeCalibration(context.Background(), true, "fresh", []string{"m", "other"}); ok || reason != "uncalibrated_judge: model mismatch" || err != nil {
+		t.Fatal(reason, err)
 	}
 }

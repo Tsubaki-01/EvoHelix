@@ -199,10 +199,10 @@ func TestDraftRubrics(t *testing.T) {
 			judge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				var req model.Request
-				if r.URL.Path != "/v1/chat/completions" || r.Header.Get("X-EvoHelix-Lane") != "eval" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != "judge" || len(req.Messages) != 2 || !strings.Contains(req.Messages[1].Content, "orders") {
+				if r.URL.Path != "/v1/chat/completions" || r.Header.Get("X-EvoHelix-Lane") != "eval" || json.NewDecoder(r.Body).Decode(&req) != nil || req.ResponseFormat["type"] != "json_object" || req.Model != "judge" || len(req.Messages) != 2 || !strings.Contains(req.Messages[1].Content, "orders") {
 					t.Error(r.URL, r.Header, req)
 				}
-				json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": model.Message{Content: draft}}}})
+				json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": model.Message{Content: "```\n" + draft + "\n```"}}}})
 			}))
 			defer judge.Close()
 			s := &Service{Judge: &model.Client{BaseURL: judge.URL + "/v1", HTTP: judge.Client()}}

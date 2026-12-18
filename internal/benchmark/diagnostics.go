@@ -110,7 +110,7 @@ func (s *Service) DraftRubrics(ctx context.Context, req protocol.DraftRubricsReq
 		if err != nil {
 			return protocol.DraftRubricsResponse{}, err
 		}
-		reply, err := judge.Complete(ctx, model.Request{Model: req.JudgeModel, Messages: []model.Message{
+		reply, err := judge.Complete(ctx, model.Request{Model: req.JudgeModel, ResponseFormat: map[string]any{"type": "json_object"}, Messages: []model.Message{
 			{Role: "system", Content: `Draft a scoring rubric for the given case. Return only JSON {"items":[{"id":"...","level":"essential","description":"..."}]}. Use unique IDs and levels essential, important, pitfall or veto.`},
 			{Role: "user", Content: string(payload)},
 		}})
@@ -120,7 +120,7 @@ func (s *Service) DraftRubrics(ctx context.Context, req protocol.DraftRubricsReq
 		var draft struct {
 			Items []protocol.RubricItem `json:"items"`
 		}
-		if err := json.Unmarshal([]byte(reply.Content), &draft); err != nil {
+		if err := json.Unmarshal([]byte(protocol.ExtractJSONObject(reply.Content)), &draft); err != nil {
 			return protocol.DraftRubricsResponse{}, fmt.Errorf("case %s draft: %w", c.ID, err)
 		}
 		if len(draft.Items) == 0 {

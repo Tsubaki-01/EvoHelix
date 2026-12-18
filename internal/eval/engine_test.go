@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -98,7 +102,7 @@ func TestInvokeAndVerify(t *testing.T) {
 			}
 			if mode == protocol.EvalModePrefixFork {
 				task.Case.PrefixHistory = []model.Message{{Role: "assistant", Content: "before"}}
-				task.Case.InputRef = "obj"
+				task.Case.InputRef = "bodies/obj"
 				task.Case.Budget = &protocol.InvokeBudget{MaxTurns: 4, TimeoutSeconds: 20, MaxCostMicros: 99}
 			} else {
 				task.Mode = mode
@@ -119,7 +123,7 @@ func TestInvokeAndVerify(t *testing.T) {
 					return protocol.ConfigEnvelope{Model: "model", Payload: json.RawMessage(`{"system":"sys"}`)}, nil
 				},
 				ReadObject: func(_ context.Context, key string) ([]byte, error) {
-					if key != "obj" {
+					if key != "bodies/obj" {
 						t.Fatal(key)
 					}
 					return []byte("from storage"), nil
@@ -354,13 +358,13 @@ func TestJudgeTrajectoryAfterFailedRules(t *testing.T) {
 	})
 	task := execution{
 		Task: workflow.Task{ID: "task", Attempt: 2, Step: 2},
-		Case: protocol.EvalCase{InputRef: "obj", Oracle: protocol.Oracle{Pattern: "^wrong$", Model: "other-model", Expected: "reference", Rubric: "instructions",
+		Case: protocol.EvalCase{InputRef: "bodies/obj", Oracle: protocol.Oracle{Pattern: "^wrong$", Model: "other-model", Expected: "reference", Rubric: "instructions",
 			WriteIntents: []protocol.WriteIntentAssertion{{Tool: "save"}},
 			RubricItems:  []protocol.RubricItem{{ID: "v", Level: "veto", Description: "avoid errors"}}}},
 		State: CaseState{Output: "answer", Artifacts: &protocol.InvokeArtifacts{GitDiff: "patch", Messages: []model.Message{{Role: "user", Content: "history"}}, Steps: []protocol.InvokeStep{{Kind: "tool", Tool: "save"}}}},
 	}
 	e := Engine{Store: &store, ReadObject: func(_ context.Context, key string) ([]byte, error) {
-		if key != "obj" {
+		if key != "bodies/obj" {
 			t.Fatal(key)
 		}
 		return []byte("question"), nil
@@ -596,5 +600,42 @@ func TestInteractiveIsolation(t *testing.T) {
 		if !sess.closed || sess.exported == transport || (err != nil) != transport || (!transport && state.Artifacts.PatchFiles["main"] != "new") {
 			t.Fatal("timeout lifecycle", err)
 		}
+	}
+}
+
+func TestInputRefBoundary(t *testing.T) {
+	e := Engine{ReadObject: func(context.Context, string) ([]byte, error) { t.Fatal("unexpected read"); return nil, nil }}
+	for _, ref := range []string{"bodies/", "traces/", "datasets/sealed/x", "/bodies/x", `bodies/a\b`, "traces/../x", "bodies/x/.."} {
+		c := protocol.EvalCase{ID: "a", InputRef: ref, Oracle: protocol.Oracle{Expected: "x"}}
+		if protocol.ValidateDataset(protocol.Dataset{Cases: []protocol.EvalCase{c}}, true) == nil {
+			t.Error(ref)
+		}
+		if _, err := e.caseInput(context.Background(), c); err == nil {
+			t.Error(ref)
+		}
+	}
+}
+
+func TestSealedTelemetry(t *testing.T) {
+	var logs strings.Builder
+	old := slog.Default()
+	defer slog.SetDefault(old)
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	spans := tracetest.NewSpanRecorder()
+	defer otel.SetTracerProvider(otel.GetTracerProvider())
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e := Engine{Store: &workflow.Store{}}
+	e.Run(ctx, workflow.Task{IsSealed: true, ItemKey: "private-key", SpecJSON: json.RawMessage(`{"case_id":"private-case","source_trace_id":"private-source"}`), StateJSON: json.RawMessage(`{}`)})
+	if strings.Contains(logs.String(), "private-") || strings.Count(logs.String(), "[sealed]") != 2 {
+		t.Fatal(logs.String())
+	}
+	got := map[string]string{}
+	for _, a := range spans.Ended()[0].Attributes() {
+		got[string(a.Key)] = a.Value.AsString()
+	}
+	if got["case.id"] != "[sealed]" || got["source.trace_id"] != "[sealed]" {
+		t.Fatal(got)
 	}
 }

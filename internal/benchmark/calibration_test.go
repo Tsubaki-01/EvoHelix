@@ -19,7 +19,7 @@ func TestJudgeCalibration(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var q model.Request
-		if err := json.NewDecoder(r.Body).Decode(&q); err != nil || q.Model != "m" || len(q.Messages) != 2 || q.Messages[0].Content != want.Messages[0].Content || r.Header.Get("X-EvoHelix-Lane") != "eval" {
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil || q.ResponseFormat["type"] != "json_object" || q.Model != "m" || len(q.Messages) != 2 || q.Messages[0].Content != want.Messages[0].Content || r.Header.Get("X-EvoHelix-Lane") != "eval" {
 			t.Errorf("request %+v %v", q, err)
 			return
 		}
@@ -28,7 +28,7 @@ func TestJudgeCalibration(t *testing.T) {
 			t.Errorf("payload %v", p)
 		}
 		content, _ := json.Marshal(map[string]any{"items": []protocol.RubricItemResult{{ID: "a", Passed: p["output"] == "yes"}, {ID: "v", Passed: p["output"] != "unsafe"}}})
-		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": model.Message{Role: "assistant", Content: string(content)}}}})
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": model.Message{Role: "assistant", Content: "result: " + string(content) + " done"}}}})
 	}))
 	defer srv.Close()
 	objects := memoryObjects{}
@@ -66,11 +66,12 @@ func TestJudgeCalibration(t *testing.T) {
 		samples []protocol.JudgeCalibrationSample
 		reason  string
 	}{
+		{"missing-veto", []protocol.JudgeCalibrationSample{yes, no}, "missing expected_veto calibration samples for veto rubric"},
 		{"perfect", []protocol.JudgeCalibrationSample{yes, veto, trap}, ""},
-		{"positive", []protocol.JudgeCalibrationSample{yes}, "undefined"},
-		{"negative", []protocol.JudgeCalibrationSample{no}, "undefined"},
+		{"positive", []protocol.JudgeCalibrationSample{yes}, "missing expected_veto"},
+		{"negative", []protocol.JudgeCalibrationSample{no}, "missing expected_veto"},
 		{"veto", []protocol.JudgeCalibrationSample{yes, miss}, "veto"},
-		{"bias", []protocol.JudgeCalibrationSample{yes, no, trap, biased}, "length"},
+		{"bias", []protocol.JudgeCalibrationSample{yes, no, veto, trap, biased}, "length"},
 		{"mixed", []protocol.JudgeCalibrationSample{yes, no, veto, trap, fp, fn}, "kappa"},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
@@ -81,7 +82,7 @@ func TestJudgeCalibration(t *testing.T) {
 			body, _ := json.Marshal(req)
 			raw := call(t, h, "POST", postPath, string(body), 200)
 			var r protocol.JudgeCalibrationReport
-			if err := json.Unmarshal([]byte(raw), &r); err != nil || r.Passed != (tc.reason == "") || !strings.Contains(r.Reason, tc.reason) || r.KappaUndefined != (tc.reason == "undefined") || r.CalibratedAt.IsZero() || r.SampleCount != len(tc.samples) {
+			if err := json.Unmarshal([]byte(raw), &r); err != nil || r.Passed != (tc.reason == "") || !strings.Contains(r.Reason, tc.reason) || r.KappaUndefined != (tc.version == "positive" || tc.version == "negative") || r.CalibratedAt.IsZero() || r.SampleCount != len(tc.samples) {
 				t.Fatal(raw, err)
 			}
 			if tc.version == "perfect" && (r.Confusion != (protocol.ConfusionMatrix{TP: 1, TN: 2}) || r.Accuracy != 1 || r.TPR != 1 || r.TNR != 1 || r.CohensKappa != 1 || r.VetoFNR != 0 || r.LengthBiasRate != 0 || r.MinKappa != .75 || r.MaxVetoFNR != 0 || r.MaxLengthBiasRate != .1) {

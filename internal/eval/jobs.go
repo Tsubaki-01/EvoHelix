@@ -38,18 +38,7 @@ func SealedDatasetKey(version string) (string, error) {
 }
 
 func SummarizeDataset(version string, d protocol.Dataset) protocol.DatasetSummary {
-	summary := protocol.DatasetSummary{
-		Version:      version,
-		CaseCount:    len(d.Cases),
-		CaseIDs:      make([]string, len(d.Cases)),
-		JudgeVersion: d.JudgeVersion,
-	}
-	for i, c := range d.Cases {
-		summary.CaseIDs[i] = c.ID
-		summary.UsesJudge = summary.UsesJudge || c.Oracle.HasRubric()
-		summary.UsesTools = summary.UsesTools || len(c.Tools) > 0
-	}
-	return summary
+	return d.Summary(version)
 }
 
 func ValidateDataset(d protocol.Dataset) error {

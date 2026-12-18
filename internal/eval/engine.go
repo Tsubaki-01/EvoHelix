@@ -165,6 +165,9 @@ func (e *Engine) caseInput(ctx context.Context, c protocol.EvalCase) (string, er
 	if c.InputRef == "" {
 		return c.Input, nil
 	}
+	if err := protocol.ValidateInputRef(c.InputRef); err != nil {
+		return "", err
+	}
 	raw, err := e.ReadObject(ctx, c.InputRef)
 	return string(raw), err
 }
@@ -407,18 +410,22 @@ func (e *Engine) Run(ctx context.Context, raw workflow.Task) {
 		}
 		return
 	}
+	caseID, itemKey, sourceTraceID := task.Case.ID, task.ItemKey, task.Case.SourceTraceID
+	if task.IsSealed {
+		caseID, itemKey, sourceTraceID = "[sealed]", "[sealed]", "[sealed]"
+	}
 	ctx, span := otel.Tracer("evohelix/worker").Start(ctx, "eval.case", trace.WithAttributes(
 		attribute.String("job.id", task.JobID),
-		attribute.String("case.id", task.Case.ID),
-		attribute.String("source.trace_id", task.Case.SourceTraceID),
+		attribute.String("case.id", caseID),
+		attribute.String("source.trace_id", sourceTraceID),
 	))
 	defer span.End()
 
 	slog.InfoContext(ctx, "eval.step",
 		"trace_id", span.SpanContext().TraceID().String(),
-		"source_trace_id", task.Case.SourceTraceID,
+		"source_trace_id", sourceTraceID,
 		"job_id", task.JobID,
-		"case_id", task.ItemKey,
+		"case_id", itemKey,
 		"config_version", task.ConfigVersion,
 		"step", task.Step,
 	)

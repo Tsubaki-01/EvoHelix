@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,8 +77,10 @@ func (s *Service) CalibrateJudge(ctx context.Context, req protocol.JudgeCalibrat
 	}
 
 	judge := evalJudge(s.Judge)
+	var hasVetoRubric bool
 	var vetoes, misses, traps, biased int
 	for _, sample := range req.Samples {
+		hasVetoRubric = hasVetoRubric || slices.ContainsFunc(sample.RubricItems, func(item protocol.RubricItem) bool { return item.Level == protocol.RubricVeto })
 		request, err := protocol.BuildRubricJudgeRequest(req.JudgeModel, sample.Rubric, sample.RubricItems, map[string]any{
 			"input": sample.Input, "output": sample.Output, "rubric": sample.Rubric, "rubric_items": sample.RubricItems,
 		})
@@ -127,6 +130,10 @@ func (s *Service) CalibrateJudge(ctx context.Context, req protocol.JudgeCalibrat
 	r.VetoFNR = float64(misses) / float64(max(1, vetoes))
 	r.LengthBiasRate = float64(biased) / float64(max(1, traps))
 	evaluateCalibration(&r)
+	if hasVetoRubric && vetoes == 0 {
+		r.Passed = false
+		r.Reason = "missing expected_veto calibration samples for veto rubric"
+	}
 	r.CalibratedAt = time.Now().UTC()
 	raw, err := json.Marshal(r)
 	if err != nil {

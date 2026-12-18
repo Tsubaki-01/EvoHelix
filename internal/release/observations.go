@@ -43,7 +43,7 @@ type Options struct {
 func Defaults() Options {
 	return Options{ObserveSeconds: 60, MinSamples: 200, ErrorTolerance: .01, LatencyTolerance: .10, Consecutive: 2,
 		TrialsPerCase: 1, MaxOverfitGap: .15,
-		MinStatCases: protocol.DefaultMinStatCases, LowPowerPolicy: "fallback_deterministic", NonInferiorityMargin: protocol.DefaultNonInferiorityMargin,
+		SignificanceAlpha: protocol.DefaultStatAlpha, MinStatCases: protocol.DefaultMinStatCases, LowPowerPolicy: "fallback_deterministic", NonInferiorityMargin: protocol.DefaultNonInferiorityMargin,
 		SemanticMinSamples: 20, SemanticScoreTolerance: .10, SemanticScoreFloor: .70}
 }
 

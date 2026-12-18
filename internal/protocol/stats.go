@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -14,7 +15,7 @@ const (
 	DefaultStatAlpha            = .05
 	DefaultMinStatCases         = 20
 	DefaultNonInferiorityMargin = .02
-	MinP99BootstrapCases        = 30
+	MinP99BootstrapCases        = 100
 )
 
 type StatConfig struct {
@@ -104,18 +105,20 @@ func clusters(rows []EvalResult, ids []string, k int) []cluster {
 func (c *cluster) sum(rows []cluster, sample []int, latency bool) {
 	*c = cluster{latencies: c.latencies[:0]}
 	for _, i := range sample {
-		r := &rows[i]
-		c.passed += r.passed
-		c.trials += r.trials
-		c.passAtK += r.passAtK
-		c.passPowK += r.passPowK
-		c.calls += r.calls
-		c.errors += r.errors
-		c.tokens += r.tokens
-		c.costMicros += r.costMicros
-		if latency {
-			c.latencies = append(c.latencies, r.latencies...)
-		}
+		c.add(&rows[i], latency)
+	}
+}
+func (c *cluster) add(r *cluster, latency bool) {
+	c.passed += r.passed
+	c.trials += r.trials
+	c.passAtK += r.passAtK
+	c.passPowK += r.passPowK
+	c.calls += r.calls
+	c.errors += r.errors
+	c.tokens += r.tokens
+	c.costMicros += r.costMicros
+	if latency {
+		c.latencies = append(c.latencies, r.latencies...)
 	}
 }
 
@@ -170,11 +173,15 @@ func sortedCases(ids []string) []string {
 	return ids
 }
 
+func pairedRNG(ids []string) *rand.Rand {
+	seed := sha256.Sum256([]byte(strings.Join(ids, "\x00")))
+	return rand.New(rand.NewPCG(binary.LittleEndian.Uint64(seed[:8]), binary.LittleEndian.Uint64(seed[8:16])))
+}
+
 // The first sample is the observed dataset. Each subsequent sample uses
 // the same case indices for both runs and all metrics.
 func bootstrap(ids []string, visit func([]int, bool)) {
-	seed := sha256.Sum256([]byte(strings.Join(ids, "\x00")))
-	rng := rand.New(rand.NewPCG(binary.LittleEndian.Uint64(seed[:8]), binary.LittleEndian.Uint64(seed[8:16])))
+	rng := pairedRNG(ids)
 	sample := make([]int, len(ids))
 	for i := range sample {
 		sample[i] = i
@@ -188,14 +195,14 @@ func bootstrap(ids []string, visit func([]int, bool)) {
 	}
 }
 
-func interval(values []float64) (float64, float64) {
+func interval(values []float64, alpha float64) (float64, float64) {
 	slices.Sort(values)
 	quantile := func(p float64) float64 {
 		x := p * float64(len(values)-1)
 		i := int(x)
-		return values[i] + (x-float64(i))*(values[i+1]-values[i])
+		return values[i] + (x-float64(i))*(values[min(i+1, len(values)-1)]-values[i])
 	}
-	return quantile(.025), quantile(.975)
+	return quantile(alpha / 2), quantile(1 - alpha/2)
 }
 
 type PairedSample struct {
@@ -223,6 +230,50 @@ func PairRuns(baseline, candidate []EvalResult, expectedIDs []string, cfg StatCo
 		}
 	}
 	return result
+}
+
+func (pairs PairedSample) permutationPValue(metric string, observed float64) (float64, int) {
+	differs := make([]bool, len(pairs.ids))
+	discordant := 0
+	for i := range pairs.ids {
+		differs[i] = pairs.base[i].value(metric, 1) != pairs.cand[i].value(metric, 1)
+		if differs[i] {
+			discordant++
+		}
+	}
+	if observed <= 0 {
+		return 1, discordant
+	}
+	rng := pairedRNG(pairs.ids)
+	n := len(pairs.ids)
+	latency := metric == "p99_latency_ms"
+	var a, b cluster
+	count := 0
+	// Balance complete sign patterns when they divide the resampling budget.
+	balanced := discordant <= bits.TrailingZeros(DefaultBootstrapResamples)
+	offset := rng.Int()
+	for draw := range DefaultBootstrapResamples {
+		signs := draw ^ offset
+		a = cluster{latencies: a.latencies[:0]}
+		b = cluster{latencies: b.latencies[:0]}
+		for i := range pairs.ids {
+			x, y := &pairs.base[i], &pairs.cand[i]
+			flip := rng.IntN(2)
+			if balanced && differs[i] {
+				flip = signs & 1
+				signs >>= 1
+			}
+			if flip == 1 {
+				x, y = y, x
+			}
+			a.add(x, latency)
+			b.add(y, latency)
+		}
+		if metricGain(metric, a.value(metric, n), b.value(metric, n)) >= observed {
+			count++
+		}
+	}
+	return float64(count+1) / float64(DefaultBootstrapResamples+1), discordant
 }
 
 func (pairs PairedSample) Significance(primary string, secondary ...string) *StatSignificance {
@@ -280,14 +331,7 @@ func (pairs PairedSample) Significance(primary string, secondary ...string) *Sta
 			continue
 		}
 		c := &checks[i]
-		c.CILow, c.CIHigh = interval(values)
-		count := 0
-		for _, g := range values {
-			if g <= 0 {
-				count++
-			}
-		}
-		c.PValue = float64(count+1) / float64(len(values)+1)
+		c.CILow, c.CIHigh = interval(values, cfg.Alpha)
 		margin := cfg.NonInferiorityMargin
 		switch c.Metric {
 		case "cost_micros", "avg_agent_tokens":
@@ -302,6 +346,10 @@ func (pairs PairedSample) Significance(primary string, secondary ...string) *Sta
 		p.Method = "exact_mcnemar"
 		p.PValue = ExactMcNemarPValue(pairs.Wins, pairs.Losses)
 		p.LowPower = p.LowPower || math.Pow(.5, float64(pairs.Wins+pairs.Losses)) >= cfg.Alpha
+	} else if gains[0] != nil {
+		var discordant int
+		p.PValue, discordant = pairs.permutationPValue(primary, p.Gain)
+		p.LowPower = p.LowPower || math.Pow(.5, float64(discordant)) >= cfg.Alpha
 	}
 	s := &StatSignificance{
 		Method: p.Method, Metric: primary, Alpha: cfg.Alpha, Gain: p.Gain,
@@ -329,6 +377,6 @@ func SealedGeneralizationCI(visiblePassRate float64, candSealed []EvalResult, ex
 		c.sum(rows, sample, false)
 		rates = append(rates, fraction(c.passed, c.trials))
 	})
-	low, high := interval(rates)
+	low, high := interval(rates, DefaultStatAlpha)
 	return visiblePassRate - high, visiblePassRate - low
 }

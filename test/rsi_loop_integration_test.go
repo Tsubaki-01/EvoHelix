@@ -508,7 +508,7 @@ func rsiBenchmark(t *testing.T, bucket *objects, optimizer, judge string) protoc
 
 // Replay paired outcomes against the fixed production baseline. ParentID tracks experiment order.
 func rsiRounds(t *testing.T, url, parent string) {
-	opts := release.Options{TrialsPerCase: 2, SignificanceAlpha: .05, MinStatCases: 20, MaxOverfitGap: .15}
+	opts := release.Options{TrialsPerCase: 2, SignificanceAlpha: .05, LowPowerPolicy: "reject", MinStatCases: 20, MaxOverfitGap: .15}
 	ids := func(prefix string) []string {
 		var out []string
 		for i := range 20 {
@@ -544,14 +544,14 @@ func rsiRounds(t *testing.T, url, parent string) {
 		{"v4-generalized", 17, 16, "READY_FOR_CANARY", "recorded"},
 	} {
 		g := release.EvaluateGateWithOptions("pass_pow_k", base, trials(visible, tc.vis), visible, false, opts)
-		if g.Baseline.PassPowK != .25 || g.Candidate.PassPowK != float64(tc.vis)/20 || g.Significance == nil || g.Significance.LowPower {
+		if g.Baseline.PassPowK != .25 || g.Candidate.PassPowK != float64(tc.vis)/20 || g.Significance == nil || g.Significance.LowPower != (tc.name == "v1-noisy") {
 			t.Fatalf("%s %+v", tc.name, g)
 		}
 		p := g.Significance.PValue
 		status := g.Status
 		var veto int64
 		if tc.hid == 0 {
-			if p < .05 || g.Reason != "pass_pow_k improvement not statistically significant" {
+			if p < .05 || g.Significance.Significant || g.Reason != "pass_pow_k insufficient statistical power" {
 				t.Fatal(g)
 			}
 			t.Logf("round %d %s visible=%.2f p_value=%.6f %s: %s", i+1, tc.name, g.Candidate.PassPowK, p, status, g.Reason)

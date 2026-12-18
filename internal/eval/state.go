@@ -53,7 +53,7 @@ func ReduceReply(task workflow.Task, reply protocol.InferenceReply) (json.RawMes
 		var parsed struct {
 			Score *float64 `json:"score"`
 		}
-		if json.Unmarshal([]byte(reply.Output), &parsed) != nil || parsed.Score == nil || *parsed.Score < 0 || *parsed.Score > 1 {
+		if json.Unmarshal([]byte(protocol.ExtractJSONObject(reply.Output)), &parsed) != nil || parsed.Score == nil || *parsed.Score < 0 || *parsed.Score > 1 {
 			return nil, "invalid judge score"
 		}
 		state.JudgeScore = parsed.Score
