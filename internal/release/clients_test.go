@@ -21,6 +21,7 @@ func TestPromSemanticWindow(t *testing.T) {
 				{"online_eval_samples_total", "semantic_samples"},
 				{"online_eval_score_sum", "semantic_score_sum"},
 				{"online_eval_failures_total", "semantic_failures"},
+				{"online_eval_vetos_total", "semantic_vetos"},
 			} {
 				raw := "evohelix_" + m.name + `{release="rollout",stage="25"}`
 				window := "increase(" + raw + "[30s])"
@@ -35,6 +36,7 @@ func TestPromSemanticWindow(t *testing.T) {
 			io.WriteString(w, `{"status":"success","data":{"result":[
 				{"metric":{"cohort":"candidate","signal":"semantic_samples"},"value":[1000,"25"]},
 				{"metric":{"cohort":"candidate","signal":"semantic_score_sum"},"value":[1000,"10"]},
+				{"metric":{"cohort":"candidate","signal":"semantic_vetos"},"value":[1000,"1"]},
 				{"metric":{"cohort":"candidate","signal":"semantic_failures"},"value":[1000,"12"]},
 				{"metric":{"cohort":"control","signal":"semantic_samples"},"value":[1000,"20"]},
 				{"metric":{"cohort":"control","signal":"semantic_score_sum"},"value":[1000,"19"]},
@@ -52,7 +54,7 @@ func TestPromSemanticWindow(t *testing.T) {
 		}
 		srv.Close()
 		c := obs.Candidate
-		if err != nil || c.SemanticSamples != 25 || c.SemanticScoreSum != 10 || c.SemanticFailures != 12 || c.SemanticAvg() != .4 ||
+		if err != nil || c.SemanticSamples != 25 || c.SemanticScoreSum != 10 || c.SemanticVetos != 1 || c.SemanticFailures != 12 || c.SemanticAvg() != .4 ||
 			obs.Control.SemanticAvg() != .95 || c.Completed != 100 || c.P99 != 120 {
 			t.Fatalf("observation=%+v err=%v", obs, err)
 		}

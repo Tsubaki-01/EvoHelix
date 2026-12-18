@@ -23,14 +23,16 @@ import (
 const OnlineEvalConsumerGroup = "evohelix-online-eval"
 
 type OnlineEvalConfig struct {
-	SampleRate    float64               `json:"sample_rate"`
-	JudgeModel    string                `json:"judge_model"`
-	RubricItems   []protocol.RubricItem `json:"rubric_items,omitempty"`
-	PassThreshold float64               `json:"pass_threshold"`
-	MaxLatencyMS  int64                 `json:"max_latency_ms"`
+	CandidateSampleRate float64               `json:"candidate_sample_rate,omitempty"`
+	SampleRate          float64               `json:"sample_rate"`
+	JudgeModel          string                `json:"judge_model"`
+	RubricItems         []protocol.RubricItem `json:"rubric_items,omitempty"`
+	PassThreshold       float64               `json:"pass_threshold"`
+	MaxLatencyMS        int64                 `json:"max_latency_ms"`
 }
 
 type OnlineEvalRecord struct {
+	SafetyVeto    bool    `json:"-"`
 	TraceID       string  `json:"trace_id"`
 	ConfigVersion string  `json:"config_version"`
 	ReleaseID     string  `json:"release_id"`
@@ -43,11 +45,12 @@ type OnlineEvalRecord struct {
 }
 
 type OnlineEvaluator struct {
-	Brokers                     []string
-	ClickHouse                  *storage.ClickHouse
-	Judge                       *model.Client
-	Config                      OnlineEvalConfig
-	samples, scoreSum, failures *prometheus.CounterVec
+	Objects                            ObjectStore
+	Brokers                            []string
+	ClickHouse                         *storage.ClickHouse
+	Judge                              *model.Client
+	Config                             OnlineEvalConfig
+	samples, scoreSum, failures, vetos *prometheus.CounterVec
 }
 
 func evalJudge(judge *model.Client) *model.Client {
@@ -65,12 +68,13 @@ func NewOnlineEvaluator(brokers []string, ch *storage.ClickHouse, judge *model.C
 		Brokers: brokers, ClickHouse: ch, Judge: evalJudge(judge), Config: cfg,
 		samples:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_online_eval_samples_total", Help: "Sampled requests evaluated."}, labels),
 		scoreSum: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_online_eval_score_sum", Help: "Sum of semantic scores for evaluated requests."}, labels),
+		vetos:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_online_eval_vetos_total", Help: "Evaluated requests vetoed by the rubric."}, labels),
 		failures: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_online_eval_failures_total", Help: "Evaluated requests below the threshold or vetoed."}, labels),
 	}
 }
 
 func (e *OnlineEvaluator) RegisterMetrics(reg prometheus.Registerer) {
-	reg.MustRegister(e.samples, e.scoreSum, e.failures)
+	reg.MustRegister(e.samples, e.scoreSum, e.failures, e.vetos)
 }
 
 func ShouldSample(traceID string, rate float64) bool {
@@ -103,9 +107,25 @@ func healthScore(ev collector.Event, maxLatencyMS int64) float64 {
 	return float64(max(0, points)) / 10
 }
 
+func (e *OnlineEvaluator) loadPayload(ctx context.Context, inline, ref string) (string, error) {
+	if inline != "" || ref == "" || e.Objects == nil {
+		return inline, nil
+	}
+	raw, err := e.Objects.Get(ctx, ref)
+	return string(raw), err
+}
+
 func (e *OnlineEvaluator) judgeTrace(ctx context.Context, ev collector.Event) ([]protocol.RubricItemResult, error) {
+	input, err := e.loadPayload(ctx, ev.Input, ev.InputRef)
+	if err != nil {
+		return nil, err
+	}
+	output, err := e.loadPayload(ctx, ev.Output, ev.OutputRef)
+	if err != nil {
+		return nil, err
+	}
 	req, err := protocol.BuildRubricJudgeRequest(e.Config.JudgeModel, "", e.Config.RubricItems, map[string]any{
-		"input": ev.Input, "status": ev.Status, "error_type": ev.ErrorType,
+		"input": MaskPII(input), "output": MaskPII(output), "status": ev.Status, "error_type": ev.ErrorType,
 		"tools": ev.Tools, "loop_detected": ev.LoopDetected, "rubric_items": e.Config.RubricItems,
 	})
 	if err != nil {
@@ -120,7 +140,11 @@ func (e *OnlineEvaluator) judgeTrace(ctx context.Context, ev collector.Event) ([
 
 func (e *OnlineEvaluator) EvaluateEvent(ctx context.Context, ev collector.Event) (OnlineEvalRecord, bool, error) {
 	cfg := e.Config
-	if ev.EventType != "request_finished" || !ShouldSample(ev.TraceID, cfg.SampleRate) {
+	rate := cfg.SampleRate
+	if ev.Cohort == "candidate" {
+		rate = max(rate, cfg.CandidateSampleRate)
+	}
+	if ev.EventType != "request_finished" || !ShouldSample(ev.TraceID, rate) {
 		return OnlineEvalRecord{}, false, nil
 	}
 	row := OnlineEvalRecord{
@@ -143,6 +167,7 @@ func (e *OnlineEvaluator) EvaluateEvent(ctx context.Context, ev collector.Event)
 		row.RubricResults = string(raw)
 		row.SemanticScore = min(row.SemanticScore, rubric.Score)
 		if rubric.SafetyVeto {
+			row.SafetyVeto = true
 			row.SemanticFail = 1
 		}
 	}
@@ -186,6 +211,9 @@ func (e *OnlineEvaluator) ProcessBatch(ctx context.Context, records []*kgo.Recor
 		e.samples.WithLabelValues(labels...).Inc()
 		e.scoreSum.WithLabelValues(labels...).Add(row.SemanticScore)
 		failures := e.failures.WithLabelValues(labels...)
+		if row.SafetyVeto {
+			e.vetos.WithLabelValues(labels...).Inc()
+		}
 		if row.SemanticFail == 1 {
 			failures.Inc()
 		}

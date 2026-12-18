@@ -85,3 +85,19 @@ func TestStageHealth(t *testing.T) {
 		})
 	}
 }
+
+func TestSemanticFailuresAndVetos(t *testing.T) {
+	for _, tc := range []struct {
+		cand, ctrl Cohort
+		want       bool
+	}{
+		{Cohort{SemanticVetos: 1}, Cohort{}, true},
+		{Cohort{SemanticSamples: 20, SemanticScoreSum: 19, SemanticFailures: 4}, Cohort{}, true},
+		{Cohort{SemanticSamples: 20, SemanticScoreSum: 19, SemanticFailures: 3}, Cohort{}, false},
+		{Cohort{SemanticSamples: 20, SemanticScoreSum: 19, SemanticFailures: 3}, Cohort{SemanticSamples: 20, SemanticScoreSum: 19}, true},
+	} {
+		if semanticRegression(Observation{Candidate: tc.cand, Control: tc.ctrl}, Defaults()) != tc.want {
+			t.Error(tc)
+		}
+	}
+}

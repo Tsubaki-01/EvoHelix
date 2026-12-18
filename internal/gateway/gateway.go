@@ -170,7 +170,7 @@ func (g *Gateway) serveAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(upstream.StatusCode)
 	stream := in.Stream || strings.HasPrefix(upstream.Header.Get("Content-Type"), "text/event-stream")
-	g.streamUpstream(w, upstream.Body, stream, route, start, &event)
+	g.streamUpstream(w, upstream.Body, stream, route, start, &event, spanCap)
 }
 
 func (g *Gateway) forward(r *http.Request, raw []byte, route http.Header, sessionID string, cfg protocol.ConfigEnvelope) (*http.Response, error) {
@@ -207,7 +207,7 @@ func readToolHeaders(h http.Header, event *collector.Event) (calls, failures int
 	return calls, failures
 }
 
-func (g *Gateway) streamUpstream(w http.ResponseWriter, body io.Reader, stream bool, route protocol.RouteTag, start time.Time, event *collector.Event) {
+func (g *Gateway) streamUpstream(w http.ResponseWriter, body io.Reader, stream bool, route protocol.RouteTag, start time.Time, event *collector.Event, spanCap collector.SpanCapture) {
 	ctrl := http.NewResponseController(w)
 	bufPtr := streamBufPool.Get().(*[]byte)
 	buf := *bufPtr
@@ -221,6 +221,9 @@ func (g *Gateway) streamUpstream(w http.ResponseWriter, body io.Reader, stream b
 				event.TTFTMS = time.Since(start).Milliseconds()
 				g.Metrics.ObserveTTFT(route, event.TTFTMS)
 				gotFirst = true
+			}
+			if spanCap != nil {
+				spanCap.Field("output", buf[:n])
 			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				event.Status = "error"

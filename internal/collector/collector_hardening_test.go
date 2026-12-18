@@ -298,3 +298,25 @@ func TestWALStructuralCorruption(t *testing.T) {
 		})
 	}
 }
+
+func TestOutputOffload(t *testing.T) {
+	c := &Collector{cfg: Options{Budget: 16 << 20}}
+	c.objects = objectWriterFunc(func(_ context.Context, key string, r io.Reader, _ int64) error {
+		b, err := io.ReadAll(r)
+		if key != "bodies/id/output" || string(b) != "ab" {
+			t.Error(key, string(b))
+		}
+		return err
+	})
+	x := c.Begin(context.Background()).(*Capture)
+	x.event.EventID = "id"
+	x.Field("output", []byte("a"))
+	x.Field("output", []byte("b"))
+	if _, err := x.materializeAndEncode(context.Background()); err != nil || x.event.Output != "ab" || x.event.OutputState != "inline" {
+		t.Fatal(x.event, err)
+	}
+	x.offloadExcessInline(context.Background())
+	if x.event.Output != "" || x.event.OutputState != "object" || x.event.OutputRef != "bodies/id/output" {
+		t.Fatal(x.event)
+	}
+}

@@ -15,8 +15,8 @@ import (
 )
 
 type Cohort struct {
-	Completed, Errors, Calls, ToolErrors, P99           float64
-	SemanticSamples, SemanticScoreSum, SemanticFailures float64
+	Completed, Errors, Calls, ToolErrors, P99                          float64
+	SemanticSamples, SemanticScoreSum, SemanticFailures, SemanticVetos float64
 }
 
 func (c Cohort) SemanticAvg() float64 { return rate(c.SemanticScoreSum, c.SemanticSamples) }
@@ -160,6 +160,7 @@ func (p Prom) read(ctx context.Context, id string, stage int, window time.Durati
 		{"p99", "histogram_quantile(0.99," + sum("gateway_latency_ms_bucket", "le,cohort") + ")"},
 		{"semantic_samples", sum("online_eval_samples_total", "cohort")},
 		{"semantic_score_sum", sum("online_eval_score_sum", "cohort")},
+		{"semantic_vetos", sum("online_eval_vetos_total", "cohort")},
 		{"semantic_failures", sum("online_eval_failures_total", "cohort")},
 	} {
 		if query != "" {
@@ -176,7 +177,7 @@ func (p Prom) read(ctx context.Context, id string, stage int, window time.Durati
 		return Cohort{
 			Completed: get("requests_total"), Errors: get("failed_requests_total"), Calls: get("tool_calls_total"),
 			ToolErrors: get("tool_errors_total"), P99: get("p99"),
-			SemanticSamples: get("semantic_samples"), SemanticScoreSum: get("semantic_score_sum"), SemanticFailures: get("semantic_failures"),
+			SemanticSamples: get("semantic_samples"), SemanticScoreSum: get("semantic_score_sum"), SemanticFailures: get("semantic_failures"), SemanticVetos: get("semantic_vetos"),
 		}
 	}
 	return Observation{cohort("control"), cohort("candidate")}, nil

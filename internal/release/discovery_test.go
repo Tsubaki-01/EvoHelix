@@ -24,6 +24,16 @@ func (stableRoute) Get(context.Context, string, ...clientv3.OpOption) (*clientv3
 	return &clientv3.GetResponse{}, nil
 }
 
+func TestGetRoute(t *testing.T) {
+	mux := http.NewServeMux()
+	Controller{Etcd: &clientv3.Client{KV: stableRoute{}}}.Handle(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/route", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"stable_version":"stable"`) {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
 func TestDiscoveryFallbackAndGauge(t *testing.T) {
 	c := Controller{Etcd: &clientv3.Client{KV: stableRoute{}}, Instances: []string{"static"}}
 	if !slices.Equal(c.activeParticipants(), c.Instances) {

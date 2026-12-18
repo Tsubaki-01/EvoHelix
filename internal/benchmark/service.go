@@ -19,6 +19,7 @@ import (
 type Service struct {
 	ClickHouse        *storage.ClickHouse
 	Objects           ObjectStore
+	Release           ReleaseClient
 	Scheduler         SchedulerClient
 	Optimizer         OptimizerClient
 	Judge             *model.Client
@@ -32,6 +33,7 @@ type Service struct {
 	MinTriggerCount   int
 	Registry          *prometheus.Registry
 
+	expMu       sync.Mutex
 	familyMu    sync.Mutex
 	triageMu    sync.Mutex
 	metricsOnce sync.Once
@@ -108,6 +110,18 @@ func (s *Service) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /v2/datasets/draft-rubrics", post(s.DraftRubrics))
 	mux.HandleFunc("POST /v2/experiments", post(s.RecordExperiment))
+	mux.HandleFunc("PATCH /v2/experiments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Status    string `json:"status"`
+			ReleaseID string `json:"release_id"`
+		}
+		if err := platform.DecodeJSON(r, &req); err != nil {
+			platform.WriteDecodeError(w, err, err.Error())
+			return
+		}
+		rec, err := s.UpdateExperimentStatus(r.Context(), r.PathValue("id"), req.Status, req.ReleaseID)
+		writeResult(w, rec, err)
+	})
 	mux.HandleFunc("GET /v2/experiments", func(w http.ResponseWriter, r *http.Request) {
 		records, err := s.ListExperiments(r.Context(), r.URL.Query().Get("dataset_version"))
 		writeResult(w, records, err)
@@ -158,8 +172,13 @@ func (s *Service) Handler() http.Handler {
 }
 
 func (s *Service) RunPeriodicScan(ctx context.Context, interval time.Duration, parentVersion, sealedRef string) {
-	req := protocol.MineRequest{WindowSeconds: max(1, int(interval.Seconds())), ParentVersion: parentVersion, SealedDatasetRef: sealedRef}
 	platform.RunPeriodic(ctx, interval, "benchmark.mine", func(ctx context.Context) error {
+		req := protocol.MineRequest{WindowSeconds: max(1, int(interval.Seconds())), ParentVersion: parentVersion, SealedDatasetRef: sealedRef}
+		if s.Release != nil {
+			if stable, err := s.Release.CurrentStable(ctx); err == nil && stable != "" {
+				req.ParentVersion = stable
+			}
+		}
 		_, err := s.Mine(ctx, req)
 		return err
 	})

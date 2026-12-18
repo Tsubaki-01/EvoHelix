@@ -538,7 +538,7 @@ func (s *explorationSession) Export(context.Context) (map[string]string, error) 
 
 func TestInteractiveIsolation(t *testing.T) {
 	ctx := context.Background()
-	code := &protocol.CodeSpec{Interactive: true, Profile: "python", Files: map[string]string{"main": "old", "same": "same"}, ProtectedPaths: []string{"tests"}, OverlayFiles: map[string]string{"tests/check": "hidden"}, Command: []string{"verify"}}
+	code := &protocol.CodeSpec{Interactive: true, Profile: "python", Files: map[string]string{"main": "old", "same": "same", "gone": "old", "explicit": "old", "tests/a": "hidden"}, ProtectedPaths: []string{"tests"}, OverlayFiles: map[string]string{"tests/check": "hidden"}, Command: []string{"verify"}}
 	task := execution{Task: workflow.Task{ID: "task", Attempt: 2}, Case: protocol.EvalCase{Code: code}}
 	sess := &explorationSession{}
 	e := Engine{Config: func(context.Context, string) (protocol.ConfigEnvelope, error) { return protocol.ConfigEnvelope{}, nil },
@@ -561,6 +561,9 @@ func TestInteractiveIsolation(t *testing.T) {
 	if err != nil || !sess.closed || !sess.exported {
 		t.Fatal("session lifecycle", err)
 	}
+	if !reflect.DeepEqual(state.Artifacts.DeletedFiles, []string{"gone"}) || !strings.Contains(state.Artifacts.GitDiff, "--- a/gone\n+++ /dev/null\n") {
+		t.Fatal(state.Artifacts)
+	}
 	if !reflect.DeepEqual(state.Artifacts.PatchFiles, map[string]string{"main": "new", "empty": "", "explicit": "agent"}) || !strings.Contains(state.Artifacts.GitDiff, "+++ b/main") {
 		t.Fatal(state.Artifacts)
 	}
@@ -569,6 +572,9 @@ func TestInteractiveIsolation(t *testing.T) {
 		t.Fatal("verification skipped")
 	}
 	e.RunCode = func(_ context.Context, spec protocol.SandboxExecSpec) (protocol.SandboxExecResult, error) {
+		if _, ok := spec.Files["gone"]; ok {
+			t.Fatal(spec.Files)
+		}
 		if !sess.closed || spec.Files["main"] != "new" || spec.LeaseTags["evohelix.io/role"] == "explore" || !reflect.DeepEqual(spec.OverlayFiles, code.OverlayFiles) || !reflect.DeepEqual(spec.Command, code.Command) {
 			t.Fatal("incorrect verification inputs")
 		}

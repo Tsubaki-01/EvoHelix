@@ -29,7 +29,7 @@ func TestInsertBatchSkipsMalformed(t *testing.T) {
 				return
 			}
 			var tools string
-			if json.Unmarshal(row["tools"], &tools) != nil || tools != want.tools || string(row["input_ref"]) != want.ref ||
+			if json.Unmarshal(row["tools"], &tools) != nil || tools != want.tools || string(row["output_ref"]) != want.ref || string(row["input_ref"]) != want.ref ||
 				string(row["loop_detected"]) != "0" || row["traceparent"] != nil || row["extra"] != nil {
 				t.Errorf("unexpected row: %s", row)
 			}
@@ -46,7 +46,7 @@ func TestInsertBatchSkipsMalformed(t *testing.T) {
 	}
 	if err := insertBatch(context.Background(), ck, []*kgo.Record{
 		{Value: []byte(`{"tools":null,"traceparent":"old","extra":true}`)}, bad,
-		{Value: []byte(`{"input_ref":"ref","tools":[{"name":"lookup"}]}`)},
+		{Value: []byte(`{"output_ref":"ref","input_ref":"ref","tools":[{"name":"lookup"}]}`)},
 	}); err != nil {
 		t.Fatal(err)
 	}

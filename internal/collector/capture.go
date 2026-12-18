@@ -284,6 +284,10 @@ func (x *Capture) assignField(name, body, ref, state string, length int64) {
 		x.event.OriginalLength = length
 		return
 	}
+	if name == "output" {
+		x.event.Output, x.event.OutputRef, x.event.OutputState = body, ref, state
+		return
+	}
 	if idxStr, ok := strings.CutPrefix(name, "tool."); ok {
 		if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 0 && idx < len(x.event.Tools) {
 			t := &x.event.Tools[idx]
@@ -296,28 +300,25 @@ func (x *Capture) assignField(name, body, ref, state string, length int64) {
 }
 
 func (x *Capture) offloadExcessInline(ctx context.Context) {
+	offload := func(name string, body, ref, state *string) {
+		if *state != "inline" || *body == "" {
+			return
+		}
+		key := "bodies/" + x.event.EventID + "/" + name
+		if x.uploadString(ctx, key, *body) {
+			*ref, *state = key, "object"
+		} else {
+			*state = "truncated"
+		}
+		*body = ""
+	}
 	for i := len(x.event.Tools) - 1; i >= 0; i-- {
 		t := &x.event.Tools[i]
-		if t.BodyState != "inline" || t.Body == "" {
-			continue
-		}
-		key := "bodies/" + x.event.EventID + "/tool." + strconv.Itoa(i)
-		if x.uploadString(ctx, key, t.Body) {
-			t.BodyRef, t.BodyState = key, "object"
-		} else {
-			t.BodyState = "truncated"
-		}
-		t.Body = ""
+		offload("tool."+strconv.Itoa(i), &t.Body, &t.BodyRef, &t.BodyState)
 	}
-	if x.event.InputState == "inline" && x.event.Input != "" {
-		key := "bodies/" + x.event.EventID + "/input"
-		if x.uploadString(ctx, key, x.event.Input) {
-			x.event.InputRef, x.event.InputState = key, "object"
-		} else {
-			x.event.InputState = "truncated"
-		}
-		x.event.Input = ""
-	}
+	ev := &x.event
+	offload("output", &ev.Output, &ev.OutputRef, &ev.OutputState)
+	offload("input", &ev.Input, &ev.InputRef, &ev.InputState)
 }
 
 func marshalPooled(v any) ([]byte, error) {

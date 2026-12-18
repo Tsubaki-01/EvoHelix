@@ -28,11 +28,8 @@ func (s *Service) RecordExperiment(ctx context.Context, rec protocol.ExperimentR
 	if rec.ConfigVersion == "" || rec.DatasetVersion == "" {
 		return rec, invalidInput("config_version and dataset_version required")
 	}
-	switch rec.Status {
-	case "":
-		rec.Status = "recorded"
-	case "recorded", "promoted", "rejected_gate", "rejected_overfit", "rejected_safety":
-	default:
+	rec.Status = cmp.Or(rec.Status, "recorded")
+	if !validExperimentStatus(rec.Status) {
 		return rec, invalidInput("invalid experiment status")
 	}
 	if rec.ExperimentID == "" {
@@ -50,6 +47,37 @@ func (s *Service) RecordExperiment(ctx context.Context, rec protocol.ExperimentR
 		return rec, err
 	}
 	return rec, s.Objects.Create(ctx, key, raw)
+}
+
+func validExperimentStatus(status string) bool {
+	switch status {
+	case "recorded", "promoted", "rejected_gate", "rejected_overfit", "rejected_safety":
+		return true
+	}
+	return false
+}
+
+func (s *Service) UpdateExperimentStatus(ctx context.Context, id, status, releaseID string) (protocol.ExperimentRecord, error) {
+	if !validExperimentStatus(status) {
+		return protocol.ExperimentRecord{}, invalidInput("invalid experiment status")
+	}
+	key, err := experimentKey(id)
+	if err != nil {
+		return protocol.ExperimentRecord{}, err
+	}
+	s.expMu.Lock()
+	defer s.expMu.Unlock()
+	rec, err := s.readExperiment(ctx, key)
+	if err != nil {
+		return rec, err
+	}
+	rec.Status = status
+	rec.ReleaseID = cmp.Or(releaseID, rec.ReleaseID)
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return rec, err
+	}
+	return rec, s.Objects.Put(ctx, key, raw)
 }
 
 func (s *Service) GetExperiment(ctx context.Context, id string) (protocol.ExperimentRecord, error) {

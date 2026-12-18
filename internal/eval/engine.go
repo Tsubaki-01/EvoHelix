@@ -254,7 +254,7 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 			}
 			slog.WarnContext(ctx, "eval.sandbox_export_skipped", "execution_id", id, "status", resp.Status, "error", exportErr)
 		} else {
-			mergeWorkspace(state.Artifacts, c.Code.Files, files)
+			mergeWorkspace(state.Artifacts, c.Code.Files, files, c.Code.ProtectedPaths)
 		}
 	}
 	state.ToolCalls = resp.ToolCalls
@@ -279,7 +279,7 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 	return state, nil
 }
 
-func mergeWorkspace(a *protocol.InvokeArtifacts, original, files map[string]string) {
+func mergeWorkspace(a *protocol.InvokeArtifacts, original, files map[string]string, protected []string) {
 	var diff strings.Builder
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		content := files[name]
@@ -301,6 +301,20 @@ func mergeWorkspace(a *protocol.InvokeArtifacts, original, files map[string]stri
 			fmt.Fprintf(&diff, "--- %s\n+++ b/%s\n@@ %d -> %d bytes @@\n", from, name, len(old), len(a.PatchFiles[name]))
 		}
 	}
+	for _, name := range slices.Sorted(maps.Keys(sandbox.SanitizeFiles(original, protected))) {
+		if _, exists := files[name]; exists {
+			continue
+		}
+		if _, explicit := a.PatchFiles[name]; explicit {
+			continue
+		}
+		if !slices.Contains(a.DeletedFiles, name) {
+			a.DeletedFiles = append(a.DeletedFiles, name)
+		}
+		if a.GitDiff == "" {
+			fmt.Fprintf(&diff, "--- a/%s\n+++ /dev/null\n", name)
+		}
+	}
 	if a.GitDiff == "" {
 		a.GitDiff = diff.String()
 	}
@@ -315,6 +329,9 @@ func (e *Engine) verifySandbox(ctx context.Context, task execution) (CaseState, 
 	files := make(map[string]string, len(code.Files))
 	maps.Copy(files, code.Files)
 	if state.Artifacts != nil {
+		for _, name := range state.Artifacts.DeletedFiles {
+			delete(files, name)
+		}
 		maps.Copy(files, state.Artifacts.PatchFiles)
 	}
 	result, err := e.RunCode(ctx, protocol.SandboxExecSpec{

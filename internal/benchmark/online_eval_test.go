@@ -89,6 +89,7 @@ func TestOnlineRubricBatch(t *testing.T) {
 			t.Error(req.Messages[0])
 		}
 		var trace struct {
+			Output    string
 			Input     string                `json:"input"`
 			Status    string                `json:"status"`
 			ErrorType *string               `json:"error_type"`
@@ -99,6 +100,9 @@ func TestOnlineRubricBatch(t *testing.T) {
 		if err := json.Unmarshal([]byte(req.Messages[1].Content), &trace); err != nil || trace.Status != "ok" || trace.ErrorType == nil || trace.Loop == nil || len(trace.Tools) != 1 || len(trace.Items) != 3 {
 			t.Errorf("trace: %+v, %v", trace, err)
 			return
+		}
+		if trace.Output != "answer [email]" || strings.Contains(trace.Input, "@") {
+			t.Error(trace.Output)
 		}
 		if trace.Input == "bad judge reply" {
 			io.WriteString(w, `{"choices":[{"message":{"content":"invalid"}}]}`)
@@ -132,11 +136,17 @@ func TestOnlineRubricBatch(t *testing.T) {
 		},
 	})
 	reg := prometheus.NewRegistry()
+	e.Objects = memoryObjects{"obj": []byte("answer a@example.com")}
 	e.RegisterMetrics(reg)
 	batch := []*kgo.Record{{Value: []byte("bad")}, {Value: []byte(`{"event_type":"started"}`)}}
 	for _, input := range []string{"hallucination", "bad judge reply", "veto", "healthy", "loop"} {
 		ev := collector.Event{EventType: "request_finished", TraceID: "id-" + input, ConfigVersion: "new", ReleaseID: "r", Stage: 25, Cohort: "candidate",
-			Input: input, Status: "ok", LoopDetected: input == "loop", Tools: []collector.Tool{{Name: "search", Status: 200}}}
+			OutputRef: "obj", Input: input, Status: "ok", LoopDetected: input == "loop", Tools: []collector.Tool{{Name: "search", Status: 200}}}
+		if input == "healthy" {
+			ev.Output = "answer b@example.com"
+			ev.OutputRef = ""
+			ev.Input = "b@example.com"
+		}
 		raw, err := json.Marshal(ev)
 		if err != nil {
 			t.Fatal(err)
@@ -173,7 +183,7 @@ func TestOnlineRubricBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]float64{"evohelix_online_eval_samples_total": 4, "evohelix_online_eval_score_sum": 1.95, "evohelix_online_eval_failures_total": 2}
+	want := map[string]float64{"evohelix_online_eval_samples_total": 4, "evohelix_online_eval_score_sum": 1.95, "evohelix_online_eval_failures_total": 2, "evohelix_online_eval_vetos_total": 1}
 	if len(families) != len(want) {
 		t.Fatalf("metrics: %v", families)
 	}
@@ -236,5 +246,15 @@ func TestOnlineInsertFailure(t *testing.T) {
 	}
 	if metrics, err := reg.Gather(); err != nil || len(metrics) != 0 {
 		t.Fatalf("metrics after failed insert: %v %v", metrics, err)
+	}
+}
+
+func TestCandidateSampling(t *testing.T) {
+	e := NewOnlineEvaluator(nil, nil, nil, OnlineEvalConfig{CandidateSampleRate: 1})
+	for _, cohort := range []string{"control", "candidate"} {
+		_, sampled, err := e.EvaluateEvent(context.Background(), collector.Event{EventType: "request_finished", Cohort: cohort})
+		if err != nil || sampled != (cohort == "candidate") {
+			t.Fatal(cohort, sampled, err)
+		}
 	}
 }

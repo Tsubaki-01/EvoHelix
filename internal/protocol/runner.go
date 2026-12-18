@@ -58,10 +58,11 @@ type InvokeStep struct {
 }
 
 type InvokeArtifacts struct {
-	Messages   []model.Message   `json:"messages,omitempty"`
-	PatchFiles map[string]string `json:"patch_files,omitempty"`
-	GitDiff    string            `json:"git_diff,omitempty"`
-	Steps      []InvokeStep      `json:"steps,omitempty"`
+	Messages     []model.Message   `json:"messages,omitempty"`
+	DeletedFiles []string          `json:"deleted_files,omitempty"`
+	PatchFiles   map[string]string `json:"patch_files,omitempty"`
+	GitDiff      string            `json:"git_diff,omitempty"`
+	Steps        []InvokeStep      `json:"steps,omitempty"`
 }
 
 type InvokeResponse struct {

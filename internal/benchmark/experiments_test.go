@@ -85,8 +85,8 @@ func TestListAndParetoExperiments(t *testing.T) {
 	for path, want := range map[string][]string{
 		"":                                {"c", "a", "b", "veto", "other"},
 		"?dataset_version=d":              {"c", "a", "b", "veto"},
-		"/pareto":                         {"b", "a", "other"},
-		"/pareto?dataset_version=d":       {"b", "a"},
+		"/pareto":                         {"b", "other"},
+		"/pareto?dataset_version=d":       {"b"},
 		"/pareto?dataset_version=unknown": {},
 	} {
 		body := call(t, h, "GET", "/v2/experiments"+path, "", 200)
@@ -119,5 +119,21 @@ func TestParetoFrontier(t *testing.T) {
 			t.Fatalf("frontier %v, input %v", got, experimentIDs(records))
 		}
 		slices.Reverse(records)
+	}
+}
+
+func TestExperimentPatch(t *testing.T) {
+	s := Service{Objects: memoryObjects{}}
+	h := s.Handler()
+	call(t, h, "POST", "/v2/experiments", `{"experiment_id":"x","config_version":"v","dataset_version":"d"}`, 200)
+	const path = "/v2/experiments/x"
+	call(t, h, "PATCH", path, `{"status":"bad"}`, 400)
+	call(t, h, "PATCH", path, `{"status":"promoted","release_id":"r"}`, 200)
+	for _, status := range []string{"rejected_gate", "rejected_overfit"} {
+		call(t, h, "PATCH", path, `{"status":"`+status+`"}`, 200)
+		r, err := s.GetExperiment(context.Background(), "x")
+		if err != nil || r.ReleaseID != "r" || r.Status != status || len(protocol.ParetoFrontier([]protocol.ExperimentRecord{r})) != 0 {
+			t.Fatal(r, err)
+		}
 	}
 }

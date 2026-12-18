@@ -25,11 +25,16 @@ func onlineConfig(slowMS int64) (benchmark.OnlineEvalConfig, error) {
 	if err != nil || !(rate >= 0 && rate <= 1) {
 		return benchmark.OnlineEvalConfig{}, errors.New("ONLINE_EVAL_SAMPLE_RATE must be in [0, 1]")
 	}
+	candidateRate, err := strconv.ParseFloat(platform.Env("ONLINE_EVAL_CANDIDATE_SAMPLE_RATE", "0.20"), 64)
+	if err != nil || !(candidateRate >= 0 && candidateRate <= 1) {
+		return benchmark.OnlineEvalConfig{}, errors.New("ONLINE_EVAL_CANDIDATE_SAMPLE_RATE must be in [0, 1]")
+	}
 	cfg := benchmark.OnlineEvalConfig{
-		SampleRate:    rate,
-		JudgeModel:    platform.Env("ONLINE_EVAL_JUDGE_MODEL", "gpt4o"),
-		PassThreshold: 0.8,
-		MaxLatencyMS:  slowMS,
+		CandidateSampleRate: candidateRate,
+		SampleRate:          rate,
+		JudgeModel:          platform.Env("ONLINE_EVAL_JUDGE_MODEL", "gpt4o"),
+		PassThreshold:       0.8,
+		MaxLatencyMS:        slowMS,
 	}
 	if path := os.Getenv("ONLINE_EVAL_RUBRIC_FILE"); path != "" {
 		raw, err := os.ReadFile(path)
@@ -93,6 +98,7 @@ func run() error {
 		ClickHouse:        storage.NewClickHouse(storage.ClickHouseConfigFromEnv(), client),
 		Objects:           objects,
 		PlatformEndpoints: endpoints,
+		Release:           benchmark.HTTPReleaseClient{BaseURL: endpoints.ReleaseURL, Client: client},
 		Scheduler:         benchmark.HTTPSchedulerClient{BaseURL: endpoints.SchedulerURL, Client: client},
 		Judge:             &model.Client{BaseURL: base, HTTP: client},
 		SlowThresholdMS:   slow.Milliseconds(),
@@ -107,6 +113,7 @@ func run() error {
 			return err
 		}
 		s.OnlineEval = benchmark.NewOnlineEvaluator(platform.KafkaBrokers(), s.ClickHouse, s.Judge, cfg)
+		s.OnlineEval.Objects = s.Objects
 	}
 
 	root, cancel := platform.Signal()

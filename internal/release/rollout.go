@@ -464,6 +464,7 @@ func (c Controller) Handle(mux *http.ServeMux) {
 	mux.HandleFunc("GET /releases/{id}", c.getRelease)
 	mux.HandleFunc("POST /releases/{id}/promote", c.promote)
 	mux.HandleFunc("POST /gateway-seconds", c.gatewaySeconds)
+	mux.HandleFunc("GET /route", c.getRoute)
 	mux.HandleFunc("GET /metrics", c.metrics)
 }
 
@@ -552,6 +553,11 @@ func (c Controller) gatewaySeconds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeResult(w, true, c.store().ingestGatewayReport(r.Context(), report))
+}
+
+func (c Controller) getRoute(w http.ResponseWriter, r *http.Request) {
+	route, err := c.currentRoute(r.Context())
+	writeResult(w, route, err)
 }
 
 func (c Controller) metrics(w http.ResponseWriter, r *http.Request) {

@@ -21,6 +21,7 @@ type traceRow struct {
 	collector.Event
 	Tools        string  `json:"tools"`
 	LoopDetected uint8   `json:"loop_detected"`
+	OutputRef    *string `json:"output_ref"`
 	InputRef     *string `json:"input_ref"`
 }
 
@@ -45,6 +46,9 @@ func insertBatch(ctx context.Context, ck *storage.ClickHouse, records []*kgo.Rec
 		}
 		if ev.LoopDetected {
 			row.LoopDetected = 1
+		}
+		if ev.OutputRef != "" {
+			row.OutputRef = &ev.OutputRef
 		}
 		if ev.InputRef != "" {
 			row.InputRef = &ev.InputRef

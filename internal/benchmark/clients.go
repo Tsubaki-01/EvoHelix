@@ -21,6 +21,21 @@ type JobView struct {
 	Results        []protocol.EvalResult `json:"results"`
 }
 
+type ReleaseClient interface {
+	CurrentStable(context.Context) (string, error)
+}
+
+type HTTPReleaseClient struct {
+	BaseURL string
+	Client  *http.Client
+}
+
+func (c HTTPReleaseClient) CurrentStable(ctx context.Context) (string, error) {
+	var route protocol.RouteConfig
+	err := platform.DoJSON(ctx, c.Client, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/route", nil, &route)
+	return route.Stable, err
+}
+
 type SchedulerClient interface {
 	PutDataset(context.Context, string, protocol.Dataset) error
 	GetJob(context.Context, string) (JobView, error)

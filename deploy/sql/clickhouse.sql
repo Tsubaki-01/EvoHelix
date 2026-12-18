@@ -2,6 +2,7 @@ CREATE TABLE IF NOT EXISTS traces (
  event_id String, trace_id String, occurred_at DateTime64(3, 'UTC'), event_type LowCardinality(String),
  session_id String, tool_name String, error_type String, latency_ms UInt64, ttft_ms UInt64,
  config_version String, input String, input_ref Nullable(String), input_state String, original_length UInt64,
+ output String DEFAULT '', output_ref Nullable(String), output_state String DEFAULT '',
  tools String, status String, recording_set_id String DEFAULT '', release_id String DEFAULT '',
  cohort String DEFAULT '', stage UInt8 DEFAULT 0,
  signal_type LowCardinality(String) DEFAULT '', signal_value Float64 DEFAULT 0,

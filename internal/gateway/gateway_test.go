@@ -82,13 +82,20 @@ func TestAgentRequestBoundary(t *testing.T) {
 	}
 }
 
-type eventRecorder struct{ event collector.Event }
+type eventRecorder struct {
+	event  collector.Event
+	output string
+}
 
 func (c *eventRecorder) Begin(context.Context) collector.SpanCapture { return c }
 func (c *eventRecorder) RegisterMetrics(prometheus.Registerer)       {}
 func (c *eventRecorder) Close(context.Context) error                 { return nil }
-func (c *eventRecorder) Field(string, []byte)                        {}
-func (c *eventRecorder) Finish(e collector.Event)                    { c.event = e }
+func (c *eventRecorder) Field(name string, data []byte) {
+	if name == "output" {
+		c.output += string(data)
+	}
+}
+func (c *eventRecorder) Finish(e collector.Event) { c.event = e }
 
 func TestAgentPassThrough(t *testing.T) {
 	const raw = `{ "input":"hi","custom":[1,2],"tools":[{"name":"read"}],"model":"m" }`
@@ -120,7 +127,7 @@ func TestAgentPassThrough(t *testing.T) {
 	req.Header.Set("X-Execution-ID", "task/2")
 	w := httptest.NewRecorder()
 	g.Handler().ServeHTTP(w, req)
-	if w.Code != 429 || w.Body.String() != "busy" || w.Header().Get("X-Config-Version") != "stable" {
+	if rec.output != "busy" || w.Code != 429 || w.Body.String() != "busy" || w.Header().Get("X-Config-Version") != "stable" {
 		t.Fatalf("response: %v", w)
 	}
 	e := rec.event

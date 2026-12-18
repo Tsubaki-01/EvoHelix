@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
@@ -80,14 +81,15 @@ type Badcase struct {
 
 type traceRow struct {
 	Badcase
-	EventType     string `json:"event_type"`
-	Tools         string `json:"tools"`
-	Status        string `json:"status"`
-	Slow          uint8  `json:"slow"`
-	LoopDetected  uint8  `json:"loop_detected"`
-	RubricResults string `json:"rubric_results"`
-	SemanticFail  uint8  `json:"semantic_fail"`
-	Recent        uint8  `json:"recent"`
+	SignalValue   float64 `json:"signal_value"`
+	EventType     string  `json:"event_type"`
+	Tools         string  `json:"tools"`
+	Status        string  `json:"status"`
+	Slow          uint8   `json:"slow"`
+	LoopDetected  uint8   `json:"loop_detected"`
+	RubricResults string  `json:"rubric_results"`
+	SemanticFail  uint8   `json:"semantic_fail"`
+	Recent        uint8   `json:"recent"`
 }
 
 func ScanBadcases(ctx context.Context, ck *storage.ClickHouse, windowSeconds int, slowThresholdMS int64) ([]Badcase, error) {
@@ -103,15 +105,16 @@ WITH now() - INTERVAL %[1]d SECOND AS cutoff,
 suspects AS (
   SELECT trace_id, 0 AS semantic, '' AS rubric_results FROM traces
   WHERE occurred_at >= cutoff AND (
-    error_type != '' OR status = 'error' OR latency_ms >= %[2]d
-    OR loop_detected = 1 OR event_type = 'feedback' OR signal_type != ''
+    (error_type != '' AND event_type != 'feedback') OR status = 'error' OR latency_ms >= %[2]d
+    OR loop_detected = 1
+    OR ((event_type = 'feedback' OR signal_type != '') AND signal_value <= 0 AND lower(signal_type) NOT IN ('thumbs_up', 'positive', 'like'))
     OR arrayExists(x -> JSONExtractString(x,'error_type') != '' OR JSONExtractInt(x,'status') >= 400, JSONExtractArrayRaw(tools))
   )
   UNION ALL
   SELECT trace_id, 1 AS semantic, argMax(rubric_results, evaluated_at) AS rubric_results FROM trace_evaluations
   WHERE evaluated_at >= cutoff AND semantic_fail = 1 GROUP BY trace_id
 )
-SELECT event_id, trace_id, event_type, error_type, tool_name, signal_type, correction_text,
+SELECT event_id, trace_id, event_type, error_type, tool_name, signal_type, signal_value, correction_text,
        input, input_ref, recording_set_id, tools, status, loop_detected, semantic_fail, rubric_results,
        toUInt8(latency_ms >= %[2]d) AS slow, toUInt8(occurred_at >= cutoff) AS recent
 FROM traces
@@ -172,9 +175,16 @@ FORMAT JSONEachRow`, windowSeconds, slowThresholdMS)
 		if ev.Recent == 0 {
 			continue
 		}
+		feedback := ev.EventType == "feedback" || b.SignalType != ""
+		if feedback && (ev.SignalValue > 0 || slices.Contains([]string{"thumbs_up", "positive", "like"}, strings.ToLower(b.SignalType))) {
+			if ev.EventType == "feedback" {
+				continue
+			}
+			feedback = false
+		}
 		if b.ErrorType == "" {
 			switch {
-			case ev.EventType == "feedback" || b.SignalType != "":
+			case feedback:
 				b.ErrorType = "feedback"
 			case ev.Status == "error":
 				b.ErrorType = "request_error"
@@ -232,6 +242,27 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 		return report, err
 	}
 	report.TotalScanned = len(rows)
+	items, err := s.ListTriage(ctx, "approved")
+	if err != nil {
+		return report, err
+	}
+	approved := make(map[string]protocol.TriageItem)
+	covered := make(map[string]bool)
+	for _, b := range rows {
+		covered[b.TraceID] = true
+	}
+	for _, item := range items {
+		if item.Oracle == nil || !item.Oracle.HasScoringRule() {
+			continue
+		}
+		if _, ok := approved[item.TraceID]; ok {
+			continue
+		}
+		approved[item.TraceID] = item
+		if req.DatasetVersion != "" && !covered[item.TraceID] && item.Input != "" {
+			rows = append(rows, Badcase{TraceID: item.TraceID, Input: item.Input, ErrorType: item.ErrorType, ToolName: item.ToolName, SignalType: item.SignalType, CorrectionText: item.CorrectionText})
+		}
+	}
 	clusters := map[[3]string]int{}
 	seen := map[string]bool{}
 	inputs := map[string]string{}
@@ -250,7 +281,7 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 			}
 			b.Input = input
 		} else {
-			b.Input = MaskPII(b.Input)
+			b.Input = MaskPII(cmp.Or(b.Input, approved[b.TraceID].Input))
 		}
 		b.CorrectionText = MaskPII(b.CorrectionText)
 		b.FailureContext = MaskPII(b.FailureContext)
@@ -262,7 +293,7 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 		}
 		assignments, report.Clusters, err = s.embedFailures(ctx, rows)
 		if err != nil {
-			return report, err
+			slog.WarnContext(ctx, "benchmark.embed_fallback", "error", err)
 		}
 	}
 	for i, b := range rows {
@@ -271,7 +302,9 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 		}
 
 		ann := req.Annotations[b.TraceID]
-		if !ann.Oracle.HasScoringRule() || b.Input == "" {
+		item, reviewed := approved[b.TraceID]
+		annotated := ann.Oracle.HasScoringRule()
+		if !reviewed && (!annotated || b.Input == "") {
 			added, err := s.enqueue(ctx, b)
 			if err != nil {
 				return report, err
@@ -280,6 +313,12 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 				report.TriageAdded++
 			}
 			continue
+		}
+		if b.Input == "" {
+			continue
+		}
+		if !annotated {
+			ann.Oracle = *item.Oracle
 		}
 		var identity string
 		var train bool

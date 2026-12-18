@@ -45,6 +45,9 @@ type Event struct {
 	LatencyMS      int64     `json:"latency_ms"`
 	TTFTMS         int64     `json:"ttft_ms"`
 	ConfigVersion  string    `json:"config_version"`
+	Output         string    `json:"output,omitempty"`
+	OutputRef      string    `json:"output_ref,omitempty"`
+	OutputState    string    `json:"output_state,omitempty"`
 	Input          string    `json:"input"`
 	InputRef       string    `json:"input_ref"`
 	InputState     string    `json:"input_state"`

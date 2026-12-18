@@ -91,3 +91,18 @@ func TestGreedyCentroid(t *testing.T) {
 		t.Fatal(groups)
 	}
 }
+
+func TestEmbeddingFallback(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	s := Service{Objects: memoryObjects{}, ClickHouse: clickHouseRows(t, `{"trace_id":"a","input":"one","recent":1,"error_type":"timeout"}`), Judge: &model.Client{BaseURL: srv.URL}, EmbeddingModel: "embed"}
+	r, err := s.Mine(context.Background(), protocol.MineRequest{})
+	if err != nil || len(r.Clusters) != 1 || r.Clusters[0].ErrorType != "timeout" {
+		t.Fatal(r, err)
+	}
+	c := centroid{Vector: []float64{1}}
+	c.add([]float64{0, 1})
+	if cosine([]float64{1, 2}, c.Vector) != 0 || c.Vector[0] != 1 {
+		t.Fatal(c)
+	}
+}

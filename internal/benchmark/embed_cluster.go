@@ -43,6 +43,9 @@ type centroid struct {
 }
 
 func cosine(a, b []float64) float64 {
+	if len(a) == 0 || len(a) != len(b) {
+		return 0
+	}
 	var dot float64
 	for i, x := range a {
 		dot += x * b[i]
@@ -65,6 +68,9 @@ func (c *centroid) add(v []float64) {
 	if c.Vector == nil {
 		c.Vector = slices.Clone(v)
 		c.Magnitude = 1
+		return
+	}
+	if len(c.Vector) != len(v) {
 		return
 	}
 	for i, x := range v {

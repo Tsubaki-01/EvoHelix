@@ -34,3 +34,16 @@ func TestOnlineConfig(t *testing.T) {
 		t.Error("accepted invalid sample rate")
 	}
 }
+
+func TestCandidateRate(t *testing.T) {
+	t.Setenv("ONLINE_EVAL_RUBRIC_FILE", "")
+	t.Setenv("ONLINE_EVAL_CANDIDATE_SAMPLE_RATE", "")
+	cfg, err := onlineConfig(1)
+	if err != nil || cfg.CandidateSampleRate != .2 {
+		t.Fatal(cfg, err)
+	}
+	t.Setenv("ONLINE_EVAL_CANDIDATE_SAMPLE_RATE", "1.01")
+	if _, err := onlineConfig(1); err == nil {
+		t.Fatal("accepted invalid rate")
+	}
+}

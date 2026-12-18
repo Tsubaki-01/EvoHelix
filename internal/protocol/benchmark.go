@@ -161,7 +161,7 @@ func dominates(a, b ExperimentMetrics) bool {
 func ParetoFrontier(records []ExperimentRecord) []ExperimentRecord {
 	eligible := make([]ExperimentRecord, 0, len(records))
 	for _, r := range records {
-		if r.Metrics.SafetyVetos > 0 || r.Status == "rejected_safety" {
+		if r.Metrics.SafetyVetos > 0 || r.Status == "rejected_safety" || r.Status == "rejected_gate" || r.Status == "rejected_overfit" {
 			continue
 		}
 		eligible = append(eligible, r)

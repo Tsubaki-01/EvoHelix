@@ -53,7 +53,7 @@ func clickHouseRows(t *testing.T, rows string) *storage.ClickHouse {
 		if err != nil {
 			t.Error(err)
 		}
-		for _, clause := range []string{"FROM traces", "FROM trace_evaluations", "argMax(rubric_results, evaluated_at)", "semantic_fail = 1", "evaluated_at >=", "loop_detected = 1", "event_type = 'feedback'", "signal_type != ''", "correction_text", "latency_ms >=", "JSONExtractArrayRaw(tools)", "FORMAT JSONEachRow"} {
+		for _, clause := range []string{"FROM traces", "FROM trace_evaluations", "argMax(rubric_results, evaluated_at)", "semantic_fail = 1", "evaluated_at >=", "loop_detected = 1", "event_type = 'feedback'", "signal_type != ''", "signal_value <= 0", "correction_text", "latency_ms >=", "JSONExtractArrayRaw(tools)", "FORMAT JSONEachRow"} {
 			if !strings.Contains(string(q), clause) {
 				t.Errorf("missing %s in %s", clause, q)
 			}
@@ -66,6 +66,8 @@ func clickHouseRows(t *testing.T, rows string) *storage.ClickHouse {
 
 func TestScanBadcases(t *testing.T) {
 	ck := clickHouseRows(t, `{"trace_id":"late","event_type":"request_finished","input":"original","error_type":"old","recent":0}
+{"trace_id":"late","event_type":"feedback","signal_type":"LIKE","error_type":"LIKE","recent":1}
+{"trace_id":"up","event_type":"feedback","signal_value":1,"recent":1}
 {"trace_id":"late","event_type":"feedback","signal_type":"correction","correction_text":"try again","recent":1}
 {"trace_id":"tool","event_type":"request_finished","tools":"[{\"name\":\"read\",\"status\":502},{\"name\":\"write\",\"error_type\":\"timeout\"}]","recent":1}
 {"trace_id":"slow","event_type":"request_finished","slow":1,"recent":1}
@@ -214,11 +216,19 @@ func TestPeriodicMining(t *testing.T) {
 	defer srv.Close()
 	objects := memoryObjects{"bodies/1": []byte("call 13800138000")}
 	s := &Service{ClickHouse: clickHouseRows(t, `{"trace_id":"id","event_type":"request_finished","input_ref":"bodies/1","input_state":"object","error_type":"timeout","recent":1}`), Objects: objects, Optimizer: HTTPOptimizerClient{BaseURL: srv.URL, Client: srv.Client()}, MinTriggerCount: 1}
+	route := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/route" {
+			t.Error(r.URL)
+		}
+		fmt.Fprint(w, `{"stable_version":"v2"}`)
+	}))
+	defer route.Close()
+	s.Release = HTTPReleaseClient{BaseURL: route.URL, Client: route.Client()}
 	done := make(chan struct{})
 	go func() { defer close(done); s.RunPeriodicScan(ctx, time.Minute, "v1", "secret") }()
 	select {
 	case req := <-ch:
-		if req.ParentVersion != "v1" || req.SealedDatasetRef != "secret" || req.ClusterSummary[0].RepresentativeInput != "call [phone]" {
+		if req.ParentVersion != "v2" || req.SealedDatasetRef != "secret" || req.ClusterSummary[0].RepresentativeInput != "call [phone]" {
 			t.Fatal(req)
 		}
 	case <-time.After(3 * time.Second):
@@ -240,6 +250,7 @@ func TestMineHTTPFailures(t *testing.T) {
 	}))
 	defer scheduler.Close()
 	s := &Service{
+		Objects:    memoryObjects{},
 		ClickHouse: clickHouseRows(t, `{"trace_id":"t","input":"order 1","event_type":"request_finished","error_type":"timeout","recent":1}`),
 		Scheduler:  HTTPSchedulerClient{BaseURL: scheduler.URL},
 		Optimizer:  HTTPOptimizerClient{BaseURL: optimizer.URL},
@@ -259,5 +270,33 @@ func TestFailedRubrics(t *testing.T) {
 	rows, err := ScanBadcases(context.Background(), clickHouseRows(t, `{"trace_id":"r","event_type":"request_finished","semantic_fail":1,"rubric_results":"[{\"id\":\"ok\",\"passed\":true},{\"id\":\"first\",\"evidence\":\"missing\"},{\"id\":\"second\",\"evidence\":\"late\"}]"}`), 60, 100)
 	if err != nil || len(rows) != 1 || rows[0].FailedRubricID != "first" || rows[0].FailureContext != "first: missing | second: late" {
 		t.Fatal(rows, err)
+	}
+}
+
+func TestApprovedMining(t *testing.T) {
+	ctx := context.Background()
+	s := Service{Objects: memoryObjects{}, ClickHouse: clickHouseRows(t, `{"trace_id":"current","input":"one","recent":1,"error_type":"timeout"}`)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var d protocol.Dataset
+		if err := json.NewDecoder(r.Body).Decode(&d); err != nil {
+			t.Error(err)
+		}
+		for _, c := range d.Cases {
+			if c.Oracle.Expected != "ok" {
+				t.Error(c)
+			}
+		}
+	}))
+	defer srv.Close()
+	s.Scheduler = HTTPSchedulerClient{BaseURL: srv.URL, Client: srv.Client()}
+	for _, id := range []string{"current", "old"} {
+		_, err := s.UpsertTriage(ctx, protocol.TriageItem{ID: id, TraceID: id, Input: id, Status: "approved", Oracle: &protocol.Oracle{Expected: "ok"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := s.Mine(ctx, protocol.MineRequest{DatasetVersion: "d"})
+	if err != nil || r.TriageAdded != 0 || r.TotalScanned != 1 || len(r.TrainingSplit)+len(r.EvalSplit) != 2 || r.DatasetVersion != "d" {
+		t.Fatal(r, err)
 	}
 }

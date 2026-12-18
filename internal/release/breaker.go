@@ -20,13 +20,23 @@ func (c Controller) shouldTripFast(ctx context.Context, rel Release, participant
 
 func semanticRegression(obs Observation, opts Options) bool {
 	ctrl, cand := obs.Control, obs.Candidate
+	if cand.SemanticVetos > 0 {
+		return true
+	}
 	opts = opts.withDefaults()
 	minSamples := float64(opts.SemanticMinSamples)
 	if cand.SemanticSamples < minSamples {
 		return false
 	}
 	avg := cand.SemanticAvg()
-	return avg < opts.SemanticScoreFloor || (ctrl.SemanticSamples >= minSamples && avg < ctrl.SemanticAvg()-opts.SemanticScoreTolerance)
+	if avg < opts.SemanticScoreFloor || (ctrl.SemanticSamples >= minSamples && avg < ctrl.SemanticAvg()-opts.SemanticScoreTolerance) {
+		return true
+	}
+	candFail := rate(cand.SemanticFailures, cand.SemanticSamples)
+	if ctrl.SemanticSamples < minSamples {
+		return candFail >= .20
+	}
+	return candFail >= slowErrorFloor && candFail > rate(ctrl.SemanticFailures, ctrl.SemanticSamples)+opts.ErrorTolerance
 }
 
 // isSlowRegression checks error rates, latency and semantic quality over the slow window.
