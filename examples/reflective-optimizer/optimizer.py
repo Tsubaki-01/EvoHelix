@@ -43,9 +43,9 @@ def optimize(req: dict, client: PlatformClient) -> dict:
         "pass_rate": cand.get("pass_rate", 0.0),
         "pass_pow_k": cand.get("pass_pow_k", 0.0),
         "pass_at_k": cand.get("pass_at_k", 0.0),
-        "tool_error_rate": cand.get("errors", 0) / cand["calls"] if cand.get("calls") else cand.get("tool_error_rate", 0.0),
+        "tool_error_rate": cand["errors"] / cand["calls"] if cand.get("calls") else 0.0,
         "cost_micros": cand.get("cost_micros", 0),
-        "p99_latency_ms": cand.get("p99", cand.get("p99_latency_ms", 0)),
+        "p99_latency_ms": cand.get("p99", 0),
         "safety_vetos": cand.get("safety_vetos", 0),
     }
     client.record_experiment({

@@ -367,10 +367,8 @@ func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, 
 }
 
 func (s *Service) recordWrite(ctx context.Context, in Invocation, source string) error {
-	if s.Overlay != nil && s.Audit != nil && any(s.Overlay) == any(s.Audit) {
-		if atomic, ok := s.Overlay.(atomicWriteStore); ok {
-			return atomic.RecordWriteAndApplyOverlay(ctx, in, source)
-		}
+	if state, ok := s.Overlay.(*RedisStateStore); ok && s.Audit == state {
+		return state.RecordWriteAndApplyOverlay(ctx, in, source)
 	}
 	if s.Audit != nil {
 		if err := s.Audit.Record(ctx, in, source); err != nil {

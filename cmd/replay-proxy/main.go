@@ -14,7 +14,6 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"github.com/redis/go-redis/v9"
 )
 
 func run(ctx context.Context) error {
@@ -51,11 +50,9 @@ func run(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.Handle("/", handler)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-	return platform.ServeContextWithReady(ctx, platform.Env("LISTEN_ADDR", ":8084"), mux, redisReady(cache.Ping))
-}
-
-func redisReady(ping func(context.Context) *redis.StatusCmd) func(context.Context) error {
-	return func(ctx context.Context) error { return ping(ctx).Err() }
+	return platform.ServeContextWithReady(ctx, platform.Env("LISTEN_ADDR", ":8084"), mux, func(ctx context.Context) error {
+		return cache.Ping(ctx).Err()
+	})
 }
 
 func main() {

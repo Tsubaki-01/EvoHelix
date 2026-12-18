@@ -82,9 +82,9 @@ class PlatformClient:
     def get_release(self, release_id):
         return self._request(self.release + "/releases/" + _segment(release_id))
 
-    def promote_release(self, release_id, expected_stage: int | dict):
-        data = expected_stage if isinstance(expected_stage, dict) else {"expected_stage": expected_stage}
-        return self._request(f"{self.release}/releases/{_segment(release_id)}/promote", data, method="POST")
+    def promote_release(self, release_id, expected_stage: int):
+        return self._request(f"{self.release}/releases/{_segment(release_id)}/promote",
+                             {"expected_stage": expected_stage}, method="POST")
 
 
 class EvoHelixOptimizerServer(_Server):

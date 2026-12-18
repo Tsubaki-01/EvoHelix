@@ -38,6 +38,8 @@ func TestJudgeCalibration(t *testing.T) {
 	call(t, h, "GET", getPath+"missing", "", 404)
 	call(t, h, "GET", getPath+"bad%2Fid", "", 400)
 	yes := protocol.JudgeCalibrationSample{SampleID: "a", Input: "q", Output: "yes", Rubric: "criteria", RubricItems: items, ExpectedPassed: true}
+	body, _ := json.Marshal(protocol.JudgeCalibrationRequest{JudgeVersion: "v", JudgeModel: "m", Samples: []protocol.JudgeCalibrationSample{yes}})
+	call(t, (&Service{}).Handler(), "POST", postPath, string(body), 502)
 	no := yes
 	no.SampleID = "b"
 	no.Output = "no"

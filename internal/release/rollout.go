@@ -144,7 +144,7 @@ func (c Controller) checkJudgeCalibration(ctx context.Context, usesJudge bool, j
 		return false, "uncalibrated_judge: missing judge_version", nil
 	}
 	if c.Calibrations == nil {
-		return false, "uncalibrated_judge: calibration client unavailable", nil
+		return false, "", errors.New("calibration client not configured")
 	}
 	report, err := c.Calibrations.Get(ctx, judgeVersion)
 	if err != nil {

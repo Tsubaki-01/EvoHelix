@@ -12,8 +12,14 @@ func TestSandboxSessionAdvertiseURL(t *testing.T) {
 	} {
 		t.Setenv("POD_IP", tc.ip)
 		t.Setenv("SANDBOX_SESSION_ADVERTISE_URL", tc.override)
-		if got := sandboxSessionAdvertiseURL(tc.listen); got != tc.want {
-			t.Errorf("got %q, want %q", got, tc.want)
+		if got, err := sandboxSessionAdvertiseURL(tc.listen); err != nil || got != tc.want {
+			t.Errorf("got %q, %v, want %q", got, err, tc.want)
+		}
+	}
+	t.Setenv("SANDBOX_SESSION_ADVERTISE_URL", "")
+	for _, addr := range []string{"8092", "worker:"} {
+		if _, err := sandboxSessionAdvertiseURL(addr); err == nil {
+			t.Errorf("accepted %q", addr)
 		}
 	}
 }

@@ -113,12 +113,12 @@ class SDKTests(unittest.TestCase):
                 self.assertEqual(request.call_args.kwargs["timeout"], expected)
 
     def test_handler_errors(self):
-        for exc, status in [(KeyError("id"), 400), (ValueError("bad"), 400), (RuntimeError("fail"), 500)]:
+        for exc in (KeyError("id"), ValueError("bad"), RuntimeError("fail")):
             def handler(ctx):
                 raise exc
             with self.assertRaises(WireError) as caught:
                 send(self.start(EvoHelixAgentServer, handler), "/v1/invoke", b'{"execution_id":"e"}')
-            self.assertEqual(caught.exception.code, status)
+            self.assertEqual(caught.exception.code, 500)
 
     def test_chat(self):
         for suffix in ("", "/", "/v1", "/v1/"):
@@ -188,7 +188,6 @@ class SDKTests(unittest.TestCase):
             ("PUT", "/r/v2/sealed-datasets/a%2Fb%20c", client.put_sealed_dataset, [v, data]),
             ("POST", "/r/releases", client.create_release, [data]),
             ("GET", "/r/releases/a%2Fb%20c", client.get_release, [v]),
-            ("POST", "/r/releases/a%2Fb%20c/promote", client.promote_release, [v, data]),
         ]:
             self.assertEqual(call(*args), {"ok": True})
             self.assertEqual(self.requests[-1][:3], (method, path, None if method == "GET" else data))
@@ -196,9 +195,8 @@ class SDKTests(unittest.TestCase):
                            (client.pareto_frontier, "experiments/pareto"), (client.triage, "triage")]:
             call()
             self.assertEqual(self.requests[-1][1], "/b/v2/" + path)
-        for stage in (2, {"expected_stage": 2}):
-            client.promote_release("r", stage)
-            self.assertEqual(self.requests[-1][:3], ("POST", "/r/releases/r/promote", {"expected_stage": 2}))
+        client.promote_release(v, 2)
+        self.assertEqual(self.requests[-1][:3], ("POST", "/r/releases/a%2Fb%20c/promote", {"expected_stage": 2}))
         self.reply = 404, b'{"error":{"code":"missing"}}'
         with self.assertRaises(HTTPError) as caught:
             client.get_job(v)

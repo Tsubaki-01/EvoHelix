@@ -19,27 +19,29 @@ TRUNCATED = b"\n[truncated]"
 
 
 def _positive_env(name, default):
-    try:
-        value = int(os.environ.get(name, default))
-    except ValueError:
+    raw = os.environ.get(name)
+    if not raw:
         return default
-    return value if value > 0 else default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value > 0:
+        return value
+    raise ValueError(f"{name} must be a positive integer")
 
 
 def _apply_child_limits():
     """Guard against fork bombs and runaway memory growth inside the sandbox."""
     import resource
 
-    try:
-        n = _positive_env("SANDBOX_RLIMIT_NPROC", 32)
-        resource.setrlimit(resource.RLIMIT_NPROC, (n, n))
-    except (ValueError, OSError):
-        pass
-    try:
-        limit_bytes = _positive_env("SANDBOX_RLIMIT_AS_MB", 128) * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
-    except (ValueError, OSError):
-        pass
+    n = _positive_env("SANDBOX_RLIMIT_NPROC", 32)
+    limit_bytes = _positive_env("SANDBOX_RLIMIT_AS_MB", 128) * 1024 * 1024
+    for kind, limit in ((resource.RLIMIT_NPROC, n), (resource.RLIMIT_AS, limit_bytes)):
+        try:
+            resource.setrlimit(kind, (limit, limit))
+        except (ValueError, OSError):
+            pass
 
 
 def _write_file(root, name, content):

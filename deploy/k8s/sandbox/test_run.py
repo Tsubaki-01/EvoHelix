@@ -103,15 +103,20 @@ class SessionTests(unittest.TestCase):
         return self.mode("exec", command=[sys.executable, "-c", script], seconds=seconds)
 
     def test_limits(self):
-        for mb, n, expected in [("256", "48", (256, 48)), ("bad", "0", (128, 32))]:
+        mb, n = "SANDBOX_RLIMIT_AS_MB", "SANDBOX_RLIMIT_NPROC"
+        for env, expected in [({mb: "256", n: "48"}, (256, 48)), ({}, (128, 32)), ({mb: "", n: ""}, (128, 32))]:
             resource = Mock()
-            with patch.dict(sys.modules, resource=resource), patch.dict(
-                os.environ, SANDBOX_RLIMIT_AS_MB=mb, SANDBOX_RLIMIT_NPROC=n
-            ):
+            with patch.dict(sys.modules, resource=resource), patch.dict(os.environ, env, clear=True):
                 run._apply_child_limits()
             size = expected[0] << 20
             resource.setrlimit.assert_any_call(resource.RLIMIT_AS, (size, size))
             resource.setrlimit.assert_any_call(resource.RLIMIT_NPROC, (expected[1], expected[1]))
+
+        for name in (mb, n):
+            for value in ("bad", "0", "-5"):
+                with patch.dict(sys.modules, resource=Mock()), patch.dict(os.environ, {name: value}, clear=True):
+                    with self.assertRaisesRegex(ValueError, f"{name} must be a positive integer"):
+                        run._apply_child_limits()
 
     def test_persistence(self):
         self.assertEqual(self.mode("init", files={"src/a": "a"}), {"ok": True, "files": 1})

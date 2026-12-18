@@ -22,10 +22,6 @@ type AuditStore interface {
 	Writes(ctx context.Context, executionID string) ([]protocol.WriteIntent, error)
 }
 
-type atomicWriteStore interface {
-	RecordWriteAndApplyOverlay(ctx context.Context, in Invocation, source string) error
-}
-
 // writeAudit keeps writes in arrival order and evicts whole executions FIFO.
 type writeAudit struct {
 	mu          sync.RWMutex

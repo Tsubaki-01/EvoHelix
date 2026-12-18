@@ -584,6 +584,10 @@ func (calibrationStub) Get(_ context.Context, version string) (protocol.JudgeCal
 }
 
 func TestCreateJudgeCalibration(t *testing.T) {
+	ctrl := Controller{RequireJudgeCalibration: true}
+	if ok, reason, err := ctrl.checkJudgeCalibration(context.Background(), true, "v"); ok || reason != "" || err == nil || err.Error() != "calibration client not configured" {
+		t.Fatal(ok, reason, err)
+	}
 	for _, tc := range []struct {
 		visible, sealed string
 		disabled        bool

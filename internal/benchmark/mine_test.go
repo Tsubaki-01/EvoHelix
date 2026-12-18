@@ -111,6 +111,10 @@ func TestMineReadsInputOnce(t *testing.T) {
 	if err != nil || report.TotalScanned != 2 || objects.reads != 1 || report.Clusters[0].RepresentativeInput != "[email]" {
 		t.Fatal(report, objects.reads, err)
 	}
+	s.EmbeddingModel = "embed"
+	if _, err := s.Mine(context.Background(), protocol.MineRequest{}); err == nil || err.Error() != "embedding client not configured" {
+		t.Fatal(err)
+	}
 }
 
 func TestMineFreezeAndTrigger(t *testing.T) {

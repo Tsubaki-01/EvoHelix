@@ -9,7 +9,7 @@ from evohelix_sdk import EvoHelixAgentServer, ExecutionContext
 def invoke(ctx: ExecutionContext) -> dict:
     config = ctx.config_payload
     messages = []
-    system = config.get("system") or config.get("system_prompt")
+    system = config.get("system")
     if system:
         messages.append({"role": "system", "content": system})
     messages.extend(ctx.prefix_history)

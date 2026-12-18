@@ -47,7 +47,7 @@ func (s *Service) CalibrateJudge(ctx context.Context, req protocol.JudgeCalibrat
 		return r, invalidInput("judge_model and samples required")
 	}
 	if s.Judge == nil {
-		return r, invalidInput("judge unavailable")
+		return r, errors.New("judge client not configured")
 	}
 	if req.MaxVetoFNR != nil {
 		r.MaxVetoFNR = *req.MaxVetoFNR

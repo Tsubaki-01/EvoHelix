@@ -53,7 +53,7 @@ class ExampleTests(unittest.TestCase):
         }
         req = dict(execution_id="e", input="fix", config_model="m",
                    tools=[dict(name="read", args={"file": "a"})],
-                   config_payload=dict(system="primary", system_prompt="review", commands=["test"],
+                   config_payload=dict(system="primary", commands=["test"],
                                        replay_tools=[dict(name="read", args={"file": "a"})]),
                    endpoints=dict(llm_base_url=self.url, tool_proxy_url=self.url,
                                   sandbox_exec_url=self.url + "/exec"),
@@ -74,4 +74,4 @@ class ExampleTests(unittest.TestCase):
         del req["endpoints"]["sandbox_exec_url"]
         self.assertEqual(self.submit(req)["output"], "done")
         self.assertEqual(len(self.calls), 7)
-        self.assertEqual(self.calls[-1][1]["messages"][0]["content"], "review")
+        self.assertEqual(self.calls[-1][1]["messages"][0], {"role": "user", "content": "fix"})

@@ -26,18 +26,24 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func sandboxSessionAdvertiseURL(listenAddr string) string {
+func sandboxSessionAdvertiseURL(listenAddr string) (string, error) {
 	if raw := os.Getenv("SANDBOX_SESSION_ADVERTISE_URL"); raw != "" {
-		return raw
+		return raw, nil
 	}
-	host, port, _ := net.SplitHostPort(listenAddr)
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", err
+	}
+	if port == "" {
+		return "", errors.New("SANDBOX_SESSION_ADDR requires a port")
+	}
 	if ip := os.Getenv("POD_IP"); ip != "" {
 		host = ip
 	}
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	return "http://" + net.JoinHostPort(host, port)
+	return "http://" + net.JoinHostPort(host, port), nil
 }
 
 func run() error {
@@ -120,7 +126,11 @@ func run() error {
 		}
 		engine.RunCode = pool.Run
 		sessionAddr := platform.Env("SANDBOX_SESSION_ADDR", ":8092")
-		sessions := sandbox.NewSessionRouter(pool, sandboxSessionAdvertiseURL(sessionAddr))
+		advertiseURL, err := sandboxSessionAdvertiseURL(sessionAddr)
+		if err != nil {
+			return err
+		}
+		sessions := sandbox.NewSessionRouter(pool, advertiseURL)
 		engine.StartSandboxSession = func(ctx context.Context, spec protocol.SandboxExecSpec) (eval.SandboxSession, error) {
 			return sessions.Start(ctx, spec)
 		}

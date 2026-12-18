@@ -2,6 +2,7 @@ import json
 import signal
 import threading
 import time
+import traceback
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError as WireError
@@ -149,9 +150,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": "missing " + key})
         try:
             result = self.server.dispatch(req)
-        except (ValueError, KeyError) as exc:
-            return self.reply(400, {"error": str(exc)})
         except Exception as exc:
+            traceback.print_exc()
             return self.reply(500, {"error": str(exc)})
         self.reply(200, result)
 

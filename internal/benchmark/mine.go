@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"regexp"
@@ -255,7 +256,10 @@ func (s *Service) Mine(ctx context.Context, req protocol.MineRequest) (protocol.
 		b.FailureContext = MaskPII(b.FailureContext)
 	}
 	var assignments []assignment
-	if s.EmbeddingModel != "" && s.Judge != nil && len(rows) > 0 {
+	if s.EmbeddingModel != "" && len(rows) > 0 {
+		if s.Judge == nil {
+			return report, errors.New("embedding client not configured")
+		}
 		assignments, report.Clusters, err = s.embedFailures(ctx, rows)
 		if err != nil {
 			return report, err
