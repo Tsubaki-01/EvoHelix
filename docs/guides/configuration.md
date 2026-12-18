@@ -56,6 +56,7 @@ Shared across all services that connect to infrastructure backends:
 | `LISTEN_ADDR` | `:8089` | HTTP listen address (`/v1/chat/completions`, `/v1/embeddings`, `/internal/executions/{id}/usage`, `/metrics`, `/healthz`, `/readyz`) |
 | `MODELS_CONFIG` | `""` *(built-in local models)* | JSON array of `model.Spec` entries including per-million token pricing (`input_price_per_million_micros`, `output_price_per_million_micros`) |
 | `MODEL_BASE_URL` | `http://localhost:18080/v1` | Fallback provider URL when `MODELS_CONFIG` is unset |
+| `REPLY_SYNC_PARTITIONS` / `REPLY_EVAL_PARTITIONS` | `2` / `2` | Positive partition counts for `llm.reply.events` (`[0, sync)` synchronous HTTP replies, `[sync, sync+eval)` async worker Judge replies; keep Kafka topic partition count and KEDA `partitionLimitation` aligned if changed) |
 
 ### `cmd/replay-proxy`
 
@@ -107,15 +108,16 @@ Shared across all services that connect to infrastructure backends:
 | `MODEL_TOTAL_SLOTS` | `100` | Maximum concurrent in-flight upstream HTTP calls per model pool |
 | `MODEL_ONLINE_MAX_SLOTS` | `90` | Upper concurrency cap for `online` lane; `MODEL_TOTAL_SLOTS - MODEL_ONLINE_MAX_SLOTS` (`10`) is guaranteed floor for `eval` |
 | `MODELS_CONFIG` | `""` *(built-in local models)* | JSON array of `model.Spec` entries (see Section 3 below) |
+| `REPLY_SYNC_PARTITIONS` / `REPLY_EVAL_PARTITIONS` | `2` / `2` | Must match `cmd/inference-proxy` and `cmd/worker` partition layout on `llm.reply.events` |
 
 ### `cmd/release-controller`
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LISTEN_ADDR` | `:8088` | HTTP listen address (`/releases`, `/releases/{id}`, `/releases/{id}/promote`, `/gateway-seconds`, `/metrics`) |
+| `LISTEN_ADDR` | `:8088` | HTTP listen address (`/releases`, `/releases/{id}`, `/releases/{id}/promote`, `/gateway-seconds`, `/route`, `/metrics`) |
 | `SCHEDULER_URL` | `http://localhost:8081` | Scheduler HTTP base URL for `GET /datasets/{version}/summary` |
 | `BENCHMARK_SERVICE_URL` | `http://localhost:8086` | Benchmark service HTTP base URL for `GET /v2/judge/calibrations/{version}` |
-| `REQUIRE_JUDGE_CALIBRATION` | `false` | When `true`, datasets with `uses_judge: true` require a fresh, passing calibration report for `judge_version` at release creation (`400`) and visible gate evaluation (`GATE_REJECTED`, `uncalibrated_judge`) |
+| `REQUIRE_JUDGE_CALIBRATION` | `false` | When `true`, datasets with `uses_judge: true` require a fresh, passing, model-matched calibration report for `judge_version` at release creation (`400`) and at both visible and sealed gate evaluation (`GATE_REJECTED`, `uncalibrated_judge`) |
 | `JUDGE_CALIBRATION_MAX_AGE` | `720h` | Positive Go duration maximum age allowed for Judge calibration reports |
 | `GATEWAY_INSTANCES` | `gateway` | Static fallback CSV when dynamic etcd gateway discovery (`/evohelix/gateways/`) has no live entries |
 | `PROMETHEUS_URL` | `http://localhost:9090` | Prometheus HTTP API base URL queried by the 30s slow-path detector |
@@ -130,15 +132,16 @@ Shared across all services that connect to infrastructure backends:
 | `EMBEDDING_CLUSTER_THRESHOLD` | `0.75` | Cosine similarity threshold in `(0, EMBEDDING_DEDUP_THRESHOLD]` for Greedy Centroid semantic failure sub-clustering |
 | `SCHEDULER_URL` | `http://localhost:8081` | Scheduler HTTP base URL for visible dataset upload and visible job fetches |
 | `BENCHMARK_SERVICE_URL` | `http://localhost:8086` | Self URL advertised inside `RSIOptimizer` webhook `platform_endpoints` |
-| `RELEASE_CONTROLLER_URL` | `http://localhost:8088` | Release controller URL advertised inside `RSIOptimizer` webhook `platform_endpoints` |
+| `RELEASE_CONTROLLER_URL` | `http://localhost:8088` | Release controller URL advertised in `RSIOptimizer` webhooks and queried via `GET /route` by periodic mining to resolve the current `stable_version` |
 | `INFERENCE_PROXY_URL` | `http://localhost:8089/v1` | Metered inference proxy URL used by Auto-Rubric drafting and online semantic evaluation (`X-EvoHelix-Lane: eval`) |
 | `OPTIMIZER_URL` | `""` *(disabled)* | External `RSIOptimizer` SPI base URL (`POST <OPTIMIZER_URL>/v1/optimize`) |
 | `BENCHMARK_SCAN_INTERVAL` | `5m` | Periodic badcase mining & triage enqueue interval (`> 0`) |
 | `BENCHMARK_MIN_TRIGGER_COUNT` | `10` | Minimum mined badcases required to fire the `RSIOptimizer` webhook automatically |
-| `PARENT_VERSION` / `SEALED_DATASET_REF` | `""` | Optional parent config version and opaque sealed dataset reference passed in periodic webhook triggers |
+| `PARENT_VERSION` / `SEALED_DATASET_REF` | `""` | Fallback parent config version (used only if `release-controller` `GET /route` is unavailable/empty) and opaque sealed dataset reference passed in periodic webhook triggers |
 | `SLOW_THRESHOLD` | `1s` | Latency threshold (ms) used for ClickHouse slow-trace mining and online semantic health scoring |
 | `ONLINE_EVAL_ENABLED` | `false` | Enable independent Kafka consumer group `evohelix-online-eval` on `prod.traces` |
-| `ONLINE_EVAL_SAMPLE_RATE` | `0.05` | Deterministic trace sampling fraction in `[0, 1]` for online semantic evaluation |
+| `ONLINE_EVAL_SAMPLE_RATE` | `0.05` | Deterministic steady-state / control trace sampling fraction in `[0, 1]` for online semantic evaluation |
+| `ONLINE_EVAL_CANDIDATE_SAMPLE_RATE` | `0.20` | Deterministic elevated sampling fraction in `[0, 1]` applied when `ev.Cohort == "candidate"` (`max(sample_rate, candidate_sample_rate)`) so low-ratio canaries clear `semantic_min_samples` (`20`) without raising steady-state LLM Judge cost |
 | `ONLINE_EVAL_JUDGE_MODEL` | `gpt4o` | Judge model ID for optional domain static Rubric evaluation on sampled online traces |
 | `ONLINE_EVAL_RUBRIC_FILE` | `""` *(deterministic health only)* | Optional JSON array file of `protocol.RubricItem` evaluated on sampled online traces |
 
@@ -235,5 +238,5 @@ Point `TOOL_POLICIES_FILE` on `replay-proxy` to a JSON array of `ToolPolicy` def
 | **Collector Disk Spillover** | `WAL_DIR` | Mount on fast local SSD / `emptyDir`. Capacity is bounded at `512 MiB` with `128 MiB` reserved for high-priority records; high-priority appends evict queued normal segments when full. |
 | **Online vs Eval Fairness** | `MODEL_TOTAL_SLOTS`, `MODEL_ONLINE_MAX_SLOTS` | Default `100` / `90` enforces `9:1` weighted turns under contention with a `10`-slot eval floor and `100%` idle borrowing. Size `MODEL_TOTAL_SLOTS` to match upstream concurrency limits per model replica. |
 | **Worker Concurrency & Drain** | `WORKER_SLOTS`, `WORKER_DRAIN_TIMEOUT`, `stop_grace_period` / `terminationGracePeriodSeconds` | Worker drains in-flight agent/sandbox steps for up to `WORKER_DRAIN_TIMEOUT` (default `90s`) on `SIGTERM` before releasing remaining PG leases (`4s` cleanup). Set container grace period `>= 120s` (both Compose and K8s use `120s`). |
-| **Canary Safety Thresholds** | Release `options` JSON (`observe_seconds`, `min_samples`, `error_tolerance`, `latency_tolerance`, `consecutive`, `manual_at`, `trials_per_case`, `max_overfit_gap`, `semantic_min_samples`, `semantic_score_tolerance`, `semantic_score_floor`) | Defaults: `60s` observation, `200` candidate samples, `1%` error tolerance, `10%` P99 tolerance, `2` consecutive 30s slow-window hits, `max_overfit_gap=0.15`, `semantic_min_samples=20`, `semantic_score_floor=0.70`, `semantic_score_tolerance=0.10`. |
+| **Canary Safety Thresholds** | Release `options` JSON (`significance_alpha`, `observe_seconds`, `min_samples`, `error_tolerance`, `latency_tolerance`, `consecutive`, `manual_at`, `trials_per_case`, `max_overfit_gap`, `semantic_min_samples`, `semantic_score_tolerance`, `semantic_score_floor`) | Defaults: `significance_alpha=0.05` (`fallback_deterministic` for low power), `60s` observation, `200` candidate samples, `1%` error tolerance, `10%` P99 tolerance, `2` consecutive 30s slow-window hits, `max_overfit_gap=0.15`, `semantic_min_samples=20` (paired with `20%` candidate vs `5%` steady-state online sampling and immediate rollback on `evohelix_online_eval_vetos_total > 0`), `semantic_score_floor=0.70`, `semantic_score_tolerance=0.10`. |
 | **Windows Local Port Safety** | `deploy/compose.windows.yml` | Always append `-f deploy/compose.windows.yml` on Windows hosts to bypass WinNAT port exclusions on `8080–8090`. |

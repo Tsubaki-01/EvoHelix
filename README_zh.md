@@ -34,7 +34,7 @@ flowchart LR
     GW -.->|1s 全量快路径上报| Rel["发布控制器 Release Controller<br/>五维 Pareto 与两阶段 L3 密封门禁"]
 
     Kafka --> Ingester["Trace Ingester (纯 ETL)"] --> CK[("ClickHouse<br/>traces + trace_evaluations")]
-    Kafka -.->|"独立消费组 (1-5%抽样)"| Bmk["Benchmark Service (无PG/无etcd)<br/>挖掘 / 诊断 / 分诊 / 实验账本 / 在线语义评估"]
+    Kafka -.->|"独立消费组 (稳态5%/灰度20%)"| Bmk["Benchmark Service (无PG/无etcd)<br/>挖掘 / 诊断 / 分诊 / 实验账本 / 在线语义评估"]
     GW -.->|">64 KiB 8并发卸载"| MinIO[("MinIO<br/>严格单写者前缀隔离")]
 
     Bmk -->|"RSIOptimizer SPI: /v1/optimize"| ExtOpt["外部 RSIOptimizer<br/>(GEPA / DSPy / 自研策略)"]
@@ -121,12 +121,12 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 
 | 核心子系统 | 关键工程设计 | 实测表现 |
 | :--- | :--- | :--- |
-| **高并发在线网关与采集** | 瘦身纯边缘代理（`X-Config-Ref`、多类型隐式反馈、零推理总线依赖）、双通道 Vyukov 无锁环、高/普通独立 Flusher + `errgroup.SetLimit(8)` 并发卸载、`256 MiB` 预算、定长 WAL（`quarantine/` 隔离 + `fsync`） | **`17,031 QPS`** 吞吐上限（`ΔP99 = +0.330 ms`）；8 并发卸载加速 **`7.93×`**（高优 `100%` 隔离）；损坏队头隔离后健康段 **`100%`** 恢复 |
-| **有状态确定性回放代理** | 4 分片有界 LRU（`32` 封板集 + `singleflight`）、$O(1)$ `exact`/`biz` 预建索引、L1/L2/L3 匹配、PG 咨询锁、无状态 Redis 共享 `SessionOverlay` 与 `WriteAudit`（`EVALSHA` 原子 Lua + `HMGET` 零退化热路径 + `/readyz` Redis Ping） | **`21,305 QPS`**（L1 P50 `0.077 ms`）；**`249.4×`** 回归加速；空 `Execution` **`0 B/op`** 分配增量；多副本并发写入零丢更新 |
-| **双 SPI 评测与交互沙箱** | `TargetAgent` SPI（`POST /v1/invoke`，`full`/`prefix_fork`，10s `RunWithLease` 续租）、交互式探索沙箱 SPI（`worker` `:8092` 令牌路由、持久 `/tmp/workspace`、防符号链接逃逸导出）→ 独立干净终审验收 Pod（`ProtectedPaths` + 只读 `overlay_files`）、Layer 0 统一 Rubric Prompt、Write-Intent 断言、零依赖 Python SDK（`sdk/python/`）与参考示例（`examples/`） | 切主 **`5.14 s`**；死 Worker 回收 **`4.50 s`**；僵尸拦截 **`100%`**；沙箱 CAS 冲突降 **`61.1%`**、P50 获取加速 **`4.37×`** |
-| **独立计量推理总线** | 独立 `cmd/inference-proxy`（`/v1/chat/completions` 走 Kafka `SubmitSync` + `/v1/embeddings` 直连配额绕开 Kafka + Redis 权威 `cost_micros`/`llm_turns` + `429` 预算封顶）、按模型 Kafka 隔离、非阻塞退避、Redis Lua 双桶与 `9:1` 公平槽位、`llm.dlq` | **`0 / 83,495`** 上游 429；eval 退避期间 online 等待骤降 **`443×`**；**`2,000 → 1`** Redis `SUBSCRIBE`；同步评测与 Worker 零冲突 |
-| **基准诊断、校准与优化 SPI** | AST 编译期禁 `pgx`/`etcd` 的 `cmd/benchmark-service`：ClickHouse 坏例与失败 `rubric_results` 挖掘、PII 脱敏、基于 `/v1/embeddings` 的跨窗口防泄漏家族表（`benchmark/dedup/families.json`）与 Greedy Centroid 语义聚类、不可变 Judge 校准（`POST /v2/judge/calibrate`，Cohen's $\kappa$、`veto_fnr`、`length_bias_rate`）、可见 ASI 诊断、HITL 分诊、实验账本与四维 `ParetoFrontier`、`RSIOptimizer` SPI、在线语义打分器 | `internal/arch_test.go` 编译期强守卫；`TestDoubleSPI` 与 Go+Python 闭环 `TestEndToEndRSIClosedLoop`（`-race` 全绿）；物理零访问 L3 密封集 |
-| **统计显著性与密封门禁** | Exact McNemar + 确定性 2,000 次 Paired Cluster Bootstrap 显著性门禁（`GateResult.significance` 与 `ab-compare`）、HTTP `CalibrationClient` 校准校验（`uncalibrated_judge`）、独占只写 `datasets/sealed/*` 两阶段门禁及聚合级泛化差距置信区间、etcd 6s 动态网关 Quorum、`5→25→50→100%` 灰度、`3.7s` 快路径 + `30s` 慢路径语义熔断 | 致命故障 **`3.735 s`** 端到端回滚（2s 毛刺 `0%` 误触发）；`pass^k` 统计显著性门禁；可见失败零浪费 L3 算力 |
+| **高并发在线网关与采集** | 瘦身纯边缘代理（`X-Config-Ref`、参数校验隐式反馈、非阻塞 `input`+流式 `output` 双采集、零推理总线依赖）、双通道 Vyukov 无锁环、高/普通独立 Flusher + `errgroup.SetLimit(8)` 并发卸载、`256 MiB` 预算、定长 WAL（`quarantine/` 隔离 + `fsync`） | **`17,031 QPS`** 吞吐上限（`ΔP99 = +0.330 ms`）；8 并发卸载加速 **`7.93×`**（高优 `100%` 隔离）；损坏队头隔离后健康段 **`100%`** 恢复 |
+| **有状态确定性回放代理** | 4 分片有界 LRU（`32` 封板集 + 独立超时 `singleflight`）、$O(1)$ `exact`/`biz` 预建索引、L1/L2/L3 匹配、窄作用域 PG 咨询锁（外部 HTTP 脱离事务）、无状态 Redis 共享 `SessionOverlay` 与 `WriteAudit`（`EVALSHA` 原子 Lua + `HMGET` 零退化热路径 + `/readyz` Redis Ping） | **`21,305 QPS`**（L1 P50 `0.077 ms`）；**`249.4×`** 回归加速；空 `Execution` **`0 B/op`** 分配增量；多副本并发写入零丢更新 |
+| **双 SPI 评测与交互沙箱** | `TargetAgent` SPI（`POST /v1/invoke`，`full`/`prefix_fork`，10s `RunWithLease` 续租）、交互式探索沙箱 SPI（`worker` `:8092` 排空有序停机令牌路由、持久 `/tmp/workspace`、防符号链接逃逸导出并保留 `deleted_files`）→ 独立干净终审验收 Pod（`ProtectedPaths` + 只读 `overlay_files` + 进程组超时清理）、Layer 0 统一 Rubric Prompt（JSON 模式 + Markdown 围栏容错）、Write-Intent 断言、零依赖 Python SDK（`sdk/python/`）与参考示例（`examples/`） | 切主 **`5.14 s`**；死 Worker 回收 **`4.50 s`**；僵尸拦截 **`100%`**；沙箱 CAS 冲突降 **`61.1%`**、P50 获取加速 **`4.37×`** |
+| **独立计量推理总线** | 独立 `cmd/inference-proxy`（`/v1/chat/completions` 走 Kafka `SubmitSync` + `/v1/embeddings` 直连配额绕开 Kafka + Redis 权威 `cost_micros`/`llm_turns` + `429` 预算封顶）、可配置同步/评测回包分区、按模型 Kafka 隔离、有上限抖动指数退避、Redis Lua 双桶与 `9:1` 公平槽位、`llm.dlq` | **`0 / 83,495`** 上游 429；eval 退避期间 online 等待骤降 **`443×`**；**`2,000 → 1`** Redis `SUBSCRIBE`；同步评测与 Worker 零冲突 |
+| **基准诊断、校准与优化 SPI** | AST 编译期禁 `pgx`/`etcd` 的 `cmd/benchmark-service`：ClickHouse 坏例与失败 `rubric_results` 挖掘（过滤正向反馈、自动消费已审批 HITL 分诊、经 `GET /route` 动态跟踪当前稳定父版本）、PII 脱敏、`/v1/embeddings` 跨窗口防泄漏家族表与 Greedy Centroid 语义聚类（失败平滑降级）、不可变 Judge 校准（Cohen's $\kappa$、`veto_fnr`、`length_bias_rate`）、可见 ASI 诊断、实验账本（`POST`/`PATCH`）与四维 `ParetoFrontier`、`RSIOptimizer` SPI、稳态 `5%`/灰度 `20%` 非对称在线语义评估 | `internal/arch_test.go` 编译期强守卫；`TestDoubleSPI` 与 Go+Python 闭环 `TestEndToEndRSIClosedLoop`（`-race` 全绿）；物理零访问 L3 密封集 |
+| **统计显著性与密封门禁** | 默认开启（`α = 0.05`）的 Exact McNemar + 配对符号翻转置换检验 + 2,000 次 Paired Cluster Bootstrap 显著性门禁、模型绑定 HTTP `CalibrationClient`（可见与密封双门禁校验）、`InputRef` 白名单 + 密封日志脱敏、独占只写 `datasets/sealed/*` 两阶段门禁、etcd 6s 动态网关 Quorum、`5→25→50→100%` 灰度、`3.7s` 快路径 + `30s` 慢路径与在线 Veto 零容忍熔断 | 致命故障 **`3.735 s`** 端到端回滚（2s 毛刺 `0%` 误触发）；`pass^k` 统计显著性门禁；可见失败零浪费 L3 算力 |
 
 ## 文档导航
 
@@ -139,7 +139,7 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 | **操作指南 (Guides)** | [Configuration & Tuning](./docs/guides/configuration.md) | 全服务环境变量、大模型定价与配额（`MODELS_CONFIG`）、工具策略配置与调优参数 |
 | | [Troubleshooting](./docs/guides/troubleshooting.md) | Windows 端口冲突、etcd 压缩重建、WAL 积压、Fencing 拒绝、429 与沙箱排查手册 |
 | **架构原理 (Architecture)** | [System Architecture Overview](./docs/architecture/overview.md) | 四层架构、9 大核心进程、单写者 MinIO 前缀、状态机与端到端 Trace 串联 |
-| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 9 篇关键架构决策记录：无锁采集、三级回放、Fencing 状态机、推理总线、沙箱池、双路径灰度、云原生加固、双 SPI 密封隔离及统计门禁/校准/交互沙箱扩展 |
+| | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 10 篇关键架构决策记录：无锁采集、三级回放、Fencing 状态机、推理总线、沙箱池、双路径灰度、云原生加固、双 SPI 密封隔离、统计门禁/校准/交互沙箱扩展及在线闭环/非对称抽样/运行时可靠性加固 |
 | **精确参考 (Reference)** | [Double-SPI Integration Reference](./docs/reference/spi.md) | 完整的 `TargetAgent`（`/v1/invoke`）、交互沙箱 SPI、`RSIOptimizer`（`/v1/optimize`）规范及零依赖 Python SDK（`sdk/python/`）与示例（`examples/`） |
 | | [HTTP API Reference](./docs/reference/api.md) | 全平台核心 HTTP 服务的接口路径、请求头、JSON 结构与状态码 |
 | | [CLI & Binaries Reference](./docs/reference/cli.md) | 10 个 Go 服务二进制、Docker 构建参数、`bench/run.py` 与 `bench/loadgen` 命令行参考 |

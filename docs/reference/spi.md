@@ -90,7 +90,7 @@ Any external agent framework (e.g., `mini-swe-agent`, LangGraph, OpenAI Agents S
 | `mode` | `"full"` (fresh task execution) or `"prefix_fork"` (continue from `prefix_history` checkpoint to evaluate counterfactual forks). |
 | `endpoints.llm_base_url` | OpenAI-compatible base URL (`<llm_base_url>/v1/chat/completions`) hosted by `cmd/inference-proxy`. Agents **must** send all LLM calls here with `inject_headers` attached so EvoHelix meters authoritative token/cost usage and enforces `9:1` fair scheduling. |
 | `endpoints.tool_proxy_url` | Deterministic replay proxy base URL (`<tool_proxy_url>/tools/{name}`). Agents **must** forward `inject_headers` (and 0-based `X-Occurrence` per `(tool, canonical_args)` if repeating identical tool calls) so L1/L2/L3 replay, Redis-backed `SessionOverlay`, and `WriteAudit` remain active across replicas. |
-| `endpoints.sandbox_exec_url` | Present when `CodeSpec.Interactive == true`. Worker-hosted exploration session endpoint (`POST /v2/sandbox/sessions/{escaped_execution_id}/exec`) authenticated by `X-EvoHelix-Sandbox-Token`. Runs commands inside a persistent `/tmp/workspace` Exploration Pod (`Files` only, zero `OverlayFiles`, `egress: []`). On completion or lease cancellation, `worker` safely exports modified files (no symlink traversal, `<= 500` files / `<= 8 MiB`) into `artifacts.patch_files` / `git_diff`, destroys the Exploration Pod, and grades patches in a brand-new Verification Pod with `ProtectedPaths` stripped and read-only `OverlayFiles` (`0444`). |
+| `endpoints.sandbox_exec_url` | Present when `CodeSpec.Interactive == true`. Worker-hosted exploration session endpoint (`POST /v2/sandbox/sessions/{escaped_execution_id}/exec`) authenticated by `X-EvoHelix-Sandbox-Token`. Runs commands inside a persistent `/tmp/workspace` Exploration Pod (`Files` only, zero `OverlayFiles`, `egress: []`). On completion or lease cancellation, `worker` safely exports modified and deleted files (no symlink traversal, `<= 500` files / `<= 8 MiB`) into `artifacts.patch_files`, `artifacts.deleted_files`, and `git_diff`, destroys the Exploration Pod, and grades patches in a brand-new Verification Pod with `deleted_files` applied, `ProtectedPaths` stripped, and read-only `OverlayFiles` (`0444`). |
 | `config_payload` | Opaque JSON envelope stored in etcd (`ConfigEnvelope.Payload`). EvoHelix never parses prompt templates or agent-internal hyperparameters. |
 | `workspace` | Present for coding tasks. `protected_paths` signals files/directories (e.g., `tests/`) that the verification sandbox will strip from agent patches and replace with read-only `overlay_files`. |
 | `budget` | Soft/hard limits. `cmd/worker` enforces `timeout_seconds` on the HTTP context and renews its PostgreSQL lease every `10s`; if lease Fencing CAS is lost, `cmd/worker` immediately cancels the HTTP request. `cmd/inference-proxy` returns HTTP `429` (`code: "budget_exceeded"`) once accumulated `cost_micros >= max_cost_micros`. |
@@ -112,6 +112,7 @@ Any external agent framework (e.g., `mini-swe-agent`, LangGraph, OpenAI Agents S
       {"role": "user", "content": "Check order #42 and issue a refund if it was canceled."},
       {"role": "assistant", "content": "Order #42 was canceled; refund issued."}
     ],
+    "deleted_files": [],
     "patch_files": {
       "app.py": "def solve(): return 42\n"
     },
@@ -127,7 +128,7 @@ Any external agent framework (e.g., `mini-swe-agent`, LangGraph, OpenAI Agents S
 | Field | Semantics |
 | :--- | :--- |
 | `status` *(required)* | `"ok"`, `"error"`, `"timeout"`, or `"budget_exceeded"`. Non-`"ok"` responses skip sandbox/judge steps, still collect authoritative metered usage from `inference-proxy`, and record `execution_error`. |
-| `artifacts` | Full agent trajectory (`messages`, `steps`, `patch_files`, `git_diff`). Passed to the heterogeneous Judge when a rubric is configured; archived to MinIO `artifacts/<job_id>/<case_id>/trial-<idx>.json` **only for visible jobs** (`is_sealed=false`). Sealed jobs skip artifact upload completely. |
+| `artifacts` | Full agent trajectory (`messages`, `steps`, `deleted_files`, `patch_files`, `git_diff`). Passed to the heterogeneous Judge when a rubric is configured; archived to MinIO `artifacts/<job_id>/<case_id>/trial-<idx>.json` **only for visible jobs** (`is_sealed=false`). Sealed jobs skip artifact upload completely. |
 
 ---
 
@@ -189,8 +190,8 @@ An external optimizer interacts strictly with public/visible HTTP APIs:
    - `POST /v2/jobs` — Submit visible multi-trial (`trials_per_case`), `prefix_fork`, or Funnel `early_abort` evaluation jobs.
    - `POST /v2/jobs/ab-compare` & `GET /v2/jobs/compare?a=<idA>&b=<idB>` — Stateless A/B micro-evaluation with paired statistical significance (`significance`: Exact McNemar or Paired Cluster Bootstrap `p_value` and 95% CI).
 3. **Record Causal Lineage & Query Pareto Frontier (`benchmark-service`)**
-   - `POST /v2/experiments` — Append immutable causal experiment record (`parent_id`, `hypothesis`, `mutation_summary`, `metrics`, `status`) to MinIO `benchmark/experiments/`.
-   - `GET /v2/experiments/pareto?dataset_version=<v>` — Retrieve the deterministic 4-dimensional non-dominated frontier (`pass_rate`, `pass^k`, `cost_micros`, `p99_latency_ms`; safety-veto records excluded).
+   - `POST /v2/experiments` & `PATCH /v2/experiments/{id}` — Record causal experiment lineage (`parent_id`, `hypothesis`, `mutation_summary`, `metrics`, `status`) to MinIO `benchmark/experiments/` and update terminal `status` (`promoted`, `rejected_gate`, `rejected_overfit`, `rejected_safety`) and `release_id` after release evaluation.
+   - `GET /v2/experiments/pareto?dataset_version=<v>` — Retrieve the deterministic 4-dimensional non-dominated frontier (`pass_rate`, `pass^k`, `cost_micros`, `p99_latency_ms`; safety-veto, gate-rejected, and overfit-rejected records excluded).
 4. **Submit Candidate for Two-Stage Release & Sealed Gate (`release-controller`)**
    - `POST /releases` with `dataset_version`, optional `sealed_dataset_version` (referencing `sealed_dataset_ref`), `parent_version`, `config_version`, and `primary_metric`.
    - `GET /releases/{id}` — Poll status (`GATE_PENDING` → `SEALED_GATE_PENDING` → `READY_FOR_CANARY` / `GATE_REJECTED` / `REJECTED_OVERFIT` / `REJECTED_SAFETY`).
@@ -199,8 +200,8 @@ An external optimizer interacts strictly with public/visible HTTP APIs:
 
 External optimizers and `benchmark-service` **cannot** access L3 sealed holdout datasets or per-case sealed results:
 
-- Sealed datasets live exclusively under MinIO `datasets/sealed/*` (written only via internal `PUT /v2/sealed-datasets/{version}` on `release-controller`; no `GET` endpoint exists).
-- Sealed evaluation jobs (`is_sealed=true`) skip MinIO `artifacts/*` uploads completely.
+- Sealed datasets live exclusively under MinIO `datasets/sealed/*` (written only via internal `PUT /v2/sealed-datasets/{version}` on `release-controller`; no `GET` endpoint exists), and `EvalCase.InputRef` is strictly allowlisted to `bodies/` and `traces/` without `..` traversal so visible datasets cannot read `datasets/sealed/*`.
+- Sealed evaluation jobs (`is_sealed=true`) skip MinIO `artifacts/*` uploads completely and redact `case_id` / `source_trace_id` to `"[sealed]"` in worker logs and OpenTelemetry spans.
 - `scheduler` returns `403 Forbidden` on `GET /jobs/{id}`, `GET /v2/jobs/{id}`, and `GET /v2/jobs/compare` for any sealed job (`benchmark-service` propagates `403` on `/v2/jobs/{id}/diagnostics`).
 - `GET /releases/{id}` strips `sealed_baseline_job_id` and `sealed_candidate_job_id` and returns only aggregate `sealed_gate_result` fields (`status`, `reason`, `visible_pass_rate`, `sealed_pass_rate`, `generalization_gap`, `sealed_pass_pow_k`, `candidate_safety_vetos`).
 

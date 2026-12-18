@@ -58,7 +58,7 @@ All six enhancements preserve the existing four-layer compile-time dependency ma
 - **Trade-offs:**
   - `benchmark/dedup/families.json` uses an in-process mutex suitable for single-writer `benchmark-service` deployments; running concurrent `benchmark-service` writers would require compare-and-swap object updates.
   - Interactive sandbox exploration relies on direct pod-IP routing (`POD_IP:8092`) in Kubernetes; local Docker Compose multi-replica worker services behind a single DNS name cannot pin session requests to one replica.
-  - Statistical hard gating defaults to `SignificanceAlpha = 0` to keep existing small-sample smoke tests compatible; production callers should explicitly pass `significance_alpha: 0.05`.
+  - Statistical hard gating originally defaulted to `SignificanceAlpha = 0` (`< 30` P99 ratio-bound); [ADR-0010](./0010-online-closed-loop-asymmetric-sampling-and-runtime-hardening.md) subsequently updated `release.Defaults()` to enable `significance_alpha: 0.05` by default (with `fallback_deterministic` for low power), added paired sign-flip permutation p-values for multi-trial metrics, and raised the P99 bootstrap threshold to `100` cases.
 
 ## Verification
 

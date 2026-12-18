@@ -106,7 +106,8 @@ Exported on `cmd/benchmark-service` (`:8086/metrics`) as additive Counters (mult
 | :--- | :--- | :--- | :--- |
 | `evohelix_online_eval_samples_total` | Counter | `release`, `stage`, `cohort` | Total sampled `prod.traces` requests evaluated by `evohelix-online-eval` |
 | `evohelix_online_eval_score_sum` | Counter | `release`, `stage`, `cohort` | Cumulative semantic evaluation score sum (windowed average = `increase(score_sum) / increase(samples_total)`) |
-| `evohelix_online_eval_failures_total` | Counter | `release`, `stage`, `cohort` | Total evaluated requests scoring below `pass_threshold` or triggering a Rubric `veto` |
+| `evohelix_online_eval_failures_total` | Counter | `release`, `stage`, `cohort` | Total evaluated requests scoring below `pass_threshold` or triggering a Rubric `veto` (checked by slow-path breaker alongside average score) |
+| `evohelix_online_eval_vetos_total` | Counter | `release`, `stage`, `cohort` | Total evaluated requests triggering a Rubric `veto` (zero-tolerance immediate canary rollback without waiting for `semantic_min_samples`) |
 
 ### 2.9 Release Controller & Testbed Mock LLM (`internal/release/rollout.go`, `test/fakes/mockllm/mock.go`)
 

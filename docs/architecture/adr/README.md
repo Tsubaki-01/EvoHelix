@@ -15,6 +15,7 @@ This directory documents the major engineering decisions in **EvoHelix**—captu
 | [ADR-0007](./0007-high-concurrency-ha-cloud-native-hardening.md) | High-Concurrency, High-Availability & Cloud-Native Production Hardening | Accepted | `internal/inference`, `internal/collector`, `internal/proxy`, `internal/configcenter`, `internal/platform`, `internal/sandbox`, `deploy/k8s/` |
 | [ADR-0008](./0008-double-spi-and-sealed-isolation.md) | Pure-Platform Double-SPI Architecture, Standalone Inference Proxy & Compile-Time Sealed Isolation | Accepted | `internal/protocol`, `internal/runner`, `internal/inference`, `cmd/inference-proxy`, `internal/eval`, `internal/proxy`, `internal/release`, `internal/benchmark`, `cmd/benchmark-service` |
 | [ADR-0009](./0009-statistical-gating-meta-eval-and-interactive-sandbox.md) | Stateless Replay State, Statistical Gating, Judge Meta-Eval, Semantic Clustering & Interactive Sandbox SPI | Accepted | `internal/proxy`, `internal/protocol`, `internal/release`, `internal/inference`, `internal/benchmark`, `internal/sandbox`, `internal/eval`, `cmd/worker`, `sdk/python` |
+| [ADR-0010](./0010-online-closed-loop-asymmetric-sampling-and-runtime-hardening.md) | Online-to-Offline RSI Closed-Loop Hardening, Asymmetric Candidate Sampling & Core Runtime Reliability | Accepted | `internal/gateway`, `internal/collector`, `internal/benchmark`, `internal/protocol`, `internal/eval`, `internal/release`, `internal/proxy`, `internal/inference`, `internal/sandbox`, `cmd/worker` |
 
 ## Adding a New ADR
 

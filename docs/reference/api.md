@@ -31,7 +31,7 @@ Standard error responses use JSON `{"error": "<message>"}` or plain-text HTTP er
 
 ### `POST /v1/agent`
 
-Executes an online Agent turn via pure HTTP/SSE edge pass-through (`UPSTREAM_URL`) with session-sticky canary routing and non-blocking trace capture. (Queued LLM inference is served exclusively by standalone `cmd/inference-proxy`.)
+Executes an online Agent turn via pure HTTP/SSE edge pass-through (`UPSTREAM_URL`) with session-sticky canary routing and non-blocking trace capture of both `input` and streamed `output` payloads (`>64 KiB` offloaded to MinIO `bodies/<event_id>/{input,output}`). (Queued LLM inference is served exclusively by standalone `cmd/inference-proxy`.)
 
 - **Optional Request Headers:**
   - `traceparent` — W3C trace context propagated end-to-end.
@@ -85,7 +85,7 @@ Records explicit or implicit user feedback signals (such as `thumbs_down`, `user
 }
 ```
 
-`trace_id` is required (`400 Bad Request` if blank). `signal_type` defaults to `"thumbs_down"`.
+`trace_id` is required (`400 Bad Request` if blank). `stage` must be in `[0, 100]` and `cohort` must be `""`, `"control"`, or `"candidate"` (`400 Bad Request` otherwise). `signal_type` defaults to `"thumbs_down"`.
 
 - **Status Codes:** `202 Accepted`, `400 Bad Request`, `413 Request Entity Too Large`.
 
@@ -97,7 +97,7 @@ Exposes Prometheus metrics for gateway traffic, Go runtime/GC stats (`runtime/me
 
 ## 1.5 Inference Proxy (`cmd/inference-proxy` — `:8089`)
 
-Standalone OpenAI-compatible metering proxy submitting synchronous inference over Kafka (`Bus.SubmitSync`, replies routed to `llm.reply.events` partitions `[0,1]` via `inference-sync-replies`).
+Standalone OpenAI-compatible metering proxy submitting synchronous inference over Kafka (`Bus.SubmitSync`, replies routed to `llm.reply.events` sync partitions `[0, REPLY_SYNC_PARTITIONS)`—default `[0, 1]`—via `inference-sync-replies`).
 
 ### `POST /v1/chat/completions`
 
@@ -196,14 +196,14 @@ All dataset, config, and job endpoints are mounted at both `/...` and `/v2/...`.
 
 ### `PUT /v2/datasets/{version}` *(also `PUT /datasets/{version}`)*
 
-Creates an immutable visible evaluation dataset at `datasets/visible/{version}.json` in MinIO (`If-None-Match: *`). Cases support deterministic rules (`pattern`, `schema`, `expected`), structured `rubric_items` (`essential`, `important`, `pitfall`, `veto`), `write_intents`, `prefix_history`, `budget`, and `code` (`files`, `protected_paths`, `overlay_files`, `interactive`, `command`, `timeout_seconds`).
+Creates an immutable visible evaluation dataset at `datasets/visible/{version}.json` in MinIO (`If-None-Match: *`). Cases support deterministic rules (`pattern`, `schema`, `expected`), structured `rubric_items` (`essential`, `important`, `pitfall`, `veto`), `write_intents`, `prefix_history`, `budget`, and `code` (`files`, `protected_paths`, `overlay_files`, `interactive`, `command`, `timeout_seconds`). Any non-empty `input_ref` must target `bodies/` or `traces/` without path traversal (`..`).
 
 - **Status Codes:** `200 OK`, `400 Bad Request`, `409 Conflict`, `413 Request Entity Too Large`.
 
 ### `GET /v2/datasets/{version}` & `GET /v2/datasets/{version}/summary`
 
 - `GET /v2/datasets/{version}` returns the visible `protocol.Dataset` JSON (never serves `datasets/sealed/*`).
-- `GET /v2/datasets/{version}/summary` returns lightweight `protocol.DatasetSummary` (`version`, `case_count`, `case_ids`, `uses_tools`, `uses_judge`, `judge_version`) consumed by `release-controller`.
+- `GET /v2/datasets/{version}/summary` returns lightweight `protocol.DatasetSummary` (`version`, `case_count`, `case_ids`, `uses_tools`, `uses_judge`, `judge_version`, `judge_models`) consumed by `release-controller`.
 
 ### `PUT /v2/configs/{version}` & `GET /v2/configs/{version}`
 
@@ -304,7 +304,7 @@ Creates a paired cross-model-capable release with optional two-stage L3 sealed g
 ```
 
 - `primary_metric`: One of `pass_rate` (default), `pass_pow_k`, `pass_at_k`, `tool_error_rate`, `avg_agent_tokens`, `cost_micros`, `p99_latency_ms`.
-- **Statistical Gating:** `GateResult.significance` is always computed (`exact_mcnemar` for single-trial `pass_rate`, deterministic `paired_cluster_bootstrap` for multi-trial and continuous metrics, and `ratio_bound` fallback for `p99_latency_ms` below 30 cases). Setting `significance_alpha` (e.g., `0.05`; default `0` retains deterministic gating for small smoke tests) enables statistical enforcement on the primary metric and non-inferiority bounds on secondary metrics; `low_power_policy` controls `"fallback_deterministic"` (default) vs. `"reject"`. When `REQUIRE_JUDGE_CALIBRATION=true` and `summary.uses_judge` is true, uncalibrated, failed, or expired `judge_version` reports are rejected fail-fast (`400`) on creation and (`GATE_REJECTED`, `uncalibrated_judge`) at visible gate evaluation.
+- **Statistical Gating:** `GateResult.significance` is always computed (`exact_mcnemar` for single-trial `pass_rate`, deterministic paired sign-flip permutation p-values + 2,000-resample `paired_cluster_bootstrap` confidence intervals at `alpha/2`..`1-alpha/2` for multi-trial and continuous metrics, and `ratio_bound` fallback for `p99_latency_ms` below `100` cases). `significance_alpha` defaults to `0.05` on `POST /releases` (set explicitly to `0` to disable statistical enforcement), with `low_power_policy` controlling `"fallback_deterministic"` (default, falling back smoothly when `cases < 20` or discordant pairs lack power) vs. `"reject"`. When `REQUIRE_JUDGE_CALIBRATION=true` and `summary.uses_judge` is true, uncalibrated, model-mismatched (`report.judge_model` vs. `summary.judge_models`), failed, or expired `judge_version` reports are rejected fail-fast (`400`) on creation and (`GATE_REJECTED`, `uncalibrated_judge`) at both visible and sealed gate evaluation.
 - **Two-Stage Gate Flow:** `GATE_PENDING` (visible jobs) → if failed, immediate `GATE_REJECTED` / `REJECTED_SAFETY` (zero sealed jobs created); if passed and `sealed_dataset_version` is set, expands `is_sealed=true` jobs (`SEALED_GATE_PENDING`) → `READY_FOR_CANARY` / `REJECTED_OVERFIT` / `REJECTED_SAFETY` / `GATE_REJECTED` (returning aggregate `generalization_gap_ci_low`/`generalization_gap_ci_high` and `sealed_significance` with zero case IDs).
 - **Response (`200 OK`):** `{"release_id": "<uuid>"}`.
 
@@ -320,6 +320,10 @@ Manually approves promotion past a stage guarded by `options.manual_at`. Returns
 
 Internal fast-path ingestion endpoint called every second by each gateway's `ReportLoop`.
 
+### `GET /route`
+
+Returns the active etcd `protocol.RouteConfig` (`stable_version`, `canary_version`, `release_id`, `canary_ratio`, `generation`) used by `benchmark-service` periodic mining to resolve the current promoted `parent_version` without accessing etcd directly.
+
 ### `GET /metrics`
 
 Exposes `evohelix_release_active_gateways` and `evohelix_canary_ratio{release,stable,candidate}`.
@@ -332,11 +336,11 @@ Pure benchmark, diagnostics, HITL triage, experiment audit, online semantic eval
 
 ### `POST /v2/benchmark/mine`
 
-Scans ClickHouse `traces` and `trace_evaluations` (including failed `rubric_results`) over `window_seconds`, redacts PII (email, 18-digit ID, phone, tokens/secrets), clusters failures, enqueues unannotated leads into MinIO `benchmark/triage/`, freezes an 80% held-out visible dataset via `scheduler` (`PUT /v2/datasets/{version}`), and fires `POST <OPTIMIZER_URL>/v1/optimize` when threshold or `trigger_optimizer: true` is met. When `EMBEDDING_MODEL` is configured, badcases are embedded in batches (`<= 64`) via `inference-proxy` `/v1/embeddings` to assign persistent near-duplicate families in `benchmark/dedup/families.json` (preserving permanent `train`/`eval` splits across mining windows) and split semantic failure modes via Greedy Centroid clustering (`semantic_label`, `family_count`).
+Scans ClickHouse `traces` and `trace_evaluations` (including failed `rubric_results`, while excluding positive feedback with `signal_value > 0` or `thumbs_up`/`positive`/`like`) over `window_seconds`, redacts PII (email, 18-digit ID, phone, tokens/secrets), clusters failures, automatically consumes approved HITL triage items with valid oracles alongside explicit `annotations`, enqueues unannotated leads into MinIO `benchmark/triage/`, freezes an 80% held-out visible dataset via `scheduler` (`PUT /v2/datasets/{version}`), and fires `POST <OPTIMIZER_URL>/v1/optimize` when threshold or `trigger_optimizer: true` is met. When `EMBEDDING_MODEL` is configured, badcases are embedded in batches (`<= 64`) via `inference-proxy` `/v1/embeddings` to assign persistent near-duplicate families in `benchmark/dedup/families.json` (preserving permanent `train`/`eval` splits across mining windows) and split semantic failure modes via Greedy Centroid clustering (`semantic_label`, `family_count`), degrading gracefully to exact-key clustering on embedding errors.
 
 ### `POST /v2/judge/calibrate` & `GET /v2/judge/calibrations/{version}`
 
-Evaluates a labeled calibration set using the unified Layer 0 Rubric Judge prompt (`protocol.BuildRubricJudgeRequest`) over the `eval` lane and persists an immutable calibration report at `benchmark/calibrations/{judge_version}.json` (`409 Conflict` on duplicate version, `404 Not Found` on missing `GET`). Reports include `confusion` (`tp`, `tn`, `fp`, `fn`), `accuracy`, `tpr`, `tnr`, `cohens_kappa` (`kappa_undefined: true` fails calibration on degenerate sets), `veto_fnr`, `length_bias_rate` (for `bias_trap: "verbose_wrong"`), and `passed`.
+Evaluates a labeled calibration set using the unified Layer 0 Rubric Judge prompt (`protocol.BuildRubricJudgeRequest` with `response_format: {"type":"json_object"}` and markdown-fence extraction) over the `eval` lane and persists an immutable calibration report at `benchmark/calibrations/{judge_version}.json` (`409 Conflict` on duplicate version, `404 Not Found` on missing `GET`). Reports include `confusion` (`tp`, `tn`, `fp`, `fn`), `accuracy`, `tpr`, `tnr`, `cohens_kappa` (`kappa_undefined: true` fails calibration on degenerate sets), `veto_fnr` (rubrics containing `veto`-level items fail calibration if zero `expected_veto: true` samples are supplied), `length_bias_rate` (for `bias_trap: "verbose_wrong"`), and `passed`.
 
 ### `GET /v2/jobs/{id}/diagnostics`
 
@@ -350,13 +354,13 @@ Drafts structured `[]protocol.RubricItem` (`essential`/`important`/`pitfall`/`ve
 
 Manages the MinIO-backed HITL triage queue (`benchmark/triage/*.json`). Supports filtering via `?status=pending|approved|rejected` and recording approval/rejection decisions with curated `oracle` definitions.
 
-### `POST /v2/experiments`, `GET /v2/experiments`, `GET /v2/experiments/{id}`, `GET /v2/experiments/pareto`
+### `POST /v2/experiments`, `PATCH /v2/experiments/{id}`, `GET /v2/experiments`, `GET /v2/experiments/{id}`, `GET /v2/experiments/pareto`
 
-Immutable MinIO-backed Experiment Causal Ledger (`benchmark/experiments/*.json`, `409 Conflict` on duplicate `experiment_id`) and deterministic 4-dimensional non-dominated frontier query (`GET /v2/experiments/pareto?dataset_version=<v>`, maximizing `pass_rate` & `pass_pow_k`, minimizing `cost_micros` & `p99_latency_ms`, excluding `safety_vetos > 0` or `status == "rejected_safety"`).
+MinIO-backed Experiment Causal Ledger (`benchmark/experiments/*.json`, `409 Conflict` on duplicate `experiment_id` on `POST`, `PATCH /v2/experiments/{id}` updates `status` in `recorded|promoted|rejected_gate|rejected_overfit|rejected_safety` and optional `release_id`) and deterministic 4-dimensional non-dominated frontier query (`GET /v2/experiments/pareto?dataset_version=<v>`, maximizing `pass_rate` & `pass_pow_k`, minimizing `cost_micros` & `p99_latency_ms`, excluding `safety_vetos > 0` or `status` in `rejected_safety`/`rejected_gate`/`rejected_overfit`).
 
 ### `GET /metrics`
 
-Exposes online semantic evaluator additive Counters (`evohelix_online_eval_samples_total`, `evohelix_online_eval_score_sum`, `evohelix_online_eval_failures_total`).
+Exposes online semantic evaluator additive Counters (`evohelix_online_eval_samples_total`, `evohelix_online_eval_score_sum`, `evohelix_online_eval_failures_total`, `evohelix_online_eval_vetos_total`).
 
 ---
 
