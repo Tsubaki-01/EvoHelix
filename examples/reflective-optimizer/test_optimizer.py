@@ -1,4 +1,6 @@
 import json
+import os
+from unittest.mock import patch
 import sys
 import unittest
 from pathlib import Path
@@ -14,6 +16,9 @@ from .optimizer import optimize
 
 class ExampleTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, OPTIMIZER_LLM_URL="", OPTIMIZER_WAIT_RELEASE="", OPTIMIZER_POLL_INTERVAL="0")
+        env.start()
+        self.addCleanup(env.stop)
         self.calls = []
         self.replies = {}
         owner = self
@@ -23,9 +28,15 @@ class ExampleTests(unittest.TestCase):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 owner.calls.append((self.path, json.loads(body or b"null"), self.headers))
                 data = owner.replies[self.path]
+                if callable(data):
+                    data = data()
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(json.dumps(data).encode())
+
+            def do_PATCH(self):
+                owner.patch_path = self.path
+                self.do_POST()
 
             do_GET = do_PUT = do_POST
 
@@ -50,9 +61,9 @@ class ExampleTests(unittest.TestCase):
         return self.submit(dict(trigger_id="t", parent_version="p", visible_dataset_version="d",
                                 platform_endpoints=endpoints, **options))
 
-    def test_optimize(self):
+    def prepare_comparison(self):
         cand_stats = {"pass_rate": 0.8, "pass_pow_k": 0.7, "pass_at_k": 0.9, "calls": 10, "errors": 1, "cost_micros": 10, "p99": 42, "safety_vetos": 0}
-        want_metrics = {"pass_rate": 0.8, "pass_pow_k": 0.7, "pass_at_k": 0.9, "tool_error_rate": 0.1, "cost_micros": 10, "p99_latency_ms": 42, "safety_vetos": 0}
+        self.want_metrics = {"pass_rate": 0.8, "pass_pow_k": 0.7, "pass_at_k": 0.9, "tool_error_rate": 0.1, "cost_micros": 10, "p99_latency_ms": 42, "safety_vetos": 0}
         self.replies = {
             "/v2/datasets/d/summary": {"uses_judge": True, "judge_version": "j"},
             "/v2/judge/calibrations/j": {"passed": True},
@@ -60,11 +71,17 @@ class ExampleTests(unittest.TestCase):
             "/v2/configs/p": {"version": "p", "model": "m", "payload": {"system": "solve", "temperature": 0}},
             "/v2/configs/p-t": {},
             "/v2/jobs/ab-compare": {"baseline_job_id": "a", "candidate_job_id": "b"},
+            "/v2/jobs/a": {"status": "COMPLETED"},
+            "/v2/jobs/b": {"status": "COMPLETED"},
             "/v2/jobs/compare?a=a&b=b": {"candidate": cand_stats, "baseline": {"pass_rate": 0.6}},
             "/v2/experiments": {},
             "/v2/experiments/pareto?dataset_version=d": [{"config_version": "p-t"}],
             "/releases": {"release_id": "r"},
         }
+
+    def test_optimize(self):
+        self.prepare_comparison()
+        want_metrics = self.want_metrics
         result = self.trigger(job_id="job", sealed_dataset_ref="sealed")
         self.assertTrue(result["accepted"])
         self.assertEqual(result["run_id"], "t")
@@ -97,3 +114,37 @@ class ExampleTests(unittest.TestCase):
         self.replies["/v2/judge/calibrations/j"] = {"passed": False}
         self.assertEqual(self.trigger(), dict(accepted=False, run_id="t", message="Judge calibration failed"))
         self.assertEqual(len(self.calls), 2)
+
+    def test_rejections(self):
+        for veto, rate, sig, status in [(1, .9, {}, "rejected_safety"), (0, .6, {}, "rejected_gate"),
+                                        (0, .8, {"significant": False}, "rejected_gate")]:
+            self.prepare_comparison()
+            self.calls.clear()
+            comparison = self.replies["/v2/jobs/compare?a=a&b=b"]
+            comparison["candidate"].update(safety_vetos=veto, pass_rate=rate)
+            if sig:
+                comparison["significance"] = sig
+            self.assertFalse(self.trigger()["accepted"])
+            self.assertEqual(self.calls[-1][0], "/v2/experiments")
+            self.assertEqual(self.calls[-1][1]["status"], status)
+
+    def test_reflect_and_wait(self):
+        self.prepare_comparison()
+        os.environ.update(OPTIMIZER_LLM_URL=self.url + "/v1", OPTIMIZER_WAIT_RELEASE="true",
+                          OPTIMIZER_LLM_API_KEY="key", OPTIMIZER_LLM_MODEL="reflect")
+        proposal = dict(system="new", hypothesis="h", mutation_summary="change")
+        self.replies["/v1/chat/completions"] = {"choices": [{"message": {
+            "content": "```json\n" + json.dumps(proposal) + "\n```"}}]}
+        self.replies["/v2/jobs/a"] = iter([dict(status="RUNNING"), dict(status="COMPLETED")]).__next__
+        self.replies["/releases/r"] = {"status": "PROMOTED"}
+        self.replies["/v2/experiments/exp-t"] = {}
+        self.assertTrue(self.trigger()["accepted"])
+        self.assertEqual([c[0] for c in self.calls].count("/v2/jobs/a"), 2)
+        calls = {path: (body, headers) for path, body, headers in self.calls}
+        body, headers = calls["/v1/chat/completions"]
+        self.assertEqual((body["model"], headers["X-EvoHelix-Lane"], headers["Authorization"]),
+                         ("reflect", "eval", "Bearer key"))
+        self.assertEqual(calls["/v2/configs/p-t"][0]["payload"]["system"], "new")
+        self.assertEqual(calls["/v2/experiments"][0]["hypothesis"], "h")
+        self.assertEqual(self.patch_path, "/v2/experiments/exp-t")
+        self.assertEqual(self.calls[-1][1], dict(status="promoted", release_id="r"))

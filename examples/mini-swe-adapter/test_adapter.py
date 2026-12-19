@@ -1,10 +1,11 @@
+import base64
 import json
 import sys
 import unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
@@ -23,7 +24,9 @@ class ExampleTests(unittest.TestCase):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 owner.calls.append((self.path, json.loads(body or b"null"), self.headers))
                 data = owner.replies[self.path]
-                self.send_response(200)
+                if isinstance(data, list):
+                    data = data.pop(0)
+                self.send_response(404 if self.path == "/tools/missing" else 200)
                 self.end_headers()
                 self.wfile.write(json.dumps(data).encode())
 
@@ -37,7 +40,7 @@ class ExampleTests(unittest.TestCase):
         self.addCleanup(fake.server_close)
         self.addCleanup(fake.shutdown)
         self.url = "http://%s:%s" % fake.server_address
-        server = EvoHelixAgentServer(invoke, port=0).start_background()
+        server = EvoHelixAgentServer(invoke, port=0, online_llm_base_url=self.url, online_tool_proxy_url=self.url).start_background()
         self.addCleanup(server.close)
         self.endpoint = "http://%s:%s/v1/invoke" % server.server_address
 
@@ -75,3 +78,31 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(self.submit(req)["output"], "done")
         self.assertEqual(len(self.calls), 7)
         self.assertEqual(self.calls[-1][1]["messages"][0], {"role": "user", "content": "fix"})
+
+    def test_react(self):
+        calls = [dict(id=name, type="function", function=dict(name=name, arguments=json.dumps(args)))
+                 for name, args in [("missing", {}), ("read", {}), ("run_shell", {"command": "pwd"})]]
+        first = dict(choices=[dict(message=dict(role="assistant", tool_calls=calls))])
+        done = dict(choices=[dict(message=dict(role="assistant", content="done"))])
+        self.replies = {"/v1/chat/completions": [first, done, first], "/tools/missing": {"error": "missing"},
+                        "/tools/read": {"text": "abc"}, "/exec": {"stdout": "/work"}}
+        req = dict(execution_id="e", input="fix", endpoints=dict(llm_base_url=self.url,
+                   tool_proxy_url=self.url, sandbox_exec_url=self.url + "/exec"))
+        result = self.submit(req)
+        self.assertEqual((result["output"], result["tool_errors"]), ("done", 1))
+        self.assertEqual(self.calls[0][1]["tools"][0]["function"]["name"], "run_shell")
+        observations = self.calls[-1][1]["messages"][-3:]
+        self.assertEqual([m["tool_call_id"] for m in observations], ["missing", "read", "run_shell"])
+        for value, obs in zip(["missing", "abc", "/work"], observations):
+            self.assertIn(value, obs["content"])
+        result = self.submit(dict(req, budget={"max_turns": 1}))
+        self.assertEqual((result["status"], result["loop_detected"]), ("error", True))
+
+    def test_online(self):
+        self.replies = {"/tools/read": {}, "/v1/chat/completions": {
+            "choices": [{"message": {"role": "assistant", "content": "done"}}]}}
+        payload = base64.b64encode(b'{"replay_tools":[{"name":"read"}]}').decode()
+        with urlopen(Request(self.endpoint.replace("/invoke", "/agent"),
+                             b'{"session_id":"s","input":"hi"}', {"X-Config-Payload": payload})) as response:
+            self.assertEqual(response.headers["X-Tool-Calls"], "1")
+            self.assertEqual(json.loads(base64.b64decode(response.headers["X-Tool-Records"]))[0]["name"], "read")

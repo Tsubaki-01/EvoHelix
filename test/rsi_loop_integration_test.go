@@ -434,11 +434,14 @@ func rsiBenchmark(t *testing.T, bucket *objects, optimizer, judge string) protoc
 		}
 		io.WriteString(w, `{"baseline_job_id":"base","candidate_job_id":"trial"}`)
 	})
+	mux.HandleFunc("GET /v2/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]string{"job_id": r.PathValue("id"), "status": "COMPLETED"})
+	})
 	mux.HandleFunc("GET /v2/jobs/compare", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("a") != "base" || r.URL.Query().Get("b") != "trial" {
 			t.Error(r.URL)
 		}
-		io.WriteString(w, `{"candidate":{"pass_rate":0.3,"pass_pow_k":0.3,"pass_at_k":0.3,"cost_micros":40,"p99":10}}`)
+		io.WriteString(w, `{"baseline":{"pass_rate":0.1},"candidate":{"pass_rate":0.3,"pass_pow_k":0.3,"pass_at_k":0.3,"cost_micros":40,"p99":10}}`)
 	})
 	mux.HandleFunc("POST /releases", func(w http.ResponseWriter, r *http.Request) {
 		var rel map[string]string
@@ -478,11 +481,11 @@ func rsiBenchmark(t *testing.T, bucket *objects, optimizer, judge string) protoc
 	version := candidate
 	config := cfg
 	mu.Unlock()
-	want := []string{"PUT /v2/datasets/visible", "GET /v2/datasets/visible/summary", "GET /v2/judge/calibrations/judge-v1", "GET /v2/configs/v0", "PUT /v2/configs/" + version, "POST /v2/jobs/ab-compare", "GET /v2/jobs/compare", "POST /v2/experiments", "GET /v2/experiments/pareto", "POST /releases"}
+	want := []string{"PUT /v2/datasets/visible", "GET /v2/datasets/visible/summary", "GET /v2/judge/calibrations/judge-v1", "GET /v2/configs/v0", "PUT /v2/configs/" + version, "POST /v2/jobs/ab-compare", "GET /v2/jobs/base", "GET /v2/jobs/trial", "GET /v2/jobs/compare", "POST /v2/experiments", "GET /v2/experiments/pareto", "POST /releases"}
 	if !slices.Equal(got, want) || version != "v0-"+first.TriggerID || resp.RunID != first.TriggerID || resp.Message != "Submitted release release-rsi, Pareto entries: 1" {
 		t.Fatal(got, resp)
 	}
-	t.Log("Python optimize: dataset_summary → get_calibration → get_config → put_config → ab_compare → compare_jobs → record_experiment → pareto_frontier → create_release: release-rsi")
+	t.Log("Python optimize: dataset_summary → get_calibration → get_config → put_config → ab_compare → wait_job → compare_jobs → record_experiment → pareto_frontier → create_release: release-rsi")
 	mine.TriggerOptimizer = false
 	mine.DatasetVersion = "next"
 	rsiRequest(t, "POST", url+"/v2/benchmark/mine", mine, &second, 200)
