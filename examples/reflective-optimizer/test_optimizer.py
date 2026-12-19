@@ -138,10 +138,24 @@ class ExampleTests(unittest.TestCase):
         self.replies["/v2/jobs/a"] = iter([dict(status="RUNNING"), dict(status="COMPLETED")]).__next__
         self.replies["/releases/r"] = {"status": "PROMOTED"}
         self.replies["/v2/experiments/exp-t"] = {}
-        self.assertTrue(self.trigger()["accepted"])
+        criteria = {"visible_criteria": ["failed criterion"]}
+        result = self.trigger(job_id="job", baseline_version="stable", cluster_summary=criteria)
+        self.assertTrue(result["accepted"])
+        self.assertEqual((result["release_id"], result["release_status"], result["candidate_version"],
+                          result["experiment_id"]), ("r", "PROMOTED", "p-t", "exp-t"))
+        self.assertEqual(result["comparison"], self.replies["/v2/jobs/compare?a=a&b=b"])
         self.assertEqual([c[0] for c in self.calls].count("/v2/jobs/a"), 2)
         calls = {path: (body, headers) for path, body, headers in self.calls}
         body, headers = calls["/v1/chat/completions"]
+        reflection = json.loads(body["messages"][1]["content"])
+        self.assertIn("/v2/configs/p", calls)
+        self.assertEqual(reflection["parent_prompt"], "solve")
+        self.assertEqual(reflection["evidence"], {"diagnostics": {"issue": "missing tests"}, "cluster_summary": criteria})
+        self.assertEqual(calls["/v2/jobs/ab-compare"][0]["baseline_config"], "stable")
+        self.assertEqual(calls["/releases"][0]["parent_version"], "stable")
+        self.assertEqual(calls["/v2/experiments"][0]["parent_version"], "p")
+        self.assertEqual((headers["X-EvoHelix-Execution-ID"], body["temperature"], body["max_tokens"]),
+                         ("opt-t", 0, 1500))
         self.assertEqual((body["model"], headers["X-EvoHelix-Lane"], headers["Authorization"]),
                          ("reflect", "eval", "Bearer key"))
         self.assertEqual(calls["/v2/configs/p-t"][0]["payload"]["system"], "new")
