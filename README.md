@@ -84,7 +84,8 @@ docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f dep
 
 # External real Agent & real LLM providers (starts zero mock containers; edit deploy/.env & deploy/config/*.json first)
 cp deploy/.env.example deploy/.env
-docker compose --env-file deploy/.env -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
+docker compose --env-file deploy/.env -p evohelix \
+  -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/agent.example.yml up -d --build
 ```
 
 > **Windows users:** Hyper-V / WinNAT often reserves ports in `8080–8090`. Add `-f deploy/compose.windows.yml` to map services onto `28080–28090` (gateway on `:28080`, inference-proxy on `:28089`) while keeping internal container ports unchanged:

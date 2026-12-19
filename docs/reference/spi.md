@@ -211,13 +211,14 @@ External optimizers and `benchmark-service` **cannot** access L3 sealed holdout 
 
 To integrate external Python agents and optimizers without duplicating SPI plumbing, use the zero-dependency Python 3.10+ stdlib SDK under [`sdk/python/`](../../sdk/python/pyproject.toml):
 
-- **`EvoHelixAgentServer` & `ExecutionContext` (`evohelix_sdk.agent`)**: Hosts `POST /v1/invoke` and `GET /healthz` with graceful `SIGTERM` handling, exposes `llm_client_kwargs()` / `chat_completions()` (mapping `429 budget_exceeded` automatically to `status: "budget_exceeded"`), and provides `ToolClient` with automatic 0-based canonical JSON `X-Occurrence` tracking and step/source collection.
+- **`EvoHelixAgentServer` & `ExecutionContext` (`evohelix_sdk.agent`)**: Hosts `POST /v1/invoke` (offline `TargetAgent` SPI), optional `POST /v1/agent` (online `gateway` upstream via `ExecutionContext.from_online()` decoding base64 `X-Config-Payload` and returning `X-Tool-Calls`/`X-Tool-Errors`/`X-Tool-Records` headers via `gateway_headers()`), and `GET /healthz` with graceful `SIGTERM` handling; exposes `llm_client_kwargs()` / `chat_completions(..., response_format=...)` (mapping `429 budget_exceeded` automatically to `status: "budget_exceeded"`) and `ToolClient` with automatic 0-based canonical JSON `X-Occurrence` tracking and step/source collection.
 - **`EvoHelixSandboxEnv` (`evohelix_sdk.sandbox`)**: Drop-in `execute(cmd, timeout=...)` adapter forwarding `X-EvoHelix-Sandbox-Token` and `X-Execution-ID` to `endpoints.sandbox_exec_url`.
-- **`EvoHelixOptimizerServer` & `PlatformClient` (`evohelix_sdk.optimizer`)**: Hosts `POST /v1/optimize` and wraps scheduler, benchmark (diagnostics, calibration, mining, experiments, Pareto), and release APIs.
+- **`EvoHelixOptimizerServer` & `PlatformClient` (`evohelix_sdk.optimizer`)**: Hosts `POST /v1/optimize` and wraps scheduler, benchmark (diagnostics, calibration, mining, experiments, `update_experiment_status`, Pareto), release (`get_route`, `create_release`, `promote_release`), and async polling helpers (`wait_job`, `wait_release`).
 
 Runnable standalone reference implementations live outside the Go core binaries under:
-- [`examples/mini-swe-adapter/adapter.py`](../../examples/mini-swe-adapter/adapter.py) — Bridging a tool/coding agent with interactive sandbox execution onto `TargetAgent` SPI.
-- [`examples/reflective-optimizer/optimizer.py`](../../examples/reflective-optimizer/optimizer.py) — Consuming calibration/diagnostics/cluster summaries, running `ab-compare`, recording causal experiment lineage, and submitting two-stage sealed releases.
+- [`examples/mini-swe-adapter/adapter.py`](../../examples/mini-swe-adapter/adapter.py) — Multi-turn OpenAI tool-calling ReAct agent bridging `replay-proxy` tools and interactive `run_shell` sandbox execution onto both `POST /v1/invoke` and online `POST /v1/agent`.
+- [`examples/reflective-optimizer/optimizer.py`](../../examples/reflective-optimizer/optimizer.py) — LLM-reflective optimizer (`OPTIMIZER_LLM_URL`, JSON mode) that checks Judge calibration, runs and awaits async `ab-compare` jobs, rejects safety-veto or non-improving candidates locally, submits two-stage sealed releases, and optionally syncs terminal experiment status via `PATCH /v2/experiments/{id}`.
+- [`deploy/agent.example.yml`](../../deploy/agent.example.yml) & [`examples/Dockerfile`](../../examples/Dockerfile) — Mock-free Compose overlay launching `agent` (`:8082`) and `optimizer` (`:8091`) wired to `deploy/.env` and `deploy/config/`.
 
 ## 5. Reference Test Doubles (`cmd/testbed`)
 

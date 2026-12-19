@@ -172,7 +172,8 @@ Core Go services contain **zero hardcoded mock models, tool policies, or bootstr
 | `deploy/config/tools.local.json` / `tools.example.json` | Replay proxy tool policies (`TOOL_POLICIES_FILE`) |
 | `deploy/config/bootstrap-agent.local.json` / `bootstrap-agent.example.json` | Optional fresh-cluster etcd `stable` seed config (`BOOTSTRAP_CONFIG_FILE`) |
 | `deploy/config/online-rubric.example.json` | Online semantic evaluation Rubric template (`ONLINE_EVAL_RUBRIC_FILE`) |
-| `deploy/.env.example` | Switchable env template for real Agent, LLM, tool, and online-eval endpoints |
+| `deploy/.env.example` | Switchable env template for real Agent, LLM, tool, optimizer, and online-eval endpoints |
+| `deploy/agent.example.yml` | Mock-free Compose overlay running the real multi-turn Python `agent` (`:8082`) and `optimizer` (`:8091`) |
 
 To connect real OpenAI-compatible providers (OpenAI, DeepSeek, OpenRouter, vLLM, SGLang), copy `deploy/.env.example` to `deploy/.env`, edit a model JSON file (zero plaintext secrets via `api_key_env`), and launch Compose **without** `--profile testbed` (starting zero mock containers):
 

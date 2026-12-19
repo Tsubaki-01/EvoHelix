@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Dual-Mode Python SDK, Multi-Turn ReAct Reference Agent, LLM Reflective Optimizer & Mock-Free Compose Overlay (`sdk/python/`, `examples/`, `deploy/agent.example.yml`, `test/rsi_loop_integration_test.go`)**:
+  - Extended `EvoHelixAgentServer` and `ExecutionContext` with `from_online()`, `gateway_headers()`, optional `POST /v1/agent` online gateway handling (decoding base64 `X-Config-Payload` and emitting `X-Tool-Calls`/`X-Tool-Errors`/`X-Tool-Records`), plus `response_format` and Bearer `api_key` support in `chat_completions()`.
+  - Added `PlatformClient.wait_job()`, `wait_release()`, `update_experiment_status()`, and `get_route()` in `sdk/python/evohelix_sdk/optimizer.py`.
+  - Upgraded `examples/mini-swe-adapter/adapter.py` into a multi-turn OpenAI tool-calling ReAct loop supporting `replay-proxy` tools, interactive sandbox `run_shell`, `max_turns` loop detection, and dual `/v1/invoke` + `/v1/agent` serving; upgraded `examples/reflective-optimizer/optimizer.py` with LLM-driven JSON prompt reflection (`OPTIMIZER_LLM_URL`), async A/B job polling, local safety-veto/regression pre-release rejection, and optional terminal experiment status sync.
+  - Added `examples/Dockerfile` and `deploy/agent.example.yml` plus tool schemas in `deploy/config/bootstrap-agent.example.json` for launching a mock-free real-Agent + Optimizer stack over Docker Compose.
+
 - **Externalized Configuration Directory & Decoupled Testbed Profile (`internal/model`, `internal/proxy`, `cmd/{scheduler,gateway,benchmark-service}`, `deploy/config/`, `deploy/`, `bench/`)**:
   - Added independent JSON configuration templates under `deploy/config/` (`models.{local,example}.json`, `tools.{local,example}.json`, `bootstrap-agent.{local,example}.json`, `online-rubric.example.json`) plus `deploy/.env.example` and Kubernetes `ConfigMap/evohelix-config` (`deploy/k8s/base/config.yaml`), removing `deploy/model-quotas.env`.
   - Extended `model.Spec` with `upstream_model` (rewriting provider `/v1/chat/completions` and `/v1/embeddings` model names while keeping Kafka-safe `id`), `api_key_env` (secret lookup from env vars with non-`mock` fail-fast validation), and human-readable JSON `Duration` parsing, and added `MODELS_CONFIG_FILE` (with inline `MODELS_CONFIG` override precedence) plus `BOOTSTRAP_CONFIG_FILE` on `scheduler` and `DEFAULT_MODEL` on `gateway`.
