@@ -41,6 +41,7 @@ var allowed = map[string][]string{
 }
 
 var commandDeny = map[string][]string{
+	"cmd/console":            {"protocol", "storage", "bus", "model", "configcenter", "collector", "gateway", "inference", "proxy", "sandbox", "workflow", "release", "benchmark", "eval", "runner"},
 	"cmd/gateway":            {"inference", "model", "eval", "release", "workflow", "sandbox", "proxy", "runner"},
 	"cmd/inference-proxy":    {"eval", "release", "workflow", "sandbox", "proxy", "gateway", "collector", "configcenter", "runner"},
 	"cmd/release-controller": {"model", "proxy", "sandbox", "eval", "workflow", "benchmark", "gateway", "collector", "inference", "runner"},
@@ -54,7 +55,7 @@ var commandDeny = map[string][]string{
 }
 
 func noPGOrEtcd(from string) bool {
-	return from == "internal/benchmark" || from == "cmd/benchmark-service" || from == "cmd/inference-proxy" || from == "cmd/trace-ingester"
+	return from == "internal/benchmark" || from == "cmd/console" || from == "cmd/benchmark-service" || from == "cmd/inference-proxy" || from == "cmd/trace-ingester"
 }
 
 func canImport(from, path string) bool {
