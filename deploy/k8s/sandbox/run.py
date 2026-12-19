@@ -31,17 +31,23 @@ def _positive_env(name, default):
     raise ValueError(f"{name} must be a positive integer")
 
 
-def _apply_child_limits():
+def _apply_child_limits(include_as=True):
     """Guard against fork bombs and runaway memory growth inside the sandbox."""
     import resource
 
     n = _positive_env("SANDBOX_RLIMIT_NPROC", 32)
-    limit_bytes = _positive_env("SANDBOX_RLIMIT_AS_MB", 128) * 1024 * 1024
-    for kind, limit in ((resource.RLIMIT_NPROC, n), (resource.RLIMIT_AS, limit_bytes)):
+    limits = [(resource.RLIMIT_NPROC, n)]
+    if include_as:
+        limits.append((resource.RLIMIT_AS, _positive_env("SANDBOX_RLIMIT_AS_MB", 128) * 1024 * 1024))
+    for kind, limit in limits:
         try:
             resource.setrlimit(kind, (limit, limit))
         except (ValueError, OSError):
             pass
+
+
+def _apply_oneshot_limits():
+    _apply_child_limits(include_as=False)
 
 
 def _write_file(root, name, content):
@@ -95,7 +101,7 @@ def _execute(root, case, separate=True):
     proc = subprocess.Popen(
         case["command"], cwd=root, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE if separate else subprocess.STDOUT,
-        preexec_fn=_apply_child_limits if os.name == "posix" else None,
+        preexec_fn=(_apply_child_limits if separate else _apply_oneshot_limits) if os.name == "posix" else None,
         start_new_session=group,
     )
     streams = {"stdout": proc.stdout, "stderr": proc.stderr} if separate else {"output": proc.stdout}

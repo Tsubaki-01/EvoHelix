@@ -130,6 +130,12 @@ class SessionTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"{name} must be a positive integer"):
                         run._apply_child_limits()
 
+    def test_oneshot_limits(self):
+        resource = Mock()
+        with patch.dict(sys.modules, resource=resource), patch.dict(os.environ, {}, clear=True):
+            run._apply_child_limits(include_as=False)
+        resource.setrlimit.assert_called_once_with(resource.RLIMIT_NPROC, (32, 32))
+
     def test_persistence(self):
         self.assertEqual(self.mode("init", files={"src/a": "a"}), {"ok": True, "files": 1})
         self.assertEqual(self.execute("open('src/a','a').write('b')")["exit_code"], 0)
