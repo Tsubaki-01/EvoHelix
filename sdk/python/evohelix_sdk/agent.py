@@ -1,3 +1,4 @@
+import base64
 import json
 import signal
 import threading
@@ -80,8 +81,9 @@ class ToolClient:
 
 
 class ExecutionContext:
-    def __init__(self, req):
-        for key in ("execution_id", "job_id", "case_id", "mode", "input", "input_ref",
+    def __init__(self, req, *, api_key="evohelix"):
+        self.api_key = api_key
+        for key in ("session_id", "execution_id", "job_id", "case_id", "mode", "input", "input_ref",
                     "config_version", "config_model"):
             setattr(self, key, req.get(key, ""))
         self.trial_idx = req.get("trial_idx", 0)
@@ -95,19 +97,72 @@ class ExecutionContext:
         url = self.endpoints.get("sandbox_exec_url")
         self.sandbox = EvoHelixSandboxEnv(url, self.inject_headers) if url else None
 
+    @classmethod
+    def from_online(cls, body: dict, headers, *, llm_base_url: str = "", api_key: str = "",
+                    tool_proxy_url: str = "") -> "ExecutionContext":
+        fields = {key.lower(): value for key, value in headers.items()}
+
+        def header(name):
+            return fields.get(name.lower(), "")
+
+        session = body.get("session_id") or header("X-Session-ID")
+        if not isinstance(session, str) or not session.strip():
+            raise ValueError("missing session_id")
+        messages = body.get("messages") or []
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            raise ValueError("invalid messages")
+        prompt = body.get("input")
+        if not prompt and messages:
+            prompt = messages[-1].get("content", "")
+            messages = messages[:-1]
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("missing input or messages")
+
+        payload = {}
+        encoded = header("X-Config-Payload")
+        if encoded:
+            payload = json.loads(base64.b64decode(encoded, validate=True))
+            if not isinstance(payload, dict):
+                raise ValueError("expected config object")
+        names = ("X-Replay-Mode", "X-Recording-Set", "X-Case-ID", "X-Source-Trace",
+                 "X-Execution-ID", "X-Session-ID")
+        req = dict(session_id=session, input=prompt, prefix_history=list(messages),
+                   config_payload=payload, config_version=header("X-Config-Version"),
+                   config_model=header("X-Config-Model") or body.get("model", ""),
+                   inject_headers={name: header(name) for name in names if header(name)},
+                   endpoints=dict(llm_base_url=llm_base_url, tool_proxy_url=tool_proxy_url))
+        return cls(req, api_key=api_key or "evohelix")
+
+    def gateway_headers(self, *, error_type: str = "", error_tool: str = "") -> dict[str, str]:
+        client = self.tool_client
+        headers = {"X-Tool-Calls": str(client.tool_calls), "X-Tool-Errors": str(client.tool_errors)}
+        if error_type:
+            headers["X-Error-Type"] = error_type
+        if error_tool:
+            headers["X-Error-Tool"] = error_tool
+        if client.steps:
+            records = [dict(name=s["tool"], status=s["status"],
+                            error_type="tool_error" if s["error"] else "") for s in client.steps]
+            headers["X-Tool-Records"] = base64.b64encode(json.dumps(records).encode()).decode()
+        return headers
+
     def llm_client_kwargs(self) -> dict:
-        return dict(base_url=self.llm_base_url, api_key="evohelix", default_headers=dict(self.inject_headers))
+        return dict(base_url=self.llm_base_url, api_key=self.api_key, default_headers=dict(self.inject_headers))
 
     def chat_completions(self, messages, *, model=None, max_tokens=None, temperature=None,
-                         tools=None, tool_choice=None, timeout=None) -> dict:
+                         tools=None, tool_choice=None, response_format=None, timeout=None) -> dict:
         if timeout is None:
             timeout = self.budget.get("timeout_seconds") or 30
         options = dict(model=model or self.config_model, messages=messages, max_tokens=max_tokens,
-                       temperature=temperature, tools=tools, tool_choice=tool_choice)
+                       temperature=temperature, tools=tools, tool_choice=tool_choice,
+                       response_format=response_format)
+        headers = dict(self.inject_headers)
+        if self.api_key and self.api_key != "evohelix":
+            headers["Authorization"] = f"Bearer {self.api_key}"
         data = {k: v for k, v in options.items() if v is not None}
         try:
             return _json(self.llm_base_url + "/chat/completions", data,
-                         headers=self.inject_headers, timeout=timeout)
+                         headers=headers, timeout=timeout)
         except HTTPError as exc:
             if exc.status == 429 and exc.code == "budget_exceeded":
                 raise BudgetExceededError(str(exc)) from exc
@@ -124,11 +179,13 @@ class ExecutionContext:
 
 
 class _Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body):
+    def reply(self, status, body, headers=None):
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -138,13 +195,30 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        if self.path != self.server.route:
+        online = self.path == "/v1/agent" and self.server.online
+        if not online and self.path != self.server.route:
             return self.send_error(404)
         try:
             size = int(self.headers.get("Content-Length", 0))
             req = json.loads(self.rfile.read(max(size, 0)))
         except ValueError:
             return self.reply(400, {"error": "invalid JSON"})
+        if online:
+            if not isinstance(req, dict):
+                return self.reply(400, {"error": "expected JSON object"})
+            try:
+                ctx = ExecutionContext.from_online(req, self.headers, **self.server.online)
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
+            try:
+                result = self.server.invoke(ctx)
+            except Exception as exc:
+                traceback.print_exc()
+                return self.reply(500, ctx.build_response(status="error", error=str(exc)),
+                                  ctx.gateway_headers(error_type="error"))
+            status = result["status"]
+            code = {"ok": 200, "budget_exceeded": 429, "timeout": 504}.get(status, 502)
+            return self.reply(code, result, ctx.gateway_headers(error_type="" if code == 200 else status))
         key = self.server.required
         if not isinstance(req, dict) or not isinstance(req.get(key), str) or not req[key].strip():
             return self.reply(400, {"error": "missing " + key})
@@ -161,6 +235,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = False
+    online = None
 
     def __init__(self, handler, host="127.0.0.1", port=8080):
         super().__init__((host, port), _Handler)
@@ -197,8 +272,17 @@ class _Server(ThreadingHTTPServer):
 class EvoHelixAgentServer(_Server):
     route, required = "/v1/invoke", "execution_id"
 
+    def __init__(self, handler, host="127.0.0.1", port=8080, *, online_llm_base_url="",
+                 online_api_key="", online_tool_proxy_url=""):
+        super().__init__(handler, host, port)
+        if online_llm_base_url:
+            self.online = dict(llm_base_url=online_llm_base_url, api_key=online_api_key,
+                               tool_proxy_url=online_tool_proxy_url)
+
     def dispatch(self, req):
-        ctx = ExecutionContext(req)
+        return self.invoke(ExecutionContext(req))
+
+    def invoke(self, ctx):
         try:
             result = self.handler(ctx)
             return ctx.build_response(result) if isinstance(result, str) else result

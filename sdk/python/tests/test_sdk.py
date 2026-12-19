@@ -1,3 +1,4 @@
+import base64
 import json
 import sys
 import unittest
@@ -10,7 +11,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evohelix_sdk import (EvoHelixAgentServer, EvoHelixOptimizerServer,
+from evohelix_sdk import (BudgetExceededError, EvoHelixAgentServer, EvoHelixOptimizerServer,
                           ExecutionContext, HTTPError, PlatformClient, SandboxError)
 
 
@@ -36,7 +37,7 @@ class SDKTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_POST = do_PUT = do_GET
+            do_POST = do_PATCH = do_PUT = do_GET
 
             def log_message(self, *args):
                 pass
@@ -57,6 +58,79 @@ class SDKTests(unittest.TestCase):
         server.start_background()
         self.addCleanup(server.close)
         return server
+
+    def test_online(self):
+        def handler(ctx):
+            ctx.tool_client.call("read", {})
+            return ctx.build_response([ctx.config_payload, ctx.config_model, ctx.input, ctx.prefix_history])
+
+        server = EvoHelixAgentServer(handler, port=0, online_llm_base_url=self.url,
+                                    online_tool_proxy_url=self.url).start_background()
+        self.addCleanup(server.close)
+        url = "http://%s:%s/v1/agent" % server.server_address
+        headers = {"X-Config-Payload": base64.b64encode(b'{"system":"s"}').decode(),
+                   "X-Config-Model": "m", "X-Replay-Mode": "record", "X-Session-ID": "sid"}
+        body = b'{"messages":[{"content":"a"},{"content":"b"}]}'
+        with urlopen(Request(url, body, headers)) as response:
+            self.assertEqual(json.load(response)["output"], [{"system": "s"}, "m", "b", [{"content": "a"}]])
+            self.assertEqual(response.headers["X-Tool-Calls"], "1")
+            self.assertEqual(response.headers["X-Tool-Errors"], "0")
+            self.assertEqual(json.loads(base64.b64decode(response.headers["X-Tool-Records"])),
+                             [dict(name="read", status=200, error_type="")])
+        self.assertEqual(self.requests[0][3]["X-Replay-Mode"], "record")
+        for data, extra in [(body, {}), (b'{}', headers), (b'[]', headers),
+                            (body, {**headers, "X-Config-Payload": "!!"}),
+                            (body, {**headers, "X-Config-Payload": "W10="})]:
+            with self.assertRaises(WireError) as caught:
+                urlopen(Request(url, data, extra))
+            self.assertEqual(caught.exception.code, 400)
+
+    def test_online_errors(self):
+        def handler(ctx):
+            ctx.tool_client.call("read", {})
+            if ctx.input == "budget":
+                raise BudgetExceededError("limit")
+            if ctx.input == "timeout":
+                raise TimeoutError("slow")
+            if ctx.input == "exception":
+                raise RuntimeError("failed")
+            return ctx.build_response(status="error")
+
+        server = EvoHelixAgentServer(handler, port=0, online_llm_base_url=self.url,
+                                    online_tool_proxy_url=self.url).start_background()
+        self.addCleanup(server.close)
+        for prompt, code, status in [("budget", 429, "budget_exceeded"), ("timeout", 504, "timeout"),
+                                     ("exception", 500, "error"), ("failure", 502, "error")]:
+            with self.assertRaises(WireError) as caught:
+                send(server, "/v1/agent", json.dumps(dict(session_id="s", input=prompt)).encode())
+            with caught.exception as response:
+                self.assertEqual((response.code, response.headers["X-Error-Type"]), (code, status))
+                self.assertEqual(response.headers["X-Tool-Calls"], "1")
+                self.assertEqual(json.load(response)["status"], status)
+
+    def test_custom_chat(self):
+        ctx = ExecutionContext(self.req, api_key="secret")
+        ctx.chat_completions([], response_format={"type": "json_object"})
+        self.assertEqual(self.requests[0][2]["response_format"], {"type": "json_object"})
+        self.assertEqual(self.requests[0][3]["Authorization"], "Bearer secret")
+        self.assertNotIn("Authorization", ctx.inject_headers)
+
+    def test_polling(self):
+        client = PlatformClient(self.url, self.url, self.url)
+        client.update_experiment_status("a/b", "promoted", "r")
+        client.get_route()
+        self.assertEqual(self.requests[0][:3], ("PATCH", "/v2/experiments/a%2Fb",
+                                                {"status": "promoted", "release_id": "r"}))
+        self.assertEqual(self.requests[1][:2], ("GET", "/route"))
+        for wait, getter, pending, end in [
+            (client.wait_job, "get_job", "RUNNING", "COMPLETED"),
+            (client.wait_release, "get_release", "SEALED_GATE_PENDING", "PROMOTED"),
+        ]:
+            with patch.object(client, getter, side_effect=[dict(status=pending), dict(status=end)]):
+                self.assertEqual(wait("id", poll_interval=0)["status"], end)
+            with patch.object(client, getter, return_value=dict(status=pending)):
+                with self.assertRaises(TimeoutError):
+                    wait("id", timeout=0)
 
     def test_servers(self):
         for cls, path, key, handler in [
