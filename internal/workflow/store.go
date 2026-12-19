@@ -46,10 +46,17 @@ type StoreMetrics struct {
 }
 
 func NewStoreMetrics() *StoreMetrics {
-	return &StoreMetrics{
+	m := &StoreMetrics{
 		fencingRejected: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_scheduler_fencing_rejected_total", Help: "Task transitions rejected by fencing."}, []string{"op"}),
 		leaseReclaimed:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "evohelix_scheduler_lease_reclaimed_total", Help: "Task leases reclaimed after expiry."}, []string{"reason"}),
 	}
+	for _, op := range []string{"advance", "renew", "wait", "resume", "finish", "retry"} {
+		m.fencingRejected.WithLabelValues(op)
+	}
+	for _, reason := range []string{"step_timeout", "dead_worker", "wait_timeout"} {
+		m.leaseReclaimed.WithLabelValues(reason)
+	}
+	return m
 }
 
 func (m *StoreMetrics) RegisterMetrics(reg prometheus.Registerer) {

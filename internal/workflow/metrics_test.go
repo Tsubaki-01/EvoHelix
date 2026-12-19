@@ -273,8 +273,13 @@ func TestLeaseReclaimMetrics(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, f := range families {
-					if f.GetName() == "evohelix_scheduler_lease_reclaimed_total" {
-						t.Fatalf("unexpected reclaim: %v", f)
+					if f.GetName() != "evohelix_scheduler_lease_reclaimed_total" {
+						continue
+					}
+					for _, metric := range f.GetMetric() {
+						if metric.GetCounter().GetValue() != 0 {
+							t.Fatalf("unexpected reclaim: %v", f)
+						}
 					}
 				}
 			}
