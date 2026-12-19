@@ -1,0 +1,22 @@
+{
+  "name": "evohelix-console",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "@tanstack/react-query": "^5.62.0",
+    "lucide-react": "0.468.0",
+    "diff": "^7.0.0",
+    "@fontsource-variable/inter": "^5.2.0",
+    "@fontsource-variable/jetbrains-mono": "^5.2.0"
+  },
+  "devDependencies": {
+    "vite": "^7.3.0"
+  }
+}
