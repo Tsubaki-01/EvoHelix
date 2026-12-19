@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Live Control Plane Web Console & Control-Plane Read/Rollback APIs (`cmd/console`, `web/`, `internal/{configcenter,eval,release,benchmark}`, `deploy/console.Dockerfile`, `deploy/apps.yml`, `deploy/compose.windows.yml`, `deploy/k8s/base/services.yaml`, `.github/workflows/ci.yml`)**:
+  - Added stateless Go console gateway `cmd/console` (`:8095`, Windows `:28095`, AST-enforced zero business/PG/etcd imports in `internal/arch_test.go`) providing strict per-service allowlisted proxying (blocking `/gateway-seconds` and `/v2/sealed-datasets/*`), flush-enabled SSE streaming for `/v1/agent`, optional constant-time Bearer token auth (`CONSOLE_API_TOKEN`), read-only mode (`CONSOLE_READ_ONLY`), concurrent `/api/console/status` health probing, and SPA static serving (`deploy/console.Dockerfile` multi-stage `distroless`).
+  - Added minimal control-plane read/list/rollback endpoints across existing services with zero new tables: `GET /v2/datasets`, `GET /v2/configs`, `GET /v2/jobs`, `GET /v2/jobs/{id}/artifacts` (`403` on sealed jobs) on `scheduler`; `GET /releases` listing (stripping sealed IDs) and `POST /releases/{id}/rollback` (optimistic `expected_stage` locking + immediate etcd sync) on `release-controller`; `GET /v2/judge/calibrations` and PII-masked ClickHouse `GET /v2/traces` on `benchmark-service`.
+  - Built standalone live bilingual (`ZH / EN`, light/dark) React 18 + TanStack Query Control Plane Console under `web/` (preserving static `demo/` untouched) with 6 operational workspaces: Live Overview & Topology, Online SSE Playground & ClickHouse Trace Explorer, Eval Jobs / Config Diff / Visible Datasets & Statistical A/B Lab, RSI Evolution Center (HITL Triage + AI Rubric Drafting, Experiment Ledger & interactive 4D Pareto scatter plot, Judge Calibration), Releases & Canary Rollout Control (2-stage visible/sealed gate visualization, live cohort telemetry, manual promote & emergency rollback), and Live Prometheus Subsystem Telemetry; added `web-build` CI job and verified live end-to-end against Docker Compose (`7/7` services healthy, SSE + ClickHouse traces, eval job + artifact + diagnostics, and allowlist enforcement).
+
 - **Real-LLM RSI Benchmark Datasets, Live DeepSeek Empirical Verification & Refreshed `M0–M8` Suite (`datasets/`, `deploy/config/models.deepseek.json`, `deploy/retail-ops.yml`, `bench/rsi_retail_ops.py`, `docs/benchmarks/rsi-real-llm.md`, `bench/results/REPORT.md`, `demo/`)**:
   - Added multi-rule `datasets/retail-ops/` (24 visible, 16 disjoint L3 sealed, 16 judge calibration samples, `orders_server.py` reporting live read/write counts and seal status, `tool_policies.json`, `bootstrap_baseline.json`) and `datasets/python-fix/` (20 visible, 12 sealed) datasets with Python and Go validation suites.
   - Added single-provider `deploy/config/models.deepseek.json`, Compose overlay `deploy/retail-ops.yml`, and stdlib runner `bench/rsi_retail_ops.py`, plus `baseline_version` separation in `examples/reflective-optimizer/optimizer.py`; archived and documented three live `deepseek-chat` empirical runs in [`docs/benchmarks/rsi-real-llm.md`](./docs/benchmarks/rsi-real-llm.md) (`16/16` Judge calibration $\kappa=1.000$, `REJECTED_SAFETY`, L3 `REJECTED_OVERFIT` `64.58 pp` gap, L3 latent safety veto catch on a `100%`-visible candidate, `+41.67 pp` / `p=0.000977` reflective improvement, and `0` live tool side effects).
@@ -96,6 +101,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **ClickHouse JOIN subquery alias in badcase mining (`internal/benchmark/mine.go`)**: Added explicit `AS matched` alias on the `INNER JOIN` subquery in `ScanBadcases` for ClickHouse 24+ analyzer compatibility.
+
 - **Live-LLM Judge JSON Mode, Cost-First Release Gating, Workflow Metrics & Sandbox OOM Scoping (`internal/protocol/rubric.go`, `internal/release/gate.go`, `internal/workflow/store.go`, `deploy/k8s/sandbox/run.py`, `bench/scenarios/`)**:
   - Added explicit `"JSON"` wording to `rubricJudgeInstruction` to satisfy strict OpenAI-compatible JSON mode providers such as DeepSeek.
   - Updated `EvaluateGateWithTrials` so authoritative `cost_micros` supersedes unweighted `avg_agent_tokens` when `base.CostMicros > 0` and `primary != "avg_agent_tokens"`, preventing cheaper prompts with asymmetric input/output pricing from being rejected on raw token count.
@@ -129,6 +136,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.1.0] - 2026-11-28
 
 ### Added
+
+- **Live Control Plane Web Console & Control-Plane Read/Rollback APIs (`cmd/console`, `web/`, `internal/{configcenter,eval,release,benchmark}`, `deploy/console.Dockerfile`, `deploy/apps.yml`, `deploy/compose.windows.yml`, `deploy/k8s/base/services.yaml`, `.github/workflows/ci.yml`)**:
+  - Added stateless Go console gateway `cmd/console` (`:8095`, Windows `:28095`, AST-enforced zero business/PG/etcd imports in `internal/arch_test.go`) providing strict per-service allowlisted proxying (blocking `/gateway-seconds` and `/v2/sealed-datasets/*`), flush-enabled SSE streaming for `/v1/agent`, optional constant-time Bearer token auth (`CONSOLE_API_TOKEN`), read-only mode (`CONSOLE_READ_ONLY`), concurrent `/api/console/status` health probing, and SPA static serving (`deploy/console.Dockerfile` multi-stage `distroless`).
+  - Added minimal control-plane read/list/rollback endpoints across existing services with zero new tables: `GET /v2/datasets`, `GET /v2/configs`, `GET /v2/jobs`, `GET /v2/jobs/{id}/artifacts` (`403` on sealed jobs) on `scheduler`; `GET /releases` listing (stripping sealed IDs) and `POST /releases/{id}/rollback` (optimistic `expected_stage` locking + immediate etcd sync) on `release-controller`; `GET /v2/judge/calibrations` and PII-masked ClickHouse `GET /v2/traces` on `benchmark-service`.
+  - Built standalone live bilingual (`ZH / EN`, light/dark) React 18 + TanStack Query Control Plane Console under `web/` (preserving static `demo/` untouched) with 6 operational workspaces: Live Overview & Topology, Online SSE Playground & ClickHouse Trace Explorer, Eval Jobs / Config Diff / Visible Datasets & Statistical A/B Lab, RSI Evolution Center (HITL Triage + AI Rubric Drafting, Experiment Ledger & interactive 4D Pareto scatter plot, Judge Calibration), Releases & Canary Rollout Control (2-stage visible/sealed gate visualization, live cohort telemetry, manual promote & emergency rollback), and Live Prometheus Subsystem Telemetry; added `web-build` CI job and verified live end-to-end against Docker Compose (`7/7` services healthy, SSE + ClickHouse traces, eval job + artifact + diagnostics, and allowlist enforcement).
 
 - **Real-LLM RSI Benchmark Datasets, Live DeepSeek Empirical Verification & Refreshed `M0–M8` Suite (`datasets/`, `deploy/config/models.deepseek.json`, `deploy/retail-ops.yml`, `bench/rsi_retail_ops.py`, `docs/benchmarks/rsi-real-llm.md`, `bench/results/REPORT.md`, `demo/`)**:
   - Added multi-rule `datasets/retail-ops/` (24 visible, 16 disjoint L3 sealed, 16 judge calibration samples, `orders_server.py` reporting live read/write counts and seal status, `tool_policies.json`, `bootstrap_baseline.json`) and `datasets/python-fix/` (20 visible, 12 sealed) datasets with Python and Go validation suites.
@@ -167,6 +179,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Full-scale `M0–M8` automated benchmark & chaos verification suite (`bench/run.py` + stdlib `bench/loadgen`) with audited results in `bench/results/REPORT.md`.
 
 ### Fixed
+
+- **ClickHouse JOIN subquery alias in badcase mining (`internal/benchmark/mine.go`)**: Added explicit `AS matched` alias on the `INNER JOIN` subquery in `ScanBadcases` for ClickHouse 24+ analyzer compatibility.
 
 - **Live-LLM Judge JSON Mode, Cost-First Release Gating, Workflow Metrics & Sandbox OOM Scoping (`internal/protocol/rubric.go`, `internal/release/gate.go`, `internal/workflow/store.go`, `deploy/k8s/sandbox/run.py`, `bench/scenarios/`)**:
   - Added explicit `"JSON"` wording to `rubricJudgeInstruction` to satisfy strict OpenAI-compatible JSON mode providers such as DeepSeek.

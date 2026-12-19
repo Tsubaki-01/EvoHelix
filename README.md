@@ -113,6 +113,7 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 
 ### 3. Open Dashboards & Run Tests
 
+- **Live Control Plane Web Console (`cmd/console` + `web/`):** `http://localhost:8095` *(or `http://localhost:28095` with `deploy/compose.windows.yml`)*
 - **Grafana (`EvoHelix` 15-panel dashboard):** `http://localhost:3000` (`admin` / `admin`)
 - **Prometheus (1s scrape across 8 core targets):** `http://localhost:9090`
 - **MinIO Console:** `http://localhost:9001` (`evohelix` / `evohelix-local`)
@@ -145,11 +146,12 @@ Every metric below is audited from full-scale runs of `python bench/run.py --sui
 | | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 10 ADRs covering ring collector, replay proxy, fencing, inference bus, sandbox pool, canary, hardening, Double-SPI isolation, statistical/meta-eval/interactive-sandbox extensions, and online closed-loop/runtime reliability |
 | **Reference** | [Double-SPI Integration Reference](./docs/reference/spi.md) | Authoritative `TargetAgent` (`/v1/invoke`), interactive sandbox SPI, `RSIOptimizer` (`/v1/optimize`) schemas, Python SDK (`sdk/python/`), and examples (`examples/`) |
 | | [HTTP API Reference](./docs/reference/api.md) | Exact endpoints, headers, schemas, and status codes for every EvoHelix service |
-| | [CLI & Binaries Reference](./docs/reference/cli.md) | All 10 Go binaries under `cmd/`, Docker build targets, `bench/run.py`, and `bench/loadgen` flags |
+| | [CLI & Binaries Reference](./docs/reference/cli.md) | All 11 Go binaries under `cmd/` (including `console`), Docker build targets, `bench/run.py`, and `bench/loadgen` flags |
 | | [Metrics & Observability](./docs/reference/metrics.md) | Prometheus metrics catalog across all 9 scrape jobs, online semantic counters, and Grafana panels |
 | **Benchmarks** | [Benchmark & Chaos Verification](./docs/benchmarks/overview.md) | Methodology (`M0–M8`), 6-dimension KPIs, resolved bottlenecks, CI storage integration, and reproduction guide |
 | | [Real-LLM RSI Empirical Benchmark](./docs/benchmarks/rsi-real-llm.md) | Live `deepseek-chat` multi-round RSI on `datasets/retail-ops/` (calibration, safety vetos, L3 overfit catch, zero live writes) |
-| **Interactive Demo** | [Static Architecture & Benchmark Showcase](./demo/README.md) | Zero-backend bilingual (`ZH / EN`) interactive topology, `M0–M8` audit explorer, and trace waterfall |
+| **Web Console & Demo** | [Live Control Plane Console (`web/` + `cmd/console`)](./web/package.json) | Live bilingual (`ZH / EN`) AgentOps console (`:8095`): cluster topology, SSE playground & ClickHouse traces, Eval/A-B lab, RSI triage/Pareto/calibration, canary promote & rollback, and live Prometheus telemetry |
+| | [Static Architecture & Benchmark Showcase](./demo/README.md) | Zero-backend bilingual (`ZH / EN`) static topology, `M0–M8` audit explorer, and trace waterfall |
 
 ## Contributing & Community
 

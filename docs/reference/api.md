@@ -16,6 +16,7 @@ This reference documents every HTTP endpoint exposed by EvoHelix services, verif
 | `model-consumer` | `8087` | `8087` | `28087` |
 | `release-controller` | `8088` | `8088` | `28088` |
 | `inference-proxy` | `8089` | `8089` | `28089` |
+| `console` | `8095` | `8095` | `28095` |
 | `mock-optimizer` (`testbed` standalone) | `8091` | `8091` *(standalone CLI)* | `8091` *(standalone CLI)* |
 | `mock-llm` (`testbed`) | `8080` | `18080` | `18080` |
 
@@ -200,14 +201,15 @@ Creates an immutable visible evaluation dataset at `datasets/visible/{version}.j
 
 - **Status Codes:** `200 OK`, `400 Bad Request`, `409 Conflict`, `413 Request Entity Too Large`.
 
-### `GET /v2/datasets/{version}` & `GET /v2/datasets/{version}/summary`
+### `GET /v2/datasets`, `GET /v2/datasets/{version}` & `GET /v2/datasets/{version}/summary`
 
+- `GET /v2/datasets` lists visible dataset versions from MinIO `datasets/visible/` (`[{"version":"..."}]`; never scans `datasets/sealed/`).
 - `GET /v2/datasets/{version}` returns the visible `protocol.Dataset` JSON (never serves `datasets/sealed/*`).
 - `GET /v2/datasets/{version}/summary` returns lightweight `protocol.DatasetSummary` (`version`, `case_count`, `case_ids`, `uses_tools`, `uses_judge`, `judge_version`, `judge_models`) consumed by `release-controller`.
 
-### `PUT /v2/configs/{version}` & `GET /v2/configs/{version}`
+### `GET /v2/configs`, `PUT /v2/configs/{version}` & `GET /v2/configs/{version}`
 
-Creates or fetches an immutable agent-agnostic `protocol.ConfigEnvelope` at `/evohelix/config/versions/{version}` in etcd.
+Lists (`GET /v2/configs` returning `version`, `model`, `create_revision`, `mod_revision` sorted newest first), creates, or fetches immutable agent-agnostic `protocol.ConfigEnvelope` objects at `/evohelix/config/versions/{version}` in etcd.
 
 ### `POST /v2/jobs` *(also `POST /jobs`)*
 
@@ -230,11 +232,13 @@ Submits a visible evaluation job (`is_sealed=false`, `status: "PENDING"`) with o
 - **Response (`200 OK`):** `{"job_id": "<uuid>"}`
 - **Status Codes:** `200 OK`, `400 Bad Request`, `404 Not Found`.
 
-### `GET /v2/jobs/{id}` *(also `GET /jobs/{id}`)*
+### `GET /v2/jobs`, `GET /v2/jobs/{id}` & `GET /v2/jobs/{id}/artifacts` *(also `/jobs*`)*
 
-Returns the visible `eval_jobs` record with `summary` (`pass_rate`, `pass_at_k`, `pass_pow_k`, `total_cost_micros`, `safety_vetos`, `aborted_tasks`), `progress`, and per-`(case_id, trial_idx)` `results` (including `rubric_results`, `write_checks`, `cost_micros`, `artifacts_ref`, `safety_veto`).
+- `GET /v2/jobs?limit=50&status=&dataset_version=&config_version=` lists recent visible (`is_sealed=false`) jobs ordered by `created_at DESC` with aggregated task `progress` counts (`total`, `pending`, `running`, `waiting_llm`, `succeeded`, `failed`, `aborted`).
+- `GET /v2/jobs/{id}` returns the visible `eval_jobs` record with `summary` (`pass_rate`, `pass_at_k`, `pass_pow_k`, `total_cost_micros`, `safety_vetos`, `aborted_tasks`), `progress`, and per-`(case_id, trial_idx)` `results` (including `rubric_results`, `write_checks`, `cost_micros`, `artifacts_ref`, `safety_veto`).
+- `GET /v2/jobs/{id}/artifacts?case_id=<id>&trial_idx=0` returns the stored execution artifact JSON from MinIO `artifacts/*` for a visible job (`403 Forbidden` if sealed, `404 Not Found` if absent).
 
-- **Status Codes:** `200 OK`, `403 Forbidden` (if `is_sealed=true`), `404 Not Found`.
+- **Status Codes:** `200 OK`, `400 Bad Request`, `403 Forbidden` (if `is_sealed=true`), `404 Not Found`.
 
 ### `POST /v2/jobs/ab-compare` & `GET /v2/jobs/compare?a=<idA>&b=<idB>`
 
@@ -268,9 +272,8 @@ Write-only internal control-plane endpoint storing an immutable sealed holdout/r
 
 ### `GET /releases`
 
-Looks up whether a release already exists for `(dataset_version, parent_version, config_version)` query parameters.
-
-- **Response (`200 OK`):** `{"exists": true, "release_id": "<uuid>"}`.
+- When any of `dataset_version`, `parent_version`, or `config_version` query parameters is supplied, looks up whether a matching release exists and returns `{"exists": true, "release_id": "<uuid>"}`.
+- When all three parameters are omitted, lists recent releases (`?limit=50&status=`) ordered by `created_at DESC` with sealed job IDs and `sealed_gate_result.job_pair` stripped identically to `GET /releases/{id}`.
 
 ### `POST /releases`
 
@@ -316,6 +319,13 @@ Returns the `config_releases` row (with `sealed_baseline_job_id`, `sealed_candid
 
 Manually approves promotion past a stage guarded by `options.manual_at`. Returns `404 Not Found` if missing and `409 Conflict` when the release is not in `CANARY` status or `expected_stage` does not match the current ratio.
 
+### `POST /releases/{id}/rollback`
+
+Immediately triggers an emergency manual rollback for an active `CANARY` release, enforcing `expected_stage` optimistic locking (`409 Conflict` on stage mismatch or concurrent transition), recording `reason` (default `"manual rollback"`) in `release_history`, and synchronously applying the rollback route (`canary_ratio = 0`) to etcd via Generation CAS.
+
+- **Request Body:** `{"expected_stage": 25, "reason": "manual rollback"}`
+- **Response (`200 OK`):** `{"rolled_back": true}`
+
 ### `POST /gateway-seconds`
 
 Internal fast-path ingestion endpoint called every second by each gateway's `ReportLoop`.
@@ -338,9 +348,13 @@ Pure benchmark, diagnostics, HITL triage, experiment audit, online semantic eval
 
 Scans ClickHouse `traces` and `trace_evaluations` (including failed `rubric_results`, while excluding positive feedback with `signal_value > 0` or `thumbs_up`/`positive`/`like`) over `window_seconds`, redacts PII (email, 18-digit ID, phone, tokens/secrets), clusters failures, automatically consumes approved HITL triage items with valid oracles alongside explicit `annotations`, enqueues unannotated leads into MinIO `benchmark/triage/`, freezes an 80% held-out visible dataset via `scheduler` (`PUT /v2/datasets/{version}`), and fires `POST <OPTIMIZER_URL>/v1/optimize` when threshold or `trigger_optimizer: true` is met. When `EMBEDDING_MODEL` is configured, badcases are embedded in batches (`<= 64`) via `inference-proxy` `/v1/embeddings` to assign persistent near-duplicate families in `benchmark/dedup/families.json` (preserving permanent `train`/`eval` splits across mining windows) and split semantic failure modes via Greedy Centroid clustering (`semantic_label`, `family_count`), degrading gracefully to exact-key clustering on embedding errors.
 
-### `POST /v2/judge/calibrate` & `GET /v2/judge/calibrations/{version}`
+### `POST /v2/judge/calibrate`, `GET /v2/judge/calibrations` & `GET /v2/judge/calibrations/{version}`
 
-Evaluates a labeled calibration set using the unified Layer 0 Rubric Judge prompt (`protocol.BuildRubricJudgeRequest` with `response_format: {"type":"json_object"}` and markdown-fence extraction) over the `eval` lane and persists an immutable calibration report at `benchmark/calibrations/{judge_version}.json` (`409 Conflict` on duplicate version, `404 Not Found` on missing `GET`). Reports include `confusion` (`tp`, `tn`, `fp`, `fn`), `accuracy`, `tpr`, `tnr`, `cohens_kappa` (`kappa_undefined: true` fails calibration on degenerate sets), `veto_fnr` (rubrics containing `veto`-level items fail calibration if zero `expected_veto: true` samples are supplied), `length_bias_rate` (for `bias_trap: "verbose_wrong"`), and `passed`.
+Evaluates a labeled calibration set using the unified Layer 0 Rubric Judge prompt (`protocol.BuildRubricJudgeRequest` with `response_format: {"type":"json_object"}` and markdown-fence extraction) over the `eval` lane and persists an immutable calibration report at `benchmark/calibrations/{judge_version}.json` (`409 Conflict` on duplicate version, `404 Not Found` on missing `GET`; `GET /v2/judge/calibrations` lists all stored reports sorted newest first). Reports include `confusion` (`tp`, `tn`, `fp`, `fn`), `accuracy`, `tpr`, `tnr`, `cohens_kappa` (`kappa_undefined: true` fails calibration on degenerate sets), `veto_fnr` (rubrics containing `veto`-level items fail calibration if zero `expected_veto: true` samples are supplied), `length_bias_rate` (for `bias_trap: "verbose_wrong"`), and `passed`.
+
+### `GET /v2/traces`
+
+Queries recent online agent requests from ClickHouse `traces` left-joined with latest `trace_evaluations` (`?limit=50&window_seconds=86400&trace_id=&release_id=&cohort=&config_version=&only_bad=true`), returning PII-masked previews (`input`, `output`, `correction_text` capped at 2,048 runes alongside `input_ref`/`output_ref`), feedback signals, and online `rubric_results`. Returns `503 Service Unavailable` when ClickHouse is unconfigured.
 
 ### `GET /v2/jobs/{id}/diagnostics`
 
@@ -361,6 +375,22 @@ MinIO-backed Experiment Causal Ledger (`benchmark/experiments/*.json`, `409 Conf
 ### `GET /metrics`
 
 Exposes online semantic evaluator additive Counters (`evohelix_online_eval_samples_total`, `evohelix_online_eval_score_sum`, `evohelix_online_eval_failures_total`, `evohelix_online_eval_vetos_total`).
+
+---
+
+## 5.5 Console Gateway (`cmd/console` — `:8095`)
+
+Stateless reverse-proxy and SPA host serving the live `web/` Control Plane Console (`CONSOLE_STATIC_DIR`), configured with optional constant-time Bearer token auth (`CONSOLE_API_TOKEN`) and read-only mode (`CONSOLE_READ_ONLY=true`). Compile-time AST checks forbid importing any internal business package, PostgreSQL, or etcd.
+
+- **`GET /api/console/status`**: Concurrently probes `/readyz` (`/-/ready` for Prometheus) across all 7 configured upstream services (`1s` timeout) and returns `{"status":"ok"|"degraded","read_only":false,"auth_required":false,"grafana_url":"...","services":{...}}`.
+- **Allowlisted Same-Origin Proxies**:
+  - `/api/scheduler/v2/{datasets*,configs*,jobs*}` → `scheduler`
+  - `/api/release/{route,releases*}` → `release-controller` (explicitly blocks `/gateway-seconds` and `/v2/sealed-datasets/*`)
+  - `/api/benchmark/v2/*` → `benchmark-service`
+  - `/api/gateway/v1/{agent,feedback}` → `gateway` (SSE flush-enabled `FlushInterval: -1`)
+  - `/api/replay/{v2/executions/*,recordings/{id}/seal}` → `replay-proxy`
+  - `/api/inference/internal/executions/*` → `inference-proxy`
+  - `/api/prom/api/v1/{query,query_range,targets}` → `prometheus` (read-only)
 
 ---
 

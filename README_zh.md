@@ -113,6 +113,7 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 
 ### 3. 查看监控面板与运行单元测试
 
+- **实时控制平面控制台（`cmd/console` + `web/`）：** `http://localhost:8095`（使用 `deploy/compose.windows.yml` 时位于 `http://localhost:28095`）
 - **Grafana（预置 15 面板 `EvoHelix` 看板）：** `http://localhost:3000`（账号密码：`admin` / `admin`）
 - **Prometheus（1s 采集粒度，8 个核心目标）：** `http://localhost:9090`
 - **MinIO 控制台：** `http://localhost:9001`（`evohelix` / `evohelix-local`）
@@ -147,11 +148,12 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 | | [Architecture Decision Records (ADRs)](./docs/architecture/adr/README.md) | 10 篇关键架构决策记录：无锁采集、三级回放、Fencing 状态机、推理总线、沙箱池、双路径灰度、云原生加固、双 SPI 密封隔离、统计门禁/校准/交互沙箱扩展及在线闭环/非对称抽样/运行时可靠性加固 |
 | **精确参考 (Reference)** | [Double-SPI Integration Reference](./docs/reference/spi.md) | 完整的 `TargetAgent`（`/v1/invoke`）、交互沙箱 SPI、`RSIOptimizer`（`/v1/optimize`）规范及零依赖 Python SDK（`sdk/python/`）与示例（`examples/`） |
 | | [HTTP API Reference](./docs/reference/api.md) | 全平台核心 HTTP 服务的接口路径、请求头、JSON 结构与状态码 |
-| | [CLI & Binaries Reference](./docs/reference/cli.md) | 10 个 Go 服务二进制、Docker 构建参数、`bench/run.py` 与 `bench/loadgen` 命令行参考 |
+| | [CLI & Binaries Reference](./docs/reference/cli.md) | 11 个 Go 服务二进制（含 `console` 控制台网关）、Docker 构建参数、`bench/run.py` 与 `bench/loadgen` 命令行参考 |
 | | [Metrics & Observability](./docs/reference/metrics.md) | 全量 Prometheus 指标（9 个采集任务）、在线语义 Counter 指标与 Grafana 15 面板说明 |
 | **性能背书 (Benchmarks)** | [Benchmark & Chaos Verification](./docs/benchmarks/overview.md) | `M0–M8` 评测方法论、六维实测结果、真实瓶颈复盘、CI 真实存储集成与复现命令 |
 | | [Real-LLM RSI Empirical Benchmark](./docs/benchmarks/rsi-real-llm.md) | 基于 `datasets/retail-ops/` 的真实 `deepseek-chat` 多轮 RSI 实测（校准、安全拦截、L3 过拟合捕获与零实写） |
-| **交互式演示 (Showcase)** | [Interactive Architecture & Benchmark Showcase](./demo/README.md) | 零后端中英双语架构推演、16 节点拓扑、`M0–M8` 审计下钻与 W3C 链路瀑布流 |
+| **控制台与演示** | [实时控制平面控制台（`web/` + `cmd/console`）](./web/package.json) | 中英双语实时 AgentOps 控制台（`:8095`）：实时拓扑、SSE 演练场与 ClickHouse 链路、评测/A-B 实验室、RSI 分诊/Pareto/校准、灰度审批与人工回滚及 Prometheus 遥测 |
+| | [静态架构与压测展示页](./demo/README.md) | 零后端中英双语静态拓扑推演、`M0–M8` 审计下钻与 W3C 链路瀑布流 |
 
 ## 参与贡献与安全披露
 

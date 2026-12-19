@@ -1,6 +1,6 @@
 # CLI & Binaries Reference
 
-EvoHelix is a Go `1.23+` monorepo with 10 service binaries under `cmd/`, a containerized multi-target Dockerfile, a Kubernetes deployment helper, and a benchmark & load-generation toolkit under `bench/`.
+EvoHelix is a Go `1.23+` monorepo with 11 service binaries under `cmd/`, containerized multi-stage Dockerfiles (`deploy/Dockerfile` & `deploy/console.Dockerfile`), a Kubernetes deployment helper, and a benchmark & load-generation toolkit under `bench/`.
 
 ---
 
@@ -19,6 +19,7 @@ All runtime services are configured via environment variables (no command-line f
 | `release-controller` | `./cmd/release-controller` | `:8088` | Release & exclusive sealed-dataset control plane: cross-model 5-dim Pareto gate, write-only `datasets/sealed/*` two-stage gating, stepped `5→25→50→100%` rollout, fast/slow + online semantic auto-rollback |
 | `benchmark-service` | `./cmd/benchmark-service` | `:8086` | AST-isolated (zero PG/etcd) benchmark & diagnostics plane: ClickHouse badcase + `trace_evaluations` mining, PII redaction, 20/80 Coreset, visible ASI diagnostics, Auto-Rubric drafting, MinIO HITL triage, immutable Experiment Ledger & `ParetoFrontier`, `RSIOptimizer` Webhook SPI, and independent-group online semantic evaluator |
 | `trace-ingester` | `./cmd/trace-ingester` | `PLATFORM_PROBE_ADDR` opt. | Pure ETL Kafka `prod.traces` batch consumer (`256` records/poll) writing `JSONEachRow` into ClickHouse `traces` with OTel span links |
+| `console` | `./cmd/console` | `:8095` | Stateless allowlisted reverse-proxy & SPA host for the live `web/` AgentOps Control Plane Console (`CONSOLE_API_TOKEN`, `CONSOLE_READ_ONLY`, concurrent `/api/console/status` probing, zero PG/etcd/business imports) |
 | `testbed` | `./cmd/testbed` | `:8080` / `:8083` / `:8082` / `:8091` | Unified CI/local protocol fake runner (`testbed mock-llm`, `testbed demo-tools`, `testbed mock-agent`, `testbed mock-optimizer`, or `TESTBED_MODE`) backed by `test/fakes/` |
 
 ### Building Locally
