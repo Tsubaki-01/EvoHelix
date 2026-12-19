@@ -9,6 +9,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/collector"
@@ -37,7 +38,8 @@ func run() error {
 	}
 
 	gw := &gateway.Gateway{
-		UpstreamURL: platform.Env("UPSTREAM_URL", "http://localhost:8082/v1/agent"),
+		DefaultModel: strings.TrimSpace(os.Getenv("DEFAULT_MODEL")),
+		UpstreamURL:  platform.Env("UPSTREAM_URL", "http://localhost:8082/v1/agent"),
 	}
 
 	mode := platform.Env("COLLECTOR_MODE", "optimized")

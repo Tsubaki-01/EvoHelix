@@ -4,6 +4,7 @@ resources:
   - namespaces.yaml
   - access.yaml
   - sandbox-policy.yaml
+  - config.yaml
   - evaluation.yaml
   - services.yaml
   - scaler.yaml

@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -5,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from scenarios.common import Run, cases, histogram_percentile, host_ports, metric, parse_metrics
+from scenarios.common import Run, cases, mock_env, histogram_percentile, host_ports, metric, parse_metrics
 
 
 class TestBenchCommon(unittest.TestCase):
@@ -13,6 +14,21 @@ class TestBenchCommon(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.run_case = Run(SimpleNamespace(results_dir=temp.name, local=True, timeout=5), "common")
+
+    def test_testbed(self):
+        with patch.object(self.run_case, "command") as command:
+            self.run_case.compose("ps")
+        args = command.call_args.args[0]
+        self.assertEqual(args[args.index("--profile")+1], "testbed")
+        env = mock_env("20ms", "0ms", {"gpt4o": {"rpm": 20, "tpm": 100}})
+        models = {m["id"]: m for m in json.loads(env["MODELS_CONFIG"])}
+        self.assertEqual(set(models), {"gpt4o", "vllm-qwen"})
+        self.assertEqual((models["gpt4o"]["rpm"], models["gpt4o"]["tpm"]), (20, 100))
+        for m in models.values():
+            self.assertEqual(m["provider"], "mock")
+            self.assertEqual(m["base_url"], "http://mock-llm:8080/v1")
+            self.assertEqual((m["first_delay"], m["chunk_delay"]), ("20ms", "0ms"))
+            self.assertGreater(m["input_price_per_million_micros"], 0)
 
     def test_exact_labels_and_escapes(self):
         snapshot = parse_metrics('requests{x_stage="5"} 10\nrequests{stage="5",name="a,\\"b"} 3\n'

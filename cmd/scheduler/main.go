@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/eval"
@@ -20,6 +23,28 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+func loadBootstrapConfig(path string, models *model.Registry) (protocol.ConfigEnvelope, bool, error) {
+	var cfg protocol.ConfigEnvelope
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return cfg, false, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, false, err
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return cfg, false, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if _, ok := models.Get(cfg.Model); !ok {
+		return cfg, false, fmt.Errorf("%s: unknown bootstrap model %q", path, cfg.Model)
+	}
+	if !json.Valid(cfg.Payload) {
+		return cfg, false, fmt.Errorf("%s: missing or invalid payload", path)
+	}
+	return cfg, true, nil
+}
 
 func run() error {
 	ctx, cancel := platform.Signal()
@@ -42,18 +67,18 @@ func run() error {
 		return err
 	}
 
-	// Ensure a default baseline config exists on fresh clusters.
-	stable, err := protocol.EncodeAgentConfig("gpt4o", protocol.AgentConfigPayload{System: "Answer the user."}, nil)
-	if err != nil {
-		return err
-	}
-	if err := configcenter.EnsureDefault(ctx, etcd, "stable", stable); err != nil {
-		return err
-	}
-
 	models, err := model.LoadRegistryFromEnv()
 	if err != nil {
 		return err
+	}
+	cfg, ok, err := loadBootstrapConfig(os.Getenv("BOOTSTRAP_CONFIG_FILE"), models)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if err := configcenter.EnsureDefault(ctx, etcd, "stable", cfg); err != nil {
+			return err
+		}
 	}
 	infBus, err := inference.Open(platform.KafkaBrokers(), nil, models)
 	if err != nil {

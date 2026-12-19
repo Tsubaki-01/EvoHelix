@@ -77,15 +77,32 @@ services:
       retries: 24
 
   kafka-init:
+    volumes: ["./config:/etc/evohelix:ro"]
+    environment:
+      MODELS_CONFIG_FILE: ${MODELS_CONFIG_FILE:-/etc/evohelix/models.local.json}
+      REPLY_SYNC_PARTITIONS: ${REPLY_SYNC_PARTITIONS:-2}
+      REPLY_EVAL_PARTITIONS: ${REPLY_EVAL_PARTITIONS:-2}
     image: *kafka-image
     depends_on:
       kafka: {condition: service_healthy}
     entrypoint: [/bin/sh, -ec]
     command:
       - |
-        for topic in prod.traces llm.req.online llm.req.eval.gpt4o llm.req.eval.vllm-qwen llm.reply.events llm.dlq; do
-          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --replication-factor 1 --partitions 4 --topic "$$topic"
+        ids=$$(grep -Eo '"id"[[:space:]]*:[[:space:]]*"[^"]+"' "$$MODELS_CONFIG_FILE" | sed -E 's/.*"([^"]+)"$$/\1/')
+        if [ -z "$$ids" ]; then
+          echo "No model IDs in $$MODELS_CONFIG_FILE" >&2
+          exit 1
+        fi
+        create_topic() {
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --replication-factor 1 --partitions "$$2" --topic "$$1"
+        }
+        for topic in prod.traces llm.req.online llm.dlq; do
+          create_topic "$$topic" 4
         done
+        for id in $$ids; do
+          create_topic "llm.req.eval.$$id" 4
+        done
+        create_topic llm.reply.events "$$((REPLY_SYNC_PARTITIONS + REPLY_EVAL_PARTITIONS))"
 
   redis:
     image: redis:7.4-alpine
@@ -133,12 +150,10 @@ services:
       args: {COMMAND: testbed}
     command: ["mock-llm"]
     ports: ["18080:8080"]
-    env_file: ./model-quotas.env
+    profiles: ["testbed"]
+    volumes: ["./config:/etc/evohelix:ro"]
     environment:
-      - MOCK_GPT4O_FIRST_DELAY
-      - MOCK_GPT4O_CHUNK_DELAY
-      - MOCK_VLLM_QWEN_FIRST_DELAY
-      - MOCK_VLLM_QWEN_CHUNK_DELAY
+      MODELS_CONFIG_FILE: ${MODELS_CONFIG_FILE:-/etc/evohelix/models.local.json}
 
   prometheus:
     image: prom/prometheus:v3.2.1

@@ -13,7 +13,7 @@ import (
 )
 
 func TestInvalidReplayRequests(t *testing.T) {
-	svc := NewService(memoryObjects{}, nil, nil, nil)
+	svc := NewService(memoryObjects{}, nil, nil, testPolicies())
 	h := HTTPHandler(svc, "", nil)
 	reg := prometheus.NewRegistry()
 	svc.RegisterMetrics(reg)

@@ -6,23 +6,28 @@ x-env: &runtime
   KAFKA_BROKERS: kafka:9092
   MINIO_ADDR: minio:9000
   CK_URL: http://clickhouse:8123
-  MODEL_BASE_URL: http://mock-llm:8080/v1
-  TOOL_BASE_URL: http://demo-tools:8083
   REPLAY_PROXY_URL: http://replay-proxy:8084
-  TOOLS_URL: http://demo-tools:8083
   PROMETHEUS_URL: http://prometheus:9090
   CONTROLLER_URL: http://release-controller:8088
   GATEWAY_INSTANCES: gateway,gateway-b
+x-models: &models
+  MODELS_CONFIG_FILE: ${MODELS_CONFIG_FILE:-/etc/evohelix/models.local.json}
+  MODEL_BASE_URL: ${MODEL_BASE_URL:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  REPLY_SYNC_PARTITIONS: ${REPLY_SYNC_PARTITIONS:-2}
+  REPLY_EVAL_PARTITIONS: ${REPLY_EVAL_PARTITIONS:-2}
 x-dependencies: &dependencies
   postgres-init: {condition: service_completed_successfully}
   kafka-init: {condition: service_completed_successfully}
   clickhouse-init: {condition: service_completed_successfully}
   minio-init: {condition: service_completed_successfully}
   etcd: {condition: service_started}
-  mock-llm: {condition: service_started}
 
 services:
   demo-tools:
+    profiles: ["testbed"]
     image: evohelix/testbed:local
     build:
       context: ..
@@ -43,7 +48,10 @@ services:
       args: {COMMAND: replay-proxy}
     restart: on-failure
     depends_on: *dependencies
+    volumes: ["./config:/etc/evohelix:ro"]
     environment:
+      TOOL_POLICIES_FILE: ${TOOL_POLICIES_FILE:-/etc/evohelix/tools.local.json}
+      TOOLS_URL: ${TOOLS_URL:-http://demo-tools:8083}
       <<: *runtime
     ports: ["8084:8084"]
 
@@ -67,8 +75,10 @@ services:
       args: {COMMAND: scheduler}
     restart: on-failure
     depends_on: *dependencies
+    volumes: ["./config:/etc/evohelix:ro"]
     environment:
-      <<: *runtime
+      BOOTSTRAP_CONFIG_FILE: ${BOOTSTRAP_CONFIG_FILE:-/etc/evohelix/bootstrap-agent.local.json}
+      <<: [*runtime, *models]
     ports: ["8081:8081"]
 
   scheduler-peer:
@@ -85,11 +95,11 @@ services:
     depends_on:
       kafka-init: {condition: service_completed_successfully}
       redis: {condition: service_started}
-      mock-llm: {condition: service_started}
+    volumes: ["./config:/etc/evohelix:ro"]
     environment:
+      <<: *models
       KAFKA_BROKERS: kafka:9092
       REDIS_ADDR: redis:6379
-      MODEL_BASE_URL: http://mock-llm:8080/v1
     ports: ["8089:8089"]
 
   worker:
@@ -100,9 +110,10 @@ services:
       args: {COMMAND: worker}
     restart: on-failure
     depends_on: *dependencies
+    volumes: ["./config:/etc/evohelix:ro"]
     environment:
-      <<: *runtime
-      TARGET_AGENT_URL: http://mock-agent:8082
+      <<: [*runtime, *models]
+      TARGET_AGENT_URL: ${TARGET_AGENT_URL:-http://mock-agent:8082}
       INFERENCE_PROXY_URL: http://inference-proxy:8089
       SANDBOX_SESSION_ADDR: ":8092"
       SANDBOX_SESSION_ADVERTISE_URL: http://worker:8092
@@ -112,15 +123,15 @@ services:
 
   model-consumer:
     image: evohelix/model-consumer:local
-    env_file: ./model-quotas.env
     build:
       context: ..
       dockerfile: deploy/Dockerfile
       args: {COMMAND: model-consumer}
     restart: on-failure
     depends_on: *dependencies
+    volumes: ["./config:/etc/evohelix:ro"]
     environment:
-      <<: *runtime
+      <<: [*runtime, *models]
     ports: ["8087:8087"]
 
   release-controller:
@@ -158,7 +169,14 @@ services:
       kafka-init: {condition: service_completed_successfully}
       inference-proxy: {condition: service_started}
       scheduler: {condition: service_started}
+    volumes: ["./config:/etc/evohelix:ro"]
     environment:
+      OPTIMIZER_URL: ${OPTIMIZER_URL:-}
+      ONLINE_EVAL_ENABLED: ${ONLINE_EVAL_ENABLED:-false}
+      ONLINE_EVAL_SAMPLE_RATE: ${ONLINE_EVAL_SAMPLE_RATE:-0.05}
+      ONLINE_EVAL_CANDIDATE_SAMPLE_RATE: ${ONLINE_EVAL_CANDIDATE_SAMPLE_RATE:-0.20}
+      ONLINE_EVAL_JUDGE_MODEL: ${ONLINE_EVAL_JUDGE_MODEL:-}
+      ONLINE_EVAL_RUBRIC_FILE: ${ONLINE_EVAL_RUBRIC_FILE:-}
       CK_URL: http://clickhouse:8123
       MINIO_ADDR: minio:9000
       KAFKA_BROKERS: kafka:9092
@@ -169,6 +187,7 @@ services:
     ports: ["8086:8086"]
 
   mock-agent:
+    profiles: ["testbed"]
     image: evohelix/testbed:local
     build:
       context: ..
@@ -182,6 +201,8 @@ services:
       replay-proxy: {condition: service_started}
     environment:
       <<: *runtime
+      MODEL_BASE_URL: http://mock-llm:8080/v1
+      TOOL_BASE_URL: ${TOOLS_URL:-http://demo-tools:8083}
     ports: ["8082:8082"]
 
   gateway:
@@ -191,12 +212,11 @@ services:
       dockerfile: deploy/Dockerfile
       args: {COMMAND: gateway}
     restart: on-failure
-    depends_on:
-      <<: *dependencies
-      mock-agent: {condition: service_started}
+    depends_on: *dependencies
     environment:
       <<: *runtime
-      UPSTREAM_URL: http://mock-agent:8082/v1/agent
+      UPSTREAM_URL: ${UPSTREAM_URL:-http://mock-agent:8082/v1/agent}
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-}
       ROUTING_ENABLED: "1"
       GATEWAY_ID: gateway
       WAL_DIR: /tmp/evohelix/wal
@@ -211,12 +231,11 @@ services:
       dockerfile: deploy/Dockerfile
       args: {COMMAND: gateway}
     restart: on-failure
-    depends_on:
-      <<: *dependencies
-      mock-agent: {condition: service_started}
+    depends_on: *dependencies
     environment:
       <<: *runtime
-      UPSTREAM_URL: http://mock-agent:8082/v1/agent
+      UPSTREAM_URL: ${UPSTREAM_URL:-http://mock-agent:8082/v1/agent}
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-}
       ROUTING_ENABLED: "1"
       GATEWAY_ID: gateway-b
       WAL_DIR: /tmp/evohelix/wal

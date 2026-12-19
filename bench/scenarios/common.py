@@ -267,7 +267,7 @@ class Run:
                     entry.update(ended=now(), returncode=process.returncode)
 
     def compose(self, *args, override=True):
-        cmd = ["docker", "compose", "-p", "evohelix", "-f", ROOT/"deploy/docker-compose.yml", "-f", ROOT/"deploy/apps.yml"]
+        cmd = ["docker", "compose", "--profile", "testbed", "-p", "evohelix", "-f", ROOT/"deploy/docker-compose.yml", "-f", ROOT/"deploy/apps.yml"]
         if os.name == "nt":
             cmd += ["-f", ROOT/"deploy/compose.windows.yml"]
         if override and self.overrides:
@@ -410,7 +410,9 @@ def parallel(items, fn, concurrency=16):
         return list(pool.map(fn, items))
 
 
-def mock_env(first="0ms", chunk="0ms"):
-    return {f"MOCK_{model}_{key}": value for model in ("GPT4O", "VLLM_QWEN")
-            for key, value in (("FIRST_DELAY", first), ("CHUNK_DELAY", chunk),
-                               ("RPM", "1000000"), ("TPM", "1000000000"))}
+def mock_env(first="0ms", chunk="0ms", quotas=None):
+    models = json.loads((ROOT / "deploy/config/models.local.json").read_text(encoding="utf-8"))
+    for model in models:
+        model.update(first_delay=first, chunk_delay=chunk, rpm=1_000_000, tpm=1_000_000_000)
+        model.update((quotas or {}).get(model["id"], {}))
+    return {"MODELS_CONFIG": json.dumps(models)}

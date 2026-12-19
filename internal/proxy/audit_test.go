@@ -37,7 +37,7 @@ func (o *testOverlay) OverlayRead(_ context.Context, id, tool string, args json.
 
 func TestWriteIntentHTTP(t *testing.T) {
 	ctx := context.Background()
-	svc := NewService(memoryObjects{}, nil, nil, nil)
+	svc := NewService(memoryObjects{}, nil, nil, testPolicies())
 	in := Invocation{Mode: "record", Set: "set", Case: "case", Execution: "run-1", Tool: "write", Args: json.RawMessage(`{"id":1}`)}
 	if _, err := svc.Call(ctx, in, func(context.Context, Invocation) (Response, error) {
 		return Response{Status: 200, Body: json.RawMessage(`{"done":true}`)}, nil
@@ -91,7 +91,7 @@ func TestWriteIntentHTTP(t *testing.T) {
 
 func TestOverlayStore(t *testing.T) {
 	ctx := context.Background()
-	svc := NewService(memoryObjects{}, nil, nil, nil)
+	svc := NewService(memoryObjects{}, nil, nil, testPolicies())
 	overlay := &testOverlay{}
 	svc.Overlay = overlay
 	in := Invocation{Mode: "record", Set: "s", Case: "c", Execution: "run-1", Args: json.RawMessage(`{"id":"42","query":"red shoes"}`)}

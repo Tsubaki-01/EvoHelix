@@ -123,7 +123,7 @@ func NewServiceWithCacheSize(objects ObjectStore, cache *redis.Client, locker Se
 		locker = noopLocker{}
 	}
 	if policies == nil {
-		policies = DefaultPolicies()
+		policies = NewPolicyRegistry(nil)
 	}
 	return &Service{
 		Audit:     &writeAudit{},

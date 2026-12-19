@@ -1,0 +1,68 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: evohelix-config, namespace: evohelix}
+data:
+  models.json: |
+    [
+      {
+        "id": "gpt4o",
+        "provider": "mock",
+        "base_url": "http://mock-llm:8080/v1",
+        "rpm": 6000,
+        "tpm": 600000,
+        "first_delay": "20ms",
+        "chunk_delay": "10ms",
+        "input_price_per_million_micros": 2500000,
+        "output_price_per_million_micros": 10000000
+      },
+      {
+        "id": "vllm-qwen",
+        "provider": "mock",
+        "base_url": "http://mock-llm:8080/v1",
+        "rpm": 6000,
+        "tpm": 600000,
+        "first_delay": "20ms",
+        "chunk_delay": "10ms",
+        "input_price_per_million_micros": 200000,
+        "output_price_per_million_micros": 600000
+      }
+    ]
+  tools.json: |
+    [
+      {
+        "name": "read",
+        "read_only": true,
+        "business_keys": [
+          "id",
+          "category"
+        ],
+        "l2_min_similarity": 0.5
+      },
+      {
+        "name": "poll",
+        "read_only": true,
+        "business_keys": [
+          "id",
+          "category"
+        ],
+        "l2_min_similarity": 0.5
+      },
+      {
+        "name": "write",
+        "read_only": false,
+        "safe_mock": {
+          "status": 200,
+          "body": {
+            "status": "complete"
+          },
+          "source": "mock_write"
+        }
+      }
+    ]
+  bootstrap-agent.json: |
+    {
+      "model": "gpt4o",
+      "payload": {
+        "system": "Answer the user."
+      }
+    }

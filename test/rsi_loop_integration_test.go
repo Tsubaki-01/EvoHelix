@@ -266,7 +266,7 @@ func TestEndToEndRSIClosedLoop(t *testing.T) {
 
 func rsiInvoke(t *testing.T, bucket *objects, cache *redis.Client, adapter, base string, config protocol.ConfigEnvelope) {
 	ctx := context.Background()
-	a, b := proxy.NewService(bucket, nil, nil, nil), proxy.NewService(bucket, nil, nil, nil)
+	a, b := proxy.NewService(bucket, nil, nil, localPolicies(t)), proxy.NewService(bucket, nil, nil, localPolicies(t))
 	state := proxy.NewRedisStateStore(cache, time.Minute)
 	a.Audit, a.Overlay, b.Audit, b.Overlay = state, state, state, state
 	read := protocol.ToolCall{Name: "read", Args: json.RawMessage(`{"id":"42"}`)}

@@ -60,15 +60,6 @@ type PolicyRegistry struct {
 	policies map[string]ToolPolicy
 }
 
-// DefaultPolicies returns built-in policies for local development and benchmarks.
-func DefaultPolicies() *PolicyRegistry {
-	return NewPolicyRegistry([]ToolPolicy{
-		{Name: "read", ReadOnly: true, BusinessKeys: []string{"id", "category"}, L2MinSimilarity: 0.5},
-		{Name: "poll", ReadOnly: true, BusinessKeys: []string{"id", "category"}, L2MinSimilarity: 0.5},
-		{Name: "write", ReadOnly: false, SafeMock: &Response{Status: 200, Body: json.RawMessage(`{"status":"complete"}`), Source: "mock_write"}},
-	})
-}
-
 func NewPolicyRegistry(list []ToolPolicy) *PolicyRegistry {
 	m := make(map[string]ToolPolicy, len(list))
 	for _, p := range list {
@@ -79,10 +70,11 @@ func NewPolicyRegistry(list []ToolPolicy) *PolicyRegistry {
 	return &PolicyRegistry{policies: m}
 }
 
-// LoadPolicies loads tool policies from a JSON file, falling back to DefaultPolicies when path is empty.
+// LoadPolicies loads tool policies from a JSON file.
 func LoadPolicies(path string) (*PolicyRegistry, error) {
-	if strings.TrimSpace(path) == "" {
-		return DefaultPolicies(), nil
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, errors.New("TOOL_POLICIES_FILE is required")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -92,7 +84,20 @@ func LoadPolicies(path string) (*PolicyRegistry, error) {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return nil, fmt.Errorf("parse tool policies %s: %w", path, err)
 	}
-	return NewPolicyRegistry(list), nil
+	if len(list) == 0 {
+		return nil, errors.New("tool policy list is empty")
+	}
+	r := NewPolicyRegistry(nil)
+	for _, p := range list {
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, errors.New("tool policy name is required")
+		}
+		if _, ok := r.Get(p.Name); ok {
+			return nil, fmt.Errorf("duplicate tool name %q", p.Name)
+		}
+		r.policies[p.Name] = p
+	}
+	return r, nil
 }
 
 func (r *PolicyRegistry) Get(tool string) (ToolPolicy, bool) {

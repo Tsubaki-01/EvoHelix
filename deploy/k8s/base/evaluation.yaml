@@ -8,7 +8,9 @@ data:
   ETCD_ENDPOINTS: http://etcd:2379
   MINIO_ADDR: minio:9000
   CK_URL: http://clickhouse:8123
-  MODEL_BASE_URL: http://mock-llm:8080/v1
+  MODELS_CONFIG_FILE: /etc/evohelix/models.json
+  TOOL_POLICIES_FILE: /etc/evohelix/tools.json
+  BOOTSTRAP_CONFIG_FILE: /etc/evohelix/bootstrap-agent.json
   INFERENCE_PROXY_URL: http://inference-proxy:8089
   TARGET_AGENT_URL: http://mock-agent:8082
   BENCHMARK_SERVICE_URL: http://benchmark-service:8086
@@ -48,8 +50,13 @@ spec:
               podAffinityTerm:
                 labelSelector: {matchLabels: {app: scheduler}}
                 topologyKey: kubernetes.io/hostname
+      volumes:
+        - name: config
+          configMap: {name: evohelix-config}
       containers:
         - name: scheduler
+          volumeMounts:
+            - {name: config, mountPath: /etc/evohelix, readOnly: true}
           image: evohelix/scheduler:local
           imagePullPolicy: IfNotPresent
           envFrom: [{configMapRef: {name: eval-services}}]
@@ -106,8 +113,13 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
+      volumes:
+        - name: config
+          configMap: {name: evohelix-config}
       containers:
         - name: worker
+          volumeMounts:
+            - {name: config, mountPath: /etc/evohelix, readOnly: true}
           image: evohelix/worker:local
           imagePullPolicy: IfNotPresent
           envFrom: [{configMapRef: {name: eval-services}}]

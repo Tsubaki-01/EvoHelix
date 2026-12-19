@@ -94,9 +94,10 @@ func ReserveTokens(req Request) int {
 }
 
 type Client struct {
-	BaseURL string
-	APIKey  string
-	HTTP    *http.Client
+	UpstreamModel string
+	BaseURL       string
+	APIKey        string
+	HTTP          *http.Client
 }
 
 var defaultHTTPClient = sync.OnceValue(func() *http.Client { return platform.Client(0) })
@@ -114,6 +115,9 @@ func (e *HTTPError) Error() string {
 
 // Do returns a successful HTTP response whose Body the caller must close.
 func (c Client) Do(ctx context.Context, req Request) (*http.Response, error) {
+	if c.UpstreamModel != "" {
+		req.Model = c.UpstreamModel
+	}
 	return c.post(ctx, "/chat/completions", req)
 }
 
@@ -243,6 +247,9 @@ func ReserveEmbeddingTokens(inputs []string) int {
 }
 
 func (c Client) Embed(ctx context.Context, req EmbeddingRequest) (EmbeddingResponse, error) {
+	if c.UpstreamModel != "" {
+		req.Model = c.UpstreamModel
+	}
 	res, err := c.post(ctx, "/embeddings", req)
 	if err != nil {
 		return EmbeddingResponse{}, err

@@ -24,14 +24,6 @@ func TestModelPlainTextError(t *testing.T) {
 	}
 }
 
-func TestQuotaOverrideOrder(t *testing.T) {
-	t.Setenv("TEST_RPM", "bad")
-	t.Setenv("TEST_TPM", "bad")
-	if err := applyQuotaOverrides(&Spec{}, "TEST_"); err == nil || !strings.Contains(err.Error(), "TEST_RPM") {
-		t.Fatal(err)
-	}
-}
-
 func TestClientDefaultHTTPReusesConnection(t *testing.T) {
 	var connections atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

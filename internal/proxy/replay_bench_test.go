@@ -41,7 +41,7 @@ func replayFixture(tb testing.TB) (*Service, Invocation) {
 
 func replayTrajectory(tb testing.TB, calls int) (*Service, Invocation) {
 	tb.Helper()
-	svc := NewService(memoryObjects{}, nil, nil, nil)
+	svc := NewService(memoryObjects{}, nil, nil, testPolicies())
 	in := Invocation{Mode: "record", Set: "set", Case: "case", Tool: "read", Args: json.RawMessage(`{"id":"42","query":"red shoes"}`)}
 	for i := range calls {
 		in.Occurrence = i
@@ -60,7 +60,7 @@ func replayTrajectory(tb testing.TB, calls int) (*Service, Invocation) {
 }
 
 func BenchmarkProxyFingerprint(b *testing.B) {
-	policies := DefaultPolicies()
+	policies := testPolicies()
 	args := json.RawMessage(`{"id":"42","query":"red shoes","timestamp":123}`)
 	b.ReportAllocs()
 	b.ResetTimer()

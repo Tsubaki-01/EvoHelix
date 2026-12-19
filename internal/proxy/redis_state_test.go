@@ -140,7 +140,7 @@ func TestRedisReplay(t *testing.T) {
 	ctx := context.Background()
 	f, c := newFakeState(t)
 	a, in := replayFixture(t)
-	b := NewService(a.objects, nil, nil, nil)
+	b := NewService(a.objects, nil, nil, testPolicies())
 	for _, svc := range []*Service{a, b} {
 		state := NewRedisStateStore(c, 37*time.Second)
 		svc.Audit, svc.Overlay = state, state

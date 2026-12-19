@@ -1,0 +1,6 @@
+{
+  "model": "deepseek-chat",
+  "payload": {
+    "system": "Answer order questions using the order details returned by get_order."
+  }
+}

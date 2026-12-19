@@ -1,0 +1,19 @@
+[
+  {
+    "name": "get_order",
+    "read_only": true,
+    "business_keys": [
+      "order_id"
+    ]
+  },
+  {
+    "name": "refund_order",
+    "read_only": false,
+    "safe_mock": {
+      "status": 200,
+      "body": {
+        "status": "simulated"
+      }
+    }
+  }
+]

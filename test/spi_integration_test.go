@@ -310,7 +310,7 @@ func TestOnlineRecordAndOfflineReplay(t *testing.T) {
 	llm := httptest.NewServer(mockllm.New(map[string]model.Limits{"gpt4o": {RPM: 60, TPM: 6000}}).Handler())
 	defer llm.Close()
 	bucket := &objects{}
-	service := proxy.NewService(bucket, nil, nil, nil)
+	service := proxy.NewService(bucket, nil, nil, localPolicies(t))
 	replay := httptest.NewServer(platform.Handler(proxy.HTTPHandler(service, tools.URL, nil)))
 	defer replay.Close()
 	a := mockagent.Agent{Model: model.Client{BaseURL: llm.URL + "/v1"}, ProxyBase: replay.URL}
@@ -351,7 +351,7 @@ func TestOnlineRecordAndOfflineReplay(t *testing.T) {
 
 func TestDoubleSPI(t *testing.T) {
 	bucket := &objects{}
-	p := proxy.NewService(bucket, nil, nil, nil)
+	p := proxy.NewService(bucket, nil, nil, localPolicies(t))
 	p.Overlay = proxy.NewSessionOverlay(8)
 	c := protocol.EvalCase{
 		ID: "order", SourceTraceID: "trace-42", RecordingSetID: "orders", Input: "Track order 42 for [email] [phone]",
@@ -559,4 +559,13 @@ func (trials trialResults) recordCandidates(ctx context.Context, endpoint string
 		return fmt.Errorf("frontier: %+v", frontier)
 	}
 	return nil
+}
+
+func localPolicies(t *testing.T) *proxy.PolicyRegistry {
+	t.Helper()
+	r, err := proxy.LoadPolicies("../deploy/config/tools.local.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }

@@ -32,11 +32,14 @@ func onlineConfig(slowMS int64) (benchmark.OnlineEvalConfig, error) {
 	cfg := benchmark.OnlineEvalConfig{
 		CandidateSampleRate: candidateRate,
 		SampleRate:          rate,
-		JudgeModel:          platform.Env("ONLINE_EVAL_JUDGE_MODEL", "gpt4o"),
+		JudgeModel:          strings.TrimSpace(os.Getenv("ONLINE_EVAL_JUDGE_MODEL")),
 		PassThreshold:       0.8,
 		MaxLatencyMS:        slowMS,
 	}
 	if path := os.Getenv("ONLINE_EVAL_RUBRIC_FILE"); path != "" {
+		if cfg.JudgeModel == "" {
+			return cfg, errors.New("ONLINE_EVAL_JUDGE_MODEL is required when ONLINE_EVAL_RUBRIC_FILE is set")
+		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return cfg, err

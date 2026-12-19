@@ -47,3 +47,19 @@ func TestCandidateRate(t *testing.T) {
 		t.Fatal("accepted invalid rate")
 	}
 }
+
+func TestOnlineJudgeConfig(t *testing.T) {
+	t.Setenv("ONLINE_EVAL_JUDGE_MODEL", " ")
+	t.Setenv("ONLINE_EVAL_RUBRIC_FILE", "")
+	if cfg, err := onlineConfig(1); err != nil || cfg.JudgeModel != "" {
+		t.Fatal(cfg, err)
+	}
+	t.Setenv("ONLINE_EVAL_RUBRIC_FILE", "../../deploy/config/online-rubric.example.json")
+	if _, err := onlineConfig(1); err == nil {
+		t.Fatal("accepted rubric without judge")
+	}
+	t.Setenv("ONLINE_EVAL_JUDGE_MODEL", " judge ")
+	if cfg, err := onlineConfig(1); err != nil || cfg.JudgeModel != "judge" {
+		t.Fatal(cfg, err)
+	}
+}

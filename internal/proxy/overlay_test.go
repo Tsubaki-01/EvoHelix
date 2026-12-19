@@ -52,7 +52,7 @@ func TestSessionOverlay(t *testing.T) {
 }
 
 func TestExecutionAuditSlashes(t *testing.T) {
-	svc := NewService(memoryObjects{}, nil, nil, nil)
+	svc := NewService(memoryObjects{}, nil, nil, testPolicies())
 	svc.Audit.Record(context.Background(), Invocation{Execution: "task-1/2", Tool: "write", Args: json.RawMessage(`{"id":1}`)}, "mock_write")
 	h := HTTPHandler(svc, "", nil)
 	for _, id := range []string{"task-1/2", "task-1%2F2"} {

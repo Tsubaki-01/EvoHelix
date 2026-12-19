@@ -71,7 +71,7 @@ func TestSealedReplayCaches(t *testing.T) {
 
 func TestConcurrentSealedSets(t *testing.T) {
 	ctx := context.Background()
-	svc := NewService(memoryObjects{}, nil, nil, nil)
+	svc := NewService(memoryObjects{}, nil, nil, testPolicies())
 	var invocations []Invocation
 	for i := range 8 {
 		in := Invocation{Set: fmt.Sprintf("set-%d", i), Mode: "record", Case: "case", Tool: "read", Args: json.RawMessage(`{"id":"42"}`)}
@@ -121,7 +121,7 @@ func TestConcurrentSealedSets(t *testing.T) {
 func TestManifestLRUEviction(t *testing.T) {
 	ctx := context.Background()
 	store := &countingObjectStore{ObjectStore: memoryObjects{}, gets: map[string]int{}}
-	svc := NewServiceWithCacheSize(store, nil, nil, nil, 4)
+	svc := NewServiceWithCacheSize(store, nil, nil, testPolicies(), 4)
 	for _, set := range []string{"a", "b", "c", "d", "e"} {
 		if err := svc.Seal(ctx, set); err != nil {
 			t.Fatal(err)
@@ -152,7 +152,7 @@ func TestManifestLRUEviction(t *testing.T) {
 
 func TestReplayIndexParity100Calls(t *testing.T) {
 	ctx := context.Background()
-	svc := NewService(memoryObjects{}, nil, nil, nil)
+	svc := NewService(memoryObjects{}, nil, nil, testPolicies())
 	var calls []Invocation
 	for i := range 100 {
 		in := Invocation{Mode: "record", Set: "long", Case: "case", Tool: "poll", Args: json.RawMessage(`{"query":"red shoes"}`), Occurrence: i}
@@ -220,7 +220,7 @@ func (l *trackingLocker) WithLock(_ context.Context, _ string, _ bool, op func()
 func TestRecordSealDuringLive(t *testing.T) {
 	objects := memoryObjects{}
 	locker := &trackingLocker{}
-	svc := NewService(objects, nil, locker, nil)
+	svc := NewService(objects, nil, locker, testPolicies())
 	_, err := svc.record(context.Background(), Invocation{Set: "set"}, recordedEntry{}, func(context.Context, Invocation) (Response, error) {
 		if locker.held {
 			t.Fatal("live call holds recording lock")

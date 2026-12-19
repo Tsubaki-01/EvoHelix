@@ -1,0 +1,24 @@
+[
+  {
+    "id": "gpt4o",
+    "provider": "mock",
+    "base_url": "http://mock-llm:8080/v1",
+    "rpm": 6000,
+    "tpm": 600000,
+    "first_delay": "20ms",
+    "chunk_delay": "10ms",
+    "input_price_per_million_micros": 2500000,
+    "output_price_per_million_micros": 10000000
+  },
+  {
+    "id": "vllm-qwen",
+    "provider": "mock",
+    "base_url": "http://mock-llm:8080/v1",
+    "rpm": 6000,
+    "tpm": 600000,
+    "first_delay": "20ms",
+    "chunk_delay": "10ms",
+    "input_price_per_million_micros": 200000,
+    "output_price_per_million_micros": 600000
+  }
+]

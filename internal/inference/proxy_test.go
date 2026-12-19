@@ -15,8 +15,11 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
+const proxyModels = `[{"id":"gpt4o","rpm":100,"tpm":1000,"input_price_per_million_micros":2500000,"output_price_per_million_micros":10000000},{"id":"vllm-qwen","rpm":100,"tpm":1000,"input_price_per_million_micros":200000,"output_price_per_million_micros":600000}]`
+
 func TestProxyMetering(t *testing.T) {
-	t.Setenv("MODELS_CONFIG", "")
+	t.Setenv("MODEL_BASE_URL", "http://example.test")
+	t.Setenv("MODELS_CONFIG", proxyModels)
 	models, err := model.LoadRegistryFromEnv()
 	if err != nil {
 		t.Fatal(err)
@@ -111,12 +114,13 @@ func TestProxyMetering(t *testing.T) {
 }
 
 func TestProxyModelPrices(t *testing.T) {
+	t.Setenv("MODEL_BASE_URL", "http://example.test")
 	for _, tc := range []struct {
 		config, modelID string
 		want            int64
 	}{
-		{"", "gpt4o", 25},
-		{"", "vllm-qwen", 2},
+		{proxyModels, "gpt4o", 25},
+		{proxyModels, "vllm-qwen", 2},
 		{`[{"id":"gpt4o","rpm":100,"tpm":1000,"input_price_per_million_micros":500000,"output_price_per_million_micros":3000000}]`, "gpt4o", 7},
 	} {
 		t.Setenv("MODELS_CONFIG", tc.config)
@@ -258,7 +262,7 @@ func TestDirectEmbedding(t *testing.T) {
 		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[1]}],"usage":{"prompt_tokens":2,"total_tokens":2}}`)
 	}))
 	defer srv.Close()
-	t.Setenv("MODELS_CONFIG", "")
+	t.Setenv("MODELS_CONFIG", proxyModels)
 	t.Setenv("MODEL_BASE_URL", srv.URL+"/v1")
 	models, err := model.LoadRegistryFromEnv()
 	if err != nil {

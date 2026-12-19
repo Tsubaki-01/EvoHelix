@@ -1,0 +1,6 @@
+{
+  "model": "gpt4o",
+  "payload": {
+    "system": "Answer the user."
+  }
+}

@@ -46,12 +46,13 @@ type requestMeta struct {
 }
 
 type Gateway struct {
-	UpstreamURL string
-	HTTPClient  *http.Client
-	Capture     collector.Recorder
-	Metrics     *Metrics
-	Registry    *prometheus.Registry
-	Router      *configcenter.Router
+	DefaultModel string
+	UpstreamURL  string
+	HTTPClient   *http.Client
+	Capture      collector.Recorder
+	Metrics      *Metrics
+	Registry     *prometheus.Registry
+	Router       *configcenter.Router
 }
 
 // Ready accepts either a live route or the local stable snapshot during etcd outages.
@@ -95,7 +96,7 @@ func (g *Gateway) resolveRoute(w http.ResponseWriter, meta requestMeta) (protoco
 			route.Release, route.Stage, revision = snap.Release, snap.Ratio, snap.Revision
 		}
 	}
-	cfg.Model = cmp.Or(cfg.Model, meta.Model, "gpt4o")
+	cfg.Model = cmp.Or(cfg.Model, meta.Model, g.DefaultModel)
 	w.Header().Set("X-Route-Revision", strconv.FormatInt(revision, 10))
 	w.Header().Set("X-Config-Version", route.Version)
 	w.Header().Set("X-Release-ID", route.Release)
@@ -187,7 +188,9 @@ func (g *Gateway) forward(r *http.Request, raw []byte, route http.Header, sessio
 		req.Header.Set(name, route.Get(name))
 	}
 	req.Header.Set("X-Session-ID", sessionID)
-	req.Header.Set("X-Config-Model", cfg.Model)
+	if cfg.Model != "" {
+		req.Header.Set("X-Config-Model", cfg.Model)
+	}
 	if len(cfg.Payload) > 0 {
 		req.Header.Set("X-Config-Payload", base64.StdEncoding.EncodeToString(cfg.Payload))
 	}

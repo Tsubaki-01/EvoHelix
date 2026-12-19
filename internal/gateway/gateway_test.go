@@ -187,3 +187,22 @@ func TestInvalidFeedbackRoute(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultModelHeader(t *testing.T) {
+	for _, want := range []string{"", "configured"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Values("X-Config-Model"); len(got) == 0 != (want == "") || r.Header.Get("X-Config-Model") != want {
+				t.Error(got, want)
+			}
+		}))
+		defer srv.Close()
+		g := Gateway{DefaultModel: want, UpstreamURL: srv.URL, HTTPClient: srv.Client()}
+		w := httptest.NewRecorder()
+		_, cfg := g.resolveRoute(w, requestMeta{})
+		resp, err := g.forward(httptest.NewRequest("POST", "/", nil), nil, w.Header(), "s", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+}

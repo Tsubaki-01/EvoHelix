@@ -1,0 +1,33 @@
+[
+  {
+    "id": "gpt-4o-mini",
+    "provider": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "rpm": 60,
+    "tpm": 60000,
+    "input_price_per_million_micros": 150000,
+    "output_price_per_million_micros": 600000
+  },
+  {
+    "id": "deepseek-chat",
+    "provider": "deepseek",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "rpm": 60,
+    "tpm": 60000,
+    "input_price_per_million_micros": 270000,
+    "output_price_per_million_micros": 1100000
+  },
+  {
+    "id": "claude-sonnet",
+    "provider": "openrouter",
+    "base_url": "https://openrouter.ai/api/v1",
+    "api_key_env": "OPENROUTER_API_KEY",
+    "rpm": 60,
+    "tpm": 60000,
+    "upstream_model": "anthropic/claude-3.5-sonnet",
+    "input_price_per_million_micros": 3000000,
+    "output_price_per_million_micros": 15000000
+  }
+]

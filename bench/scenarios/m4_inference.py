@@ -30,11 +30,12 @@ def run(r):
     r.configure({"worker": {"MODEL_STEP_TIMEOUT": "1h", "WORKER_SLOTS": "64"}})
     windows = {}
     for label, factor in (("balanced", 1), ("gpt4o-throttled", .1)):
-        quotas = mock_env("100ms", "0ms")
-        for model in ("GPT4O", "VLLM_QWEN"):
-            quotas[f"MOCK_{model}_RPM"] = str(int(6000*(factor if model == "GPT4O" else 1)))
-            quotas[f"MOCK_{model}_TPM"] = str(int(6000000*(factor if model == "GPT4O" else 1)))
-        r.configure({"mock-llm": quotas, "model-consumer": quotas})
+        quotas = {
+            "gpt4o": {"rpm": int(6000*factor), "tpm": int(6000000*factor)},
+            "vllm-qwen": {"rpm": 6000, "tpm": 6000000},
+        }
+        env = mock_env("100ms", "0ms", quotas)
+        r.configure({"mock-llm": env, "model-consumer": env})
         full_before = r.metrics("mock-llm")
         jobs = [r.submit(r.dataset(label+model, cases(count//2, judge=model), model=model)) for model in ("gpt4o", "vllm-qwen")]
         stop, rows = threading.Event(), []
@@ -59,8 +60,7 @@ def run(r):
             completed = metric(after, "evohelix_mock_completed_total", model=model)-metric(before, "evohelix_mock_completed_total", model=model)
             if requests == 0:
                 raise RuntimeError(f"no {model} requests in steady observation window")
-            rpm = int(quotas[f"MOCK_{'GPT4O' if model == 'gpt4o' else 'VLLM_QWEN'}_RPM"])
-            tpm = int(quotas[f"MOCK_{'GPT4O' if model == 'gpt4o' else 'VLLM_QWEN'}_TPM"])
+            rpm, tpm = quotas[model]["rpm"], quotas[model]["tpm"]
             used_tokens = metric(after, "evohelix_mock_actual_tokens_total", model=model)-metric(before, "evohelix_mock_actual_tokens_total", model=model)
             values[model] = {"requests": requests, "rejected": rejected, "429_rate": rejected/requests,
                              "completed_qps": completed/elapsed, "rpm_utilization_percent": requests/(rpm*elapsed/60)*100,
