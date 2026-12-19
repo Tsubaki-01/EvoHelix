@@ -1,0 +1,59 @@
+x-models: &models
+  MODELS_CONFIG_FILE: /etc/evohelix/models.deepseek.json
+
+x-scheduler: &scheduler
+  volumes: !override
+    - ./config/models.deepseek.json:/etc/evohelix/models.deepseek.json:ro
+    - ../datasets/retail-ops:/etc/evohelix/retail-ops:ro
+  environment:
+    <<: *models
+    BOOTSTRAP_CONFIG_FILE: /etc/evohelix/retail-ops/bootstrap_baseline.json
+
+services:
+  orders-server:
+    image: python:3.12-slim
+    volumes: ["../datasets/retail-ops:/app/retail-ops:ro"]
+    command: ["python", "/app/retail-ops/orders_server.py", "--host", "0.0.0.0", "--port", "8083"]
+    ports: ["127.0.0.1:${ORDERS_HOST_PORT:-28093}:8083"]
+
+  optimizer:
+    ports: ["127.0.0.1:${OPTIMIZER_HOST_PORT:-28091}:8091"]
+    environment:
+      OPTIMIZER_LLM_URL: http://inference-proxy:8089/v1
+      OPTIMIZER_LLM_MODEL: deepseek-chat
+      OPTIMIZER_WAIT_RELEASE: "true"
+      OPTIMIZER_JOB_TIMEOUT: "1800"
+
+  replay-proxy:
+    volumes: !override ["../datasets/retail-ops:/etc/evohelix/retail-ops:ro"]
+    environment:
+      TOOL_POLICIES_FILE: /etc/evohelix/retail-ops/tool_policies.json
+      TOOLS_URL: http://orders-server:8083
+
+  scheduler: *scheduler
+  scheduler-peer: *scheduler
+  inference-proxy:
+    environment: *models
+  model-consumer:
+    environment: *models
+  release-controller:
+    environment:
+      REQUIRE_JUDGE_CALIBRATION: "true"
+  worker:
+    environment:
+      <<: *models
+      TARGET_AGENT_URL: http://agent:8082
+      WORKER_SLOTS: "6"
+  gateway: &gateway
+    environment:
+      UPSTREAM_URL: http://agent:8082/v1/agent
+      DEFAULT_MODEL: deepseek-chat
+  gateway-b: *gateway
+  benchmark-service:
+    environment:
+      ONLINE_EVAL_ENABLED: "true"
+      ONLINE_EVAL_SAMPLE_RATE: "0.05"
+      ONLINE_EVAL_CANDIDATE_SAMPLE_RATE: "0.20"
+      ONLINE_EVAL_JUDGE_MODEL: deepseek-chat
+      ONLINE_EVAL_RUBRIC_FILE: /etc/evohelix/online-rubric.example.json
+      OPTIMIZER_URL: http://optimizer:8091

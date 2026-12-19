@@ -1,0 +1,12 @@
+[
+  {
+    "id": "deepseek-chat",
+    "provider": "deepseek",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "rpm": 120,
+    "tpm": 300000,
+    "input_price_per_million_micros": 270000,
+    "output_price_per_million_micros": 1100000
+  }
+]
