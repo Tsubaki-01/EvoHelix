@@ -243,6 +243,33 @@ services:
     volumes: [gateway-b-data:/tmp/evohelix]
     ports: ["8090:8080"]
 
+  console:
+    image: evohelix/console:local
+    build: {context: .., dockerfile: deploy/console.Dockerfile}
+    restart: on-failure
+    depends_on:
+      gateway: {condition: service_started}
+      scheduler: {condition: service_started}
+      release-controller: {condition: service_started}
+      benchmark-service: {condition: service_started}
+      replay-proxy: {condition: service_started}
+      inference-proxy: {condition: service_started}
+      prometheus: {condition: service_started}
+    environment:
+      LISTEN_ADDR: ":8095"
+      CONSOLE_STATIC_DIR: /srv/console
+      CONSOLE_API_TOKEN: ${CONSOLE_API_TOKEN:-}
+      CONSOLE_READ_ONLY: ${CONSOLE_READ_ONLY:-false}
+      GRAFANA_URL: ${GRAFANA_URL:-http://localhost:3000}
+      SCHEDULER_URL: http://scheduler:8081
+      RELEASE_CONTROLLER_URL: http://release-controller:8088
+      BENCHMARK_SERVICE_URL: http://benchmark-service:8086
+      GATEWAY_URL: http://gateway:8080
+      REPLAY_PROXY_URL: http://replay-proxy:8084
+      INFERENCE_PROXY_URL: http://inference-proxy:8089
+      PROMETHEUS_URL: http://prometheus:9090
+    ports: ["8095:8095"]
+
   kafka-exporter:
     image: danielqsj/kafka-exporter:v1.8.0
     command: ["--kafka.server=kafka:9092"]

@@ -19,3 +19,5 @@ services:
     ports: !override ["28089:8089"]
   gateway-b:
     ports: !override ["28090:8080"]
+  console:
+    ports: !override ["28095:8095"]
