@@ -448,3 +448,58 @@ metadata: {name: trace-ingester, namespace: evohelix}
 spec:
   minAvailable: 1
   selector: {matchLabels: {app: trace-ingester}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: console, namespace: evohelix}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: console}}
+  template:
+    metadata: {labels: {app: console}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: console
+          image: evohelix/console:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: OTEL_SERVICE_NAME, value: console}
+            - {name: LISTEN_ADDR, value: ":8095"}
+            - {name: CONSOLE_STATIC_DIR, value: /srv/console}
+            - {name: SCHEDULER_URL, value: "http://scheduler:8081"}
+            - {name: RELEASE_CONTROLLER_URL, value: "http://release-controller:8088"}
+            - {name: BENCHMARK_SERVICE_URL, value: "http://benchmark-service:8086"}
+            - {name: GATEWAY_URL, value: "http://gateway:8080"}
+            - {name: REPLAY_PROXY_URL, value: "http://replay-proxy:8084"}
+            - {name: INFERENCE_PROXY_URL, value: "http://inference-proxy:8089"}
+            - {name: PROMETHEUS_URL, value: "http://prometheus:9090"}
+          ports: [{name: http, containerPort: 8095}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: console, namespace: evohelix}
+spec:
+  selector: {app: console}
+  ports: [{name: http, port: 8095, targetPort: http}]
