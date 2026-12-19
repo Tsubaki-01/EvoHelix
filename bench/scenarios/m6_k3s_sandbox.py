@@ -51,7 +51,7 @@ def run(r):
         apply({"apiVersion": "v1", "kind": "Service", "metadata": metadata, "spec": {"ports": [{"port": port}]}})
         apply({"apiVersion": "v1", "kind": "Endpoints", "metadata": metadata,
                "subsets": [{"addresses": [{"ip": address}], "ports": [{"port": port}]}]})
-    for file in ("access.yaml", "sandbox-policy.yaml", "evaluation.yaml"):
+    for file in ("access.yaml", "sandbox-policy.yaml", "config.yaml", "evaluation.yaml"):
         k("apply", "-f", K8S/file)
     r.compose("stop", "worker", "scheduler", "scheduler-peer")
     previous_port = r.ports["scheduler"]
