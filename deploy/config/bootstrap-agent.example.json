@@ -1,6 +1,44 @@
 {
   "model": "deepseek-chat",
   "payload": {
-    "system": "Answer order questions using the order details returned by get_order."
+    "system": "Answer order questions using the order details returned by get_order.",
+    "tool_schemas": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_order",
+          "description": "Look up an order by its ID.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "order_id"
+            ]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "refund_order",
+          "description": "Request a refund for an order by its ID.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "order_id"
+            ]
+          }
+        }
+      }
+    ]
   }
 }

@@ -1,0 +1,34 @@
+x-build: &build
+  context: ..
+  dockerfile: examples/Dockerfile
+
+x-keys: &keys
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+
+services:
+  agent:
+    build: *build
+    command: ["python", "examples/mini-swe-adapter/adapter.py"]
+    environment:
+      <<: *keys
+      PORT: "8082"
+      ONLINE_LLM_BASE_URL: ${ONLINE_LLM_BASE_URL:-https://api.deepseek.com/v1}
+      ONLINE_LLM_API_KEY: ${ONLINE_LLM_API_KEY:-}
+      ONLINE_LLM_API_KEY_ENV: ${ONLINE_LLM_API_KEY_ENV:-DEEPSEEK_API_KEY}
+      REPLAY_PROXY_URL: ${REPLAY_PROXY_URL:-http://replay-proxy:8084}
+
+  optimizer:
+    build: *build
+    command: ["python", "examples/reflective-optimizer/optimizer.py"]
+    environment:
+      <<: *keys
+      PORT: "8091"
+      OPTIMIZER_LLM_URL: ${OPTIMIZER_LLM_URL-http://inference-proxy:8089/v1}
+      OPTIMIZER_LLM_MODEL: ${OPTIMIZER_LLM_MODEL:-deepseek-chat}
+      OPTIMIZER_LLM_API_KEY: ${OPTIMIZER_LLM_API_KEY:-}
+      OPTIMIZER_LLM_API_KEY_ENV: ${OPTIMIZER_LLM_API_KEY_ENV:-}
+      OPTIMIZER_WAIT_RELEASE: ${OPTIMIZER_WAIT_RELEASE:-false}
+      OPTIMIZER_POLL_INTERVAL: ${OPTIMIZER_POLL_INTERVAL:-0.5}
+      OPTIMIZER_JOB_TIMEOUT: ${OPTIMIZER_JOB_TIMEOUT:-300}
