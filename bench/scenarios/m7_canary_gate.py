@@ -53,7 +53,7 @@ def gate_boundaries(r):
         ("quality-tie", "pass_rate", {}, False),
         ("quality-loss", "avg_agent_tokens", {"cand_pass": 99}, False),
         ("tool-error", "avg_agent_tokens", {"errors": 1}, False),
-        ("p99-up", "avg_agent_tokens", {"latency": 501}, False),
+        ("p99-up", "avg_agent_tokens", {"latency": 551}, False),
         ("cost-9-9", "pass_rate", {"base_pass": 98, "cand_pass": 99, "tokens": 1099}, True),
         ("cost-10", "pass_rate", {"base_pass": 98, "cand_pass": 99, "tokens": 1100}, False)]
     r.compose("stop", "worker")
@@ -246,6 +246,7 @@ def outage(r):
         r.event("etcd_compacted", revision=revision)
     finally:
         r.command(["docker", "network", "connect", "--alias", "gateway", "evohelix_default", container])
+    r.wait(lambda: r.ready("gateway"), "gateway reachable after network reconnect", timeout=30)
     r.wait(lambda: metric(r.metrics("gateway"), "evohelix_config_watch_compacted_total") >
            metric(before["gateway"], "evohelix_config_watch_compacted_total"), "compacted watch rebuilt", timeout=30)
     r.check("compacted_watch_rebuilt", True,

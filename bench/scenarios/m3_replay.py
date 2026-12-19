@@ -115,7 +115,7 @@ def run(r):
                 raise
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         futures = [pool.submit(record_case, i) for i in range(32)]
-        time.sleep(.1)
+        r.wait(lambda: len(accepted) >= 4, "concurrent recordings started committing", timeout=10, interval=.02)
         r.api("replay-proxy", f"/recordings/{race_set}/seal", {})
         for future in futures:
             future.result()
