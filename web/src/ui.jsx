@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef } from 'react';
-import { AlertCircle, ArrowUpRight, Construction, X } from 'lucide-react';
+import { AlertCircle, ArrowUpRight, GitFork, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { getRoute } from './api/release';
 
@@ -73,7 +73,7 @@ export function ErrorBanner({ error, label }) {
   );
 }
 
-export function Overlay({ title, close, drawer, children }) {
+export function Overlay({ title, close, drawer, wide, children }) {
   const { t } = useUI();
   const dialog = useRef(null);
   useEffect(() => {
@@ -85,7 +85,7 @@ export function Overlay({ title, close, drawer, children }) {
     <dialog
       ref={dialog}
       aria-label={title}
-      className={drawer ? 'drawer' : 'modal'}
+      className={drawer ? (wide ? 'drawer wide' : 'drawer') : 'modal'}
       onCancel={close}
       onClick={(event) => {
         if (event.target === dialog.current) close();
@@ -114,18 +114,51 @@ export function Fields({ items }) {
   );
 }
 
-export function Placeholder({ title, id, resource }) {
+export function ActiveRoute() {
   const { t } = useUI();
+  const { data: route, error } = useActiveRoute();
+  const ratio = route?.canary_ratio;
   return (
-    <section className="panel placeholder">
-      <Construction />
-      <h1>{title}</h1>
-      {id && (
-        <code>
-          {resource} / {id}
-        </code>
-      )}
-      <p>{t('此工作区正在开发中', 'This workspace is under development.')}</p>
+    <section className="panel">
+      <div className="route">
+        <h2>
+          <GitFork />
+          {t('当前路由', 'Active route')}
+        </h2>
+        <div>
+          <small>{t('稳定版本', 'Stable')}</small>
+          <code>{route?.stable_version || '—'}</code>
+        </div>
+        <div>
+          <small>{t('灰度版本', 'Canary')}</small>
+          <code>{route?.canary_version || '—'}</code>
+        </div>
+        <div>
+          <small>{t('灰度流量', 'Canary traffic')}</small>
+          <div className="row">
+            <div className="track">
+              <i style={{ width: (ratio || 0) + '%' }} />
+            </div>
+            <code>{ratio == null ? '—' : ratio + '%'}</code>
+          </div>
+        </div>
+        <div>
+          <small>{t('代次', 'Generation')}</small>
+          <code>{route?.generation ?? '—'}</code>
+        </div>
+        <div>
+          <small>{t('发布 ID', 'Release ID')}</small>
+          {route?.release_id ? (
+            <a href={'#/releases/' + encodeURIComponent(route.release_id)}>
+              {route.release_id}
+              <ArrowUpRight />
+            </a>
+          ) : (
+            '—'
+          )}
+        </div>
+      </div>
+      <ErrorBanner error={error} label="GET /route" />
     </section>
   );
 }

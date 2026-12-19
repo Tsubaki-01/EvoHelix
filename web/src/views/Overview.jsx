@@ -1,68 +1,10 @@
 import { useQueries, useQuery } from '@tanstack/react-query';
-import {
-  Activity,
-  ArrowUpRight,
-  Clock3,
-  Database,
-  GitFork,
-  RadioTower,
-  ShieldAlert,
-  Sparkles,
-} from 'lucide-react';
+import { Activity, Clock3, Database, RadioTower, ShieldAlert, Sparkles } from 'lucide-react';
 import { metricQuery, overviewKeys } from '../api/metrics';
 import { promTargets } from '../api/prom';
-import { ErrorBanner, PageHead, useActiveRoute, useUI } from '../ui';
+import { ErrorBanner, PageHead, ActiveRoute, useUI } from '../ui';
 import { bytes, MetricCard, number } from '../components/Charts';
 import LiveTopology from '../components/LiveTopology';
-
-function ActiveRoute() {
-  const { t } = useUI();
-  const { data: route, error } = useActiveRoute();
-  const ratio = route?.canary_ratio;
-  return (
-    <section className="panel">
-      <div className="route">
-        <h2>
-          <GitFork />
-          {t('当前路由', 'Active route')}
-        </h2>
-        <div>
-          <small>{t('稳定版本', 'Stable')}</small>
-          <code>{route?.stable_version || '—'}</code>
-        </div>
-        <div>
-          <small>{t('灰度版本', 'Canary')}</small>
-          <code>{route?.canary_version || '—'}</code>
-        </div>
-        <div>
-          <small>{t('灰度流量', 'Canary traffic')}</small>
-          <div className="row">
-            <div className="track">
-              <i style={{ width: (ratio || 0) + '%' }} />
-            </div>
-            <code>{ratio == null ? '—' : ratio + '%'}</code>
-          </div>
-        </div>
-        <div>
-          <small>{t('代次', 'Generation')}</small>
-          <code>{route?.generation ?? '—'}</code>
-        </div>
-        <div>
-          <small>{t('发布 ID', 'Release ID')}</small>
-          {route?.release_id ? (
-            <a href={'#/releases/' + encodeURIComponent(route.release_id)}>
-              {route.release_id}
-              <ArrowUpRight />
-            </a>
-          ) : (
-            '—'
-          )}
-        </div>
-      </div>
-      <ErrorBanner error={error} label="GET /route" />
-    </section>
-  );
-}
 
 export default function Overview() {
   const { t, connected } = useUI();

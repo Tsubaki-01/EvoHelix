@@ -548,8 +548,7 @@ nav a[aria-current]::after {
 .pad {
   padding: 18px;
 }
-.empty,
-.placeholder {
+.empty {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -561,18 +560,11 @@ nav a[aria-current]::after {
   min-height: 110px;
   padding: 16px;
 }
-.empty svg.lucide,
-.placeholder svg.lucide {
+.empty svg.lucide {
   height: 30px;
   width: 30px;
   stroke-width: 1.45;
   color: var(--plot-muted);
-}
-.placeholder {
-  min-height: 350px;
-}
-.placeholder h1 {
-  color: var(--text-primary);
 }
 .route {
   display: grid;
@@ -856,12 +848,14 @@ body:has(dialog[open]) {
   max-height: 100%;
   margin: 0 0 0 auto;
 }
-.drawer section {
+.drawer > section {
   min-height: 100%;
 }
-.drawer .panel-head {
+.drawer > section > .panel-head {
   position: sticky;
   top: 0;
+  z-index: 1;
+  overflow-wrap: anywhere;
   background: var(--bg-surface);
 }
 .toasts {
@@ -1148,5 +1142,385 @@ body:has(dialog[open]) {
   }
   h1 {
     font-size: 22px;
+  }
+}
+
+/* Evaluation, experiments and releases */
+.flow,
+.workspace-tabs,
+.plot-options,
+.outcomes,
+.operations {
+  flex-wrap: wrap;
+}
+.workspace-tabs {
+  max-width: 100%;
+}
+.compare-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 12px;
+  align-items: end;
+}
+.pair-fields,
+.comparison,
+.job-cards,
+.diagnostics,
+.calibrations,
+.catalog {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.comparison .pad > strong {
+  color: var(--ink-accent);
+  font: 600 24px var(--font-mono);
+}
+.comparison .panel:last-child strong {
+  color: var(--accent-secondary);
+}
+.comparison .fields {
+  margin-top: 14px;
+}
+.comparison .object-link {
+  max-width: 60%;
+}
+.comparison .panel-head h2 {
+  white-space: nowrap;
+}
+.outcomes,
+.plot-options,
+.checks {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.outcomes,
+.operations {
+  padding: 14px 16px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.outcomes b {
+  color: var(--text-primary);
+  font: 600 14px var(--font-mono);
+  margin-left: 6px;
+}
+.stat-test {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 14px;
+}
+.stat-test > .fields,
+.job-cards,
+.wide > section > .stack > .fields {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.job-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.job-progress .track {
+  width: 82px;
+}
+.job-progress .track i {
+  background: var(--accent-primary);
+}
+.drawer.wide {
+  width: min(1010px, 100vw);
+}
+.modal:has(.workspace-form) {
+  width: min(560px, 94vw);
+}
+.workspace-form textarea,
+.json-editor {
+  font: 12px/1.6 var(--font-mono);
+}
+.workspace-form summary {
+  color: var(--ink-accent);
+}
+.modal:has(.danger) > section > .panel-head,
+button.rollback {
+  color: var(--ink-fail);
+  border-color: var(--status-fail-border);
+  background: var(--status-fail-soft);
+}
+button.danger,
+button.danger:hover:not(:disabled),
+button.rollback:hover:not(:disabled) {
+  color: white;
+  background: #b42323;
+  border-color: transparent;
+}
+.diagnostics {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.diagnostics h3 {
+  margin-bottom: 8px;
+}
+.diagnostics details {
+  margin-block: 6px;
+  overflow-wrap: anywhere;
+}
+.wrap-cell {
+  white-space: normal;
+  min-width: 170px;
+  max-width: 320px;
+  overflow-wrap: anywhere;
+}
+.checks {
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 115px;
+  max-width: 240px;
+}
+.checks details[open] {
+  width: 210px;
+}
+.checks summary {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.object-link {
+  display: block;
+  max-width: 170px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.fields .object-link {
+  white-space: normal;
+  max-width: 100%;
+}
+.catalog {
+  grid-template-columns: minmax(230px, 1fr) minmax(0, 3fr);
+  align-items: start;
+}
+.catalog-item {
+  border: 0;
+  border-radius: 0;
+  flex-direction: column;
+  align-items: start;
+  padding: 14px 18px;
+  width: 100%;
+  gap: 3px;
+  white-space: normal;
+  text-align: left;
+}
+.catalog-item + .catalog-item {
+  border-top: 1px solid var(--border-subtle);
+}
+.catalog-item[aria-pressed='true'] {
+  box-shadow: inset 3px 0 var(--accent-primary);
+  color: var(--ink-accent);
+  background: var(--accent-primary-soft);
+}
+.cases details {
+  border-top: 1px solid var(--border-subtle);
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.line-diff {
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  margin-top: 8px;
+  overflow: auto;
+}
+.line-diff > div {
+  display: grid;
+  grid-template-columns: 38px 38px 18px minmax(0, 1fr);
+  gap: 6px;
+  padding: 2px 8px;
+  font: 12px/1.7 var(--font-mono);
+}
+.line-diff span {
+  text-align: right;
+  color: var(--text-muted);
+  border-right: 1px solid var(--border-subtle);
+  padding-right: 6px;
+  user-select: none;
+}
+.line-diff code {
+  white-space: pre-wrap;
+}
+.dataset-search {
+  max-width: 450px;
+}
+.plot-options label:not(.check) {
+  display: flex;
+  align-items: center;
+}
+.plot-options select,
+.panel-head select {
+  width: auto;
+}
+.scatter-scroll {
+  overflow: auto;
+}
+.scatter {
+  position: relative;
+  max-width: 1120px;
+  min-width: 610px;
+  margin: 16px auto 0;
+}
+.scatter svg {
+  width: 100%;
+  display: block;
+}
+.scatter text {
+  font: 11px var(--font-mono);
+  fill: var(--text-muted);
+}
+.experiment-point {
+  cursor: pointer;
+}
+.experiment-point:hover,
+.experiment-point:focus-visible {
+  filter: drop-shadow(0 1px 4px var(--accent-primary));
+}
+.point-label {
+  position: absolute;
+  padding: 10px 14px;
+  max-width: 230px;
+  background: var(--bg-surface);
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--card-shadow);
+  pointer-events: none;
+  font: 12px/1.7 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.scatter-key {
+  justify-content: center;
+  padding: 12px;
+}
+.scatter-key span:first-child b {
+  color: var(--accent-primary);
+}
+.scatter-key span:nth-child(2) b {
+  color: var(--accent-secondary);
+}
+.calibrations {
+  grid-template-columns: repeat(auto-fit, minmax(min(375px, 100%), 1fr));
+}
+.confusion td,
+.confusion th {
+  text-align: center;
+}
+.operations.manual {
+  background: var(--accent-primary-soft);
+  border: 1px solid var(--accent-primary);
+}
+.lifecycle {
+  display: flex;
+  overflow: auto;
+  padding: 12px 0;
+}
+.lifecycle div {
+  flex: 1;
+  min-width: max-content;
+  color: var(--text-muted);
+  padding-inline: 9px;
+  text-align: center;
+  font: 12px var(--font-mono);
+  position: relative;
+}
+.lifecycle div:before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 7px;
+  border-top: 2px solid var(--border-strong);
+}
+.lifecycle div:first-child:before {
+  left: 50%;
+}
+.lifecycle div:last-child:before {
+  right: 50%;
+}
+.lifecycle i {
+  position: relative;
+  display: block;
+  width: 16px;
+  height: 16px;
+  margin: 0 auto 9px;
+  background: var(--bg-surface);
+  border: 4px solid var(--border-strong);
+  border-radius: 50%;
+}
+.lifecycle .current {
+  color: var(--ink-accent);
+}
+.lifecycle .current i {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 5px var(--accent-primary-soft);
+}
+.lifecycle .done {
+  color: var(--ink-pass);
+}
+.lifecycle .done i {
+  border-color: var(--status-pass);
+  background: var(--status-pass);
+}
+.lifecycle .stopped {
+  color: var(--ink-fail);
+}
+.lifecycle .stopped i {
+  border-color: var(--status-fail);
+}
+.timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0 24px;
+}
+.timeline li {
+  position: relative;
+  padding: 14px 18px;
+  border-left: 1px solid var(--border-subtle);
+  font-size: 13px;
+}
+.timeline li:before {
+  content: '';
+  position: absolute;
+  left: -5px;
+  top: 22px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+}
+.timeline p {
+  margin-top: 6px;
+  font-size: 12px;
+}
+@media (max-width: 760px) {
+  .catalog,
+  .diagnostics,
+  .comparison,
+  .compare-form {
+    grid-template-columns: 1fr;
+  }
+  .job-cards,
+  .stat-test > .fields,
+  .wide > section > .stack > .fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .workspace-tabs button {
+    white-space: normal;
+  }
+  .plot-options {
+    gap: 5px;
+  }
+  .plot-options select {
+    padding: 5px;
+  }
+  .line-diff > div {
+    grid-template-columns: 24px 24px 10px minmax(0, 1fr);
+  }
+  .workspace-form .pair-fields {
+    grid-template-columns: 1fr;
   }
 }

@@ -13,6 +13,7 @@ export const draftRubrics = (body) => post('/datasets/draft-rubrics', body);
 export const mineBenchmark = (body) => post('/benchmark/mine', body);
 export const getJobDiagnostics = (job, signal) => get('/jobs/' + id(job) + '/diagnostics', {}, signal);
 export const listExperiments = (params, signal) => get('/experiments', params, signal);
+export const getExperiment = (exp, signal) => get('/experiments/' + id(exp), {}, signal);
 export const createExperiment = (body) => post('/experiments', body);
 export const updateExperiment = (exp, body) =>
   apiFetch(base + '/experiments/' + id(exp), { method: 'PATCH', body });
