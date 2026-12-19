@@ -87,12 +87,12 @@ python deploy/k8s/apply.py
 
 For a full Kubernetes deployment backed by managed PostgreSQL, Kafka, Redis, etcd, and MinIO:
 
-1. Update `ConfigMap/eval-services` in `deploy/k8s/base/evaluation.yaml` (or replace sensitive fields with a Kubernetes `Secret`) with your cluster endpoints, credentials, `TARGET_AGENT_URL`, `UPSTREAM_URL`, and optional `MODELS_CONFIG`.
+1. Update `ConfigMap/evohelix-config` in `deploy/k8s/base/config.yaml` (`models.json`, `tools.json`, `bootstrap-agent.json`) and `ConfigMap/eval-services` in `deploy/k8s/base/evaluation.yaml` (or replace sensitive API keys and DB credentials with a Kubernetes `Secret`) with your cluster endpoints, `TARGET_AGENT_URL`, `UPSTREAM_URL`, and `TOOLS_URL`.
 2. Update `triggers[1].metadata.bootstrapServers` in `deploy/k8s/base/scaler.yaml` to match your Kafka bootstrap address.
 3. Apply the Kustomize bundle directly (or the `gvisor` overlay when a gVisor `RuntimeClass` is installed):
 
 ```bash
-# Preview rendered manifests (39 resources)
+# Preview rendered manifests (40 resources)
 kubectl kustomize deploy/k8s
 
 # Apply full-stack base bundle

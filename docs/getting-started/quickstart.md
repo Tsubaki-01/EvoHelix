@@ -21,7 +21,7 @@ This tutorial brings up the full **EvoHelix** local stack with Docker Compose an
 
 ## Step 1: Start the Local Stack
 
-Clone the repository and launch the middleware stack (`deploy/docker-compose.yml`) together with the EvoHelix services (`deploy/apps.yml`).
+Clone the repository and launch the middleware stack (`deploy/docker-compose.yml`) together with the EvoHelix services (`deploy/apps.yml`). Pass `--profile testbed` to include the local protocol doubles (`mock-llm`, `demo-tools`, `mock-agent`) used by this walkthrough; omit `--profile testbed` and pass `--env-file deploy/.env` (from [`deploy/.env.example`](../../deploy/.env.example)) when connecting your own external Agent, tools, and LLM providers.
 
 ### Linux / macOS
 
@@ -29,7 +29,7 @@ Clone the repository and launch the middleware stack (`deploy/docker-compose.yml
 git clone https://github.com/Tsubaki-01/EvoHelix.git
 cd EvoHelix
 
-docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
+docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 ```
 
 Default host ports: `gateway=8080`, `scheduler=8081`, `mock-agent=8082`, `demo-tools=8083`, `replay-proxy=8084`, `benchmark-service=8086`, `model-consumer=8087`, `release-controller=8088`, `inference-proxy=8089`, `gateway-b=8090`, `mock-llm=18080`.
@@ -39,7 +39,7 @@ Default host ports: `gateway=8080`, `scheduler=8081`, `mock-agent=8082`, `demo-t
 Windows Hyper-V / WinNAT commonly reserves TCP ports inside `8080–8090`. Add `-f deploy/compose.windows.yml` to remap host ports to `28080–28090` while keeping internal container ports unchanged inside `evohelix_default`:
 
 ```powershell
-docker compose -p evohelix `
+docker compose --profile testbed -p evohelix `
   -f deploy/docker-compose.yml `
   -f deploy/apps.yml `
   -f deploy/compose.windows.yml up -d --build
@@ -48,7 +48,7 @@ docker compose -p evohelix `
 Verify that all core services are running and init jobs exited cleanly:
 
 ```bash
-docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml ps
+docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml ps
 ```
 
 In the commands below, set shell variables matching your port layout:
@@ -224,10 +224,10 @@ curl -s "$RELEASE/releases/<RELEASE_ID>"
 
 ```bash
 # Stop containers while preserving volumes
-docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml down
+docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml down
 
 # Stop containers and wipe local data volumes for a fresh start
-docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml down -v
+docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml down -v
 ```
 
 ---

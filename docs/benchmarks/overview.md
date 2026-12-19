@@ -90,8 +90,8 @@ Running full-scale stress suites uncovered four genuine production bottlenecks, 
 ## 5. Reproducing the Suites
 
 ```bash
-# 1. Start the full stack (add -f deploy/compose.windows.yml on Windows)
-docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
+# 1. Start the full local testbed stack (add -f deploy/compose.windows.yml on Windows)
+docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 
 # 2. Verify Go unit, AST architecture, Double-SPI & Go+Python RSI tests, and Python suites
 go test -race -count=1 ./...

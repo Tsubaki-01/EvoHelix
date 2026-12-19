@@ -52,11 +52,11 @@ go test -run=^$ -bench=. -benchmem ./internal/collector ./internal/inference ./i
 Start the local Compose stack:
 
 ```bash
-# Linux / macOS
-docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
+# Linux / macOS (with local testbed doubles)
+docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 
 # Windows (avoids WinNAT reserved ports 8080-8090)
-docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
+docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
 ```
 
 Run the relevant benchmark/chaos suite (use `--quick` for fast local iteration; full-scale runs are required before updating published metrics):

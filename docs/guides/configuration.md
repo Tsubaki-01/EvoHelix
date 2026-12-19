@@ -38,7 +38,8 @@ Shared across all services that connect to infrastructure backends:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `:8080` | HTTP listen address (`/v1/agent`, `/v1/feedback`, `/metrics`) |
-| `UPSTREAM_URL` | `http://localhost:8082/v1/agent` | Downstream online Agent HTTP/SSE endpoint (Compose defaults to the `testbed mock-agent` online test double; point to your external online Agent in production) |
+| `UPSTREAM_URL` | `http://localhost:8082/v1/agent` | Downstream online Agent HTTP/SSE endpoint (point to your external online Agent; Compose defaults to `http://mock-agent:8082/v1/agent` when running `--profile testbed`) |
+| `DEFAULT_MODEL` | `""` *(none)* | Optional fallback `X-Config-Model` header value when neither the active etcd route nor the request specifies a model |
 | `COLLECTOR_MODE` | `optimized` | Collector mode (`optimized`, `on`, or `off`; invalid values fail fast on startup; `off` disables trace capture for A/B overhead benchmarks) |
 | `COLLECTOR_BUDGET_BYTES` | `268435456` (`256 MiB`) | Positive `int64` hard byte ceiling for in-memory trace capture; top `10%` is reserved for high-priority anomalies |
 | `WAL_DIR` | `var/gateway-wal` | Local directory for crash-safe framed binary WAL segments (`512 MiB` max, `128 MiB` high-priority reserve) |
@@ -54,8 +55,9 @@ Shared across all services that connect to infrastructure backends:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `:8089` | HTTP listen address (`/v1/chat/completions`, `/v1/embeddings`, `/internal/executions/{id}/usage`, `/metrics`, `/healthz`, `/readyz`) |
-| `MODELS_CONFIG` | `""` *(built-in local models)* | JSON array of `model.Spec` entries including per-million token pricing (`input_price_per_million_micros`, `output_price_per_million_micros`) |
-| `MODEL_BASE_URL` | `http://localhost:18080/v1` | Fallback provider URL when `MODELS_CONFIG` is unset |
+| `MODELS_CONFIG_FILE` | `""` *(required unless `MODELS_CONFIG` is set)* | Path to a JSON array of `model.Spec` entries (mounted at `/etc/evohelix/*.json` in Compose and K8s; see Section 3) |
+| `MODELS_CONFIG` | `""` *(overrides `MODELS_CONFIG_FILE`)* | Optional inline JSON array of `model.Spec` entries taking precedence over `MODELS_CONFIG_FILE` (useful for temporary overrides and benchmark sweeps) |
+| `MODEL_BASE_URL` | `""` | Optional fallback OpenAI-compatible provider base URL for `model.Spec` entries omitting `base_url` |
 | `REPLY_SYNC_PARTITIONS` / `REPLY_EVAL_PARTITIONS` | `2` / `2` | Positive partition counts for `llm.reply.events` (`[0, sync)` synchronous HTTP replies, `[sync, sync+eval)` async worker Judge replies; keep Kafka topic partition count and KEDA `partitionLimitation` aligned if changed) |
 
 ### `cmd/replay-proxy`
@@ -64,7 +66,7 @@ Shared across all services that connect to infrastructure backends:
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `:8084` | HTTP listen address (`/tools/{name}`, `/recordings/{set}/seal`, `/v2/executions/{id}/writes`, `/metrics`, `/healthz`, `/readyz` with Redis ping) |
 | `TOOLS_URL` | `http://localhost:8083` | Live downstream tool backend base URL (used in `record` mode and `L3_live_read` fallback) |
-| `TOOL_POLICIES_FILE` | `""` *(built-in defaults)* | Path to JSON tool policies file (see Section 4 below) |
+| `TOOL_POLICIES_FILE` | `""` *(required)* | Path to a non-empty JSON array of `ToolPolicy` definitions (fail-fast if unset, empty, or containing duplicate tool names; see Section 4) |
 | `REPLAY_STATE_TTL` | `2h` | Positive Go duration TTL for shared Redis replay state (`replay:overlay:{id}` and `replay:audit:{id}`), renewed on every write |
 
 ### `cmd/scheduler`
@@ -72,6 +74,8 @@ Shared across all services that connect to infrastructure backends:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `:8081` | HTTP listen address (`/datasets/{version}`, `/configs/{version}`, `/jobs`, `/jobs/{id}`, `/metrics`) |
+| `MODELS_CONFIG_FILE` / `MODELS_CONFIG` | `""` *(required)* | Model registry JSON file or inline JSON (validates `BOOTSTRAP_CONFIG_FILE` and builds Kafka eval topic topology) |
+| `BOOTSTRAP_CONFIG_FILE` | `""` *(optional)* | Path to a `protocol.ConfigEnvelope` JSON file seeded into etcd `stable` on fresh clusters via `EnsureDefault` (model must exist in the model registry) |
 | `SANDBOX_ENABLED` | `false` | Enable Kubernetes `SharedInformer` Warm Pod Pool reconciler under scheduler leader |
 | `SANDBOX_NAMESPACE` | `evohelix-sandboxes` | Target namespace for isolated sandbox pods |
 | `SANDBOX_IMAGE` | `evohelix/sandbox:local` | Container image for sandbox pods |
@@ -107,7 +111,7 @@ Shared across all services that connect to infrastructure backends:
 | `MODEL_CONSUMER_ADDR` | `:8087` | Prometheus `/metrics` HTTP listen address |
 | `MODEL_TOTAL_SLOTS` | `100` | Maximum concurrent in-flight upstream HTTP calls per model pool |
 | `MODEL_ONLINE_MAX_SLOTS` | `90` | Upper concurrency cap for `online` lane; `MODEL_TOTAL_SLOTS - MODEL_ONLINE_MAX_SLOTS` (`10`) is guaranteed floor for `eval` |
-| `MODELS_CONFIG` | `""` *(built-in local models)* | JSON array of `model.Spec` entries (see Section 3 below) |
+| `MODELS_CONFIG_FILE` / `MODELS_CONFIG` | `""` *(required)* | Model registry JSON file or inline JSON (see Section 3 below) |
 | `REPLY_SYNC_PARTITIONS` / `REPLY_EVAL_PARTITIONS` | `2` / `2` | Must match `cmd/inference-proxy` and `cmd/worker` partition layout on `llm.reply.events` |
 
 ### `cmd/release-controller`
@@ -142,7 +146,7 @@ Shared across all services that connect to infrastructure backends:
 | `ONLINE_EVAL_ENABLED` | `false` | Enable independent Kafka consumer group `evohelix-online-eval` on `prod.traces` |
 | `ONLINE_EVAL_SAMPLE_RATE` | `0.05` | Deterministic steady-state / control trace sampling fraction in `[0, 1]` for online semantic evaluation |
 | `ONLINE_EVAL_CANDIDATE_SAMPLE_RATE` | `0.20` | Deterministic elevated sampling fraction in `[0, 1]` applied when `ev.Cohort == "candidate"` (`max(sample_rate, candidate_sample_rate)`) so low-ratio canaries clear `semantic_min_samples` (`20`) without raising steady-state LLM Judge cost |
-| `ONLINE_EVAL_JUDGE_MODEL` | `gpt4o` | Judge model ID for optional domain static Rubric evaluation on sampled online traces |
+| `ONLINE_EVAL_JUDGE_MODEL` | `""` | Judge model ID for optional domain static Rubric evaluation on sampled online traces (**required** when `ONLINE_EVAL_RUBRIC_FILE` is set) |
 | `ONLINE_EVAL_RUBRIC_FILE` | `""` *(deterministic health only)* | Optional JSON array file of `protocol.RubricItem` evaluated on sampled online traces |
 
 ### `cmd/testbed` (`mock-llm`, `demo-tools`, `mock-agent`, `mock-optimizer`)
@@ -150,47 +154,71 @@ Shared across all services that connect to infrastructure backends:
 | Variable | Default | Mode | Description |
 | :--- | :--- | :--- | :--- |
 | `TESTBED_MODE` | *(CLI arg 1)* | All | Subcommand fallback (`mock-llm`, `demo-tools`, `mock-agent`, `mock-optimizer`) |
-| `MOCK_ADDR` | `:8080` | `mock-llm` | HTTP listen address (`/v1/chat/completions`, `/metrics`) |
+| `MOCK_ADDR` | `:8080` | `mock-llm` | HTTP listen address (`/v1/chat/completions`, `/v1/embeddings`, `/metrics`) |
 | `MOCK_LOG_MESSAGES` | `false` | `mock-llm` | Log full request message arrays for debugging |
-| `MOCK_GPT4O_RPM` / `MOCK_GPT4O_TPM` | `6000` / `600000` | `mock-llm` & `model.LoadRegistryFromEnv()` | Per-minute RPM/TPM quotas for `gpt4o` (shared via `deploy/model-quotas.env`) |
-| `MOCK_VLLM_QWEN_RPM` / `MOCK_VLLM_QWEN_TPM` | `6000` / `600000` | Same as above | Per-minute RPM/TPM quotas for `vllm-qwen` |
-| `MOCK_<MODEL>_FIRST_DELAY` | `20ms` | Same as above | Simulated TTFT before first SSE chunk (`0s` for hot-path ceiling tests) |
-| `MOCK_<MODEL>_CHUNK_DELAY` | `10ms` | Same as above | Delay between subsequent chunks |
+| `MODELS_CONFIG_FILE` / `MODELS_CONFIG` | `""` *(required)* | `mock-llm` | Model registry JSON specifying RPM/TPM quotas and optional `"first_delay"` / `"chunk_delay"` mock timings |
 | `LISTEN_ADDR` | `:8083` / `:8082` / `:8091` | `demo-tools` / `mock-agent` / `mock-optimizer` | HTTP listen address for testbed protocol doubles |
 | `MODEL_BASE_URL` / `TOOL_BASE_URL` / `REPLAY_PROXY_URL` | `http://localhost:18080/v1` / `:8083` / `:8084` | `mock-agent` | Default downstream endpoints when omitted in `InvokeRequest.Endpoints` |
 
 ---
 
-## 3. Configuring Real LLM Providers (`MODELS_CONFIG`)
+## 3. External Config Files & Real LLM Providers (`deploy/config/`, `MODELS_CONFIG_FILE`)
 
-By default, `model.LoadRegistryFromEnv()` registers two local mock models (`gpt4o` at `2,500,000` / `10,000,000` micros per 1M tokens and `vllm-qwen` at `200,000` / `600,000` micros per 1M tokens). To route `model-consumer`, `inference-proxy`, `scheduler`, and `worker` to real OpenAI-compatible providers (OpenAI, vLLM, SGLang, LiteLLM), set `MODELS_CONFIG` to a JSON array of `model.Spec` objects across those services:
+Core Go services contain **zero hardcoded mock models, tool policies, or bootstrap prompts**. Every runtime config lives in independent JSON files under [`deploy/config/`](../../deploy/config/) (mounted read-only at `/etc/evohelix` in Docker Compose and via `ConfigMap/evohelix-config` in Kubernetes):
+
+| File | Purpose |
+| :--- | :--- |
+| `deploy/config/models.local.json` / `models.example.json` | Local testbed vs. real LLM provider specs (`MODELS_CONFIG_FILE`) |
+| `deploy/config/tools.local.json` / `tools.example.json` | Replay proxy tool policies (`TOOL_POLICIES_FILE`) |
+| `deploy/config/bootstrap-agent.local.json` / `bootstrap-agent.example.json` | Optional fresh-cluster etcd `stable` seed config (`BOOTSTRAP_CONFIG_FILE`) |
+| `deploy/config/online-rubric.example.json` | Online semantic evaluation Rubric template (`ONLINE_EVAL_RUBRIC_FILE`) |
+| `deploy/.env.example` | Switchable env template for real Agent, LLM, tool, and online-eval endpoints |
+
+To connect real OpenAI-compatible providers (OpenAI, DeepSeek, OpenRouter, vLLM, SGLang), copy `deploy/.env.example` to `deploy/.env`, edit a model JSON file (zero plaintext secrets via `api_key_env`), and launch Compose **without** `--profile testbed` (starting zero mock containers):
 
 ```json
 [
   {
-    "id": "gpt4o",
+    "id": "gpt-4o-mini",
     "provider": "openai",
     "base_url": "https://api.openai.com/v1",
-    "api_key": "sk-...",
-    "rpm": 500,
-    "tpm": 300000,
-    "input_price_per_million_micros": 2500000,
-    "output_price_per_million_micros": 10000000
+    "api_key_env": "OPENAI_API_KEY",
+    "rpm": 60,
+    "tpm": 60000,
+    "input_price_per_million_micros": 150000,
+    "output_price_per_million_micros": 600000
   },
   {
-    "id": "vllm-qwen",
-    "provider": "vllm",
-    "base_url": "http://vllm-qwen.internal:8000/v1",
-    "api_key": "",
-    "rpm": 3000,
-    "tpm": 1500000,
-    "input_price_per_million_micros": 200000,
-    "output_price_per_million_micros": 600000
+    "id": "deepseek-chat",
+    "provider": "deepseek",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "rpm": 60,
+    "tpm": 60000,
+    "input_price_per_million_micros": 270000,
+    "output_price_per_million_micros": 1100000
+  },
+  {
+    "id": "claude-sonnet",
+    "provider": "openrouter",
+    "base_url": "https://openrouter.ai/api/v1",
+    "api_key_env": "OPENROUTER_API_KEY",
+    "rpm": 60,
+    "tpm": 60000,
+    "upstream_model": "anthropic/claude-3.5-sonnet",
+    "input_price_per_million_micros": 3000000,
+    "output_price_per_million_micros": 15000000
   }
 ]
 ```
 
-> **Important:** Make sure Kafka topic `llm.req.eval.<id>` exists for every registered model ID (by default `kafka-init` creates `llm.req.eval.gpt4o` and `llm.req.eval.vllm-qwen` with 4 partitions each because `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`).
+**Field semantics (`internal/model/registry.go`):**
+
+- `id`: Kafka-safe internal model identifier (`^[A-Za-z0-9._-]+$`) used for `llm.req.eval.<id>`, Redis quotas, and metrics. `kafka-init` automatically extracts every `id` from `MODELS_CONFIG_FILE` and provisions `llm.req.eval.<id>` plus `llm.reply.events` (`REPLY_SYNC_PARTITIONS + REPLY_EVAL_PARTITIONS`).
+- `upstream_model`: Optional provider model name sent in upstream `/v1/chat/completions` and `/v1/embeddings` requests (defaults to `id`; use when upstream model IDs contain `/`).
+- `api_key_env`: Environment variable name holding the provider secret. For non-`mock` providers, startup fails fast if the referenced variable is empty.
+- `first_delay` / `chunk_delay`: Optional mock latency timings accepting Go duration strings (e.g., `"20ms"`) or integer nanoseconds.
+- Precedence: inline `MODELS_CONFIG` overrides `MODELS_CONFIG_FILE`; if neither is set, services fail fast at startup.
 
 ---
 

@@ -73,20 +73,24 @@ flowchart LR
 - Go `1.23+` (only required for running Go unit tests / microbenchmarks locally)
 - Python `3.10+` (only required for running the `bench/run.py` verification suite)
 
-### 1. Start the Full Stack
+### 1. Start the Stack
 
 ```bash
 git clone https://github.com/Tsubaki-01/EvoHelix.git
 cd EvoHelix
 
-# Linux / macOS (default ports 8080-8090)
-docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
+# Local smoke/benchmark stack with built-in testbed doubles (default ports 8080-8090)
+docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
+
+# External real Agent & real LLM providers (starts zero mock containers; edit deploy/.env & deploy/config/*.json first)
+cp deploy/.env.example deploy/.env
+docker compose --env-file deploy/.env -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml up -d --build
 ```
 
 > **Windows users:** Hyper-V / WinNAT often reserves ports in `8080–8090`. Add `-f deploy/compose.windows.yml` to map services onto `28080–28090` (gateway on `:28080`, inference-proxy on `:28089`) while keeping internal container ports unchanged:
 >
 > ```powershell
-> docker compose -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
+> docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
 > ```
 
 ### 2. Verify the Metered Inference Proxy & `TargetAgent` SPI
