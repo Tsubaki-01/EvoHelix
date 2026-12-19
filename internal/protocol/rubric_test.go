@@ -164,6 +164,9 @@ func TestBuildRubricJudgeRequest(t *testing.T) {
 		}
 		prefix := "EVOHELIX_JUDGE: criteria\n"
 		system := r.Messages[0].Content
+		if r.ResponseFormat["type"] != "json_object" || !strings.Contains(strings.ToLower(system), "json") {
+			t.Fatal("DeepSeek JSON mode requires an explicit JSON instruction")
+		}
 		if len(items) == 0 {
 			if system != prefix+"Return a JSON object with a numeric score between 0 and 1." {
 				t.Fatal(system)
