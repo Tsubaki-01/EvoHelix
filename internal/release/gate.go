@@ -119,17 +119,18 @@ func EvaluateGateWithOptions(primary string, baseline, candidate []protocol.Eval
 		res.Checks["pass_at_k"] = cand.PassAtK > base.PassAtK || (primary != "pass_at_k" && cand.PassAtK == base.PassAtK)
 	}
 	res.Checks["p99_latency_ms"] = cand.P99 < base.P99 || (primary != "p99_latency_ms" && cand.P99 == base.P99)
-	if primary == "cost_micros" {
+	switch {
+	case primary == "cost_micros":
 		res.Checks["cost_micros"] = cand.CostMicros < base.CostMicros
-	} else {
-		if primary == "avg_agent_tokens" {
-			res.Checks["avg_agent_tokens"] = cand.Tokens < base.Tokens
-		} else {
-			res.Checks["avg_agent_tokens"] = 10*cand.Tokens < 11*base.Tokens
-		}
+	case primary == "avg_agent_tokens":
+		res.Checks["avg_agent_tokens"] = cand.Tokens < base.Tokens
 		if base.CostMicros > 0 {
 			res.Checks["cost_micros"] = 10*cand.CostMicros < 11*base.CostMicros
 		}
+	case base.CostMicros > 0:
+		res.Checks["cost_micros"] = 10*cand.CostMicros < 11*base.CostMicros
+	default:
+		res.Checks["avg_agent_tokens"] = 10*cand.Tokens < 11*base.Tokens
 	}
 
 	var secondary []string

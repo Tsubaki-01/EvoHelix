@@ -25,11 +25,15 @@ func TestGateCostAndSafety(t *testing.T) {
 	if got := evaluate("cost_micros"); got.Status != "GATE_REJECTED" || got.Checks["cost_micros"] {
 		t.Fatalf("tied cost: %+v", got)
 	}
-	candidate[0].Passed, candidate[0].TokenUsage = true, 100
-	for _, cost := range []int64{1099, 1100} {
-		candidate[0].CostMicros = cost
-		if got := evaluate("pass_rate"); got.Checks["cost_micros"] != (cost < 1100) || (got.Status == "READY_FOR_CANARY") != (cost < 1100) {
-			t.Fatalf("cost %d: %+v", cost, got)
+	candidate[0].Passed, candidate[0].TokenUsage = true, 120
+	for _, tc := range []struct {
+		cost   int64
+		status string
+	}{{750, "READY_FOR_CANARY"}, {1099, "READY_FOR_CANARY"}, {1100, "GATE_REJECTED"}} {
+		candidate[0].CostMicros = tc.cost
+		got := evaluate("pass_rate")
+		if _, checked := got.Checks["avg_agent_tokens"]; checked || got.Status != tc.status || got.Checks["cost_micros"] != (tc.cost < 1100) {
+			t.Fatalf("cost %d: %+v", tc.cost, got)
 		}
 	}
 	base[0].CostMicros = 0
@@ -61,7 +65,7 @@ func TestGateTrialReliability(t *testing.T) {
 	} {
 		t.Run(tc.metric+tc.base+tc.cand, func(t *testing.T) {
 			g := EvaluateGateWithTrials(tc.metric, rows(tc.base), rows(tc.cand), []string{"a", "b"}, false, 2)
-			if g.Status != tc.status || len(g.Checks) != 6 || tc.failed != "" && !strings.Contains(g.Reason, tc.failed) {
+			if g.Status != tc.status || len(g.Checks) != 5 || tc.failed != "" && !strings.Contains(g.Reason, tc.failed) {
 				t.Fatalf("gate: %+v", g)
 			}
 			if tc.status == "READY_FOR_CANARY" && (g.Wins != 1 || g.Ties != 1 || g.Losses != 0 || g.Candidate.Cases != 2 || g.Candidate.Trials != 4 ||
