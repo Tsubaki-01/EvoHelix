@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Real-LLM RSI Benchmark Datasets, Live DeepSeek Empirical Verification & Refreshed `M0–M8` Suite (`datasets/`, `deploy/config/models.deepseek.json`, `deploy/retail-ops.yml`, `bench/rsi_retail_ops.py`, `docs/benchmarks/rsi-real-llm.md`, `bench/results/REPORT.md`, `demo/`)**:
+  - Added multi-rule `datasets/retail-ops/` (24 visible, 16 disjoint L3 sealed, 16 judge calibration samples, `orders_server.py` reporting live read/write counts and seal status, `tool_policies.json`, `bootstrap_baseline.json`) and `datasets/python-fix/` (20 visible, 12 sealed) datasets with Python and Go validation suites.
+  - Added single-provider `deploy/config/models.deepseek.json`, Compose overlay `deploy/retail-ops.yml`, and stdlib runner `bench/rsi_retail_ops.py`, plus `baseline_version` separation in `examples/reflective-optimizer/optimizer.py`; archived and documented three live `deepseek-chat` empirical runs in [`docs/benchmarks/rsi-real-llm.md`](./docs/benchmarks/rsi-real-llm.md) (`16/16` Judge calibration $\kappa=1.000$, `REJECTED_SAFETY`, L3 `REJECTED_OVERFIT` `64.58 pp` gap, L3 latent safety veto catch on a `100%`-visible candidate, `+41.67 pp` / `p=0.000977` reflective improvement, and `0` live tool side effects).
+  - Re-ran full-scale `M0–M8` on the latest Double-SPI + Stateless Redis Replay + Interactive Dual-Pod Sandbox + Externalized Config architecture (`17,434 QPS` gateway ceiling / `+0.258 ms` `ΔP99`, `35,048 QPS` / `2.91 s` / `22.46×` net replay speedup, `0 / 84,652` HTTP 429s / `0.000%` neighbor attenuation, `3.469 s` fatal rollback, `0.203 s` orphan reap, `8` Prometheus targets), refreshed `bench/results/REPORT.md` and `docs/benchmarks/overview.md`, and rebuilt `demo/src/data/benchData.generated.json` via `npm run extract:strict`.
+- **Real PostgreSQL & Redis CI Storage Integration Suite (`test/storage_integration_test.go`, `.github/workflows/ci.yml`)**:
+  - Added `TestStorageIntegrationPostgres` (private isolated schema testing `workflow.Store` concurrent `Claim`/`FOR UPDATE SKIP LOCKED`, `RenewLease` Fencing CAS, `Wait`/`OutboxBridge.PublishPending`/`Resume`/`Finish`, `RecoverExpired`, zombie rejection, `AbortPendingTasks`, and `proxy.PGSetLocker` shared-vs-exclusive advisory locking via `pg_locks`) and `TestStorageIntegrationRedisQuota` (real Redis Lua RPM/TPM token buckets), wired into CI as the `integration-storage` job (`postgres:16-alpine` + `redis:7.4-alpine` under `-race`).
+
 - **Dual-Mode Python SDK, Multi-Turn ReAct Reference Agent, LLM Reflective Optimizer & Mock-Free Compose Overlay (`sdk/python/`, `examples/`, `deploy/agent.example.yml`, `test/rsi_loop_integration_test.go`)**:
   - Extended `EvoHelixAgentServer` and `ExecutionContext` with `from_online()`, `gateway_headers()`, optional `POST /v1/agent` online gateway handling (decoding base64 `X-Config-Payload` and emitting `X-Tool-Calls`/`X-Tool-Errors`/`X-Tool-Records`), plus `response_format` and Bearer `api_key` support in `chat_completions()`.
   - Added `PlatformClient.wait_job()`, `wait_release()`, `update_experiment_status()`, and `get_route()` in `sdk/python/evohelix_sdk/optimizer.py`.
@@ -89,6 +96,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Live-LLM Judge JSON Mode, Cost-First Release Gating, Workflow Metrics & Sandbox OOM Scoping (`internal/protocol/rubric.go`, `internal/release/gate.go`, `internal/workflow/store.go`, `deploy/k8s/sandbox/run.py`, `bench/scenarios/`)**:
+  - Added explicit `"JSON"` wording to `rubricJudgeInstruction` to satisfy strict OpenAI-compatible JSON mode providers such as DeepSeek.
+  - Updated `EvaluateGateWithTrials` so authoritative `cost_micros` supersedes unweighted `avg_agent_tokens` when `base.CostMicros > 0` and `primary != "avg_agent_tokens"`, preventing cheaper prompts with asymmetric input/output pricing from being rejected on raw token count.
+  - Pre-initialized bounded `evohelix_scheduler_fencing_rejected_total{op}` and `evohelix_scheduler_lease_reclaimed_total{reason}` zero series in `workflow.NewStoreMetrics()` so headless `worker` `/metrics` is non-empty at startup and Prometheus `increase()` observes initial `0 → 1` transitions.
+  - Scoped `RLIMIT_AS` in `deploy/k8s/sandbox/run.py` strictly to interactive `--mode exec` (protecting persistent exploration Pods) while retaining `RLIMIT_NPROC` on disposable `--mode oneshot` verification Pods so Kubernetes cgroup `memory.max` enforces physical RSS OOM (`exit code 137`).
+  - Aligned `bench/scenarios/m6_k3s_sandbox.py` (`ConfigMap/evohelix-config`), `bench/scenarios/m3_replay.py` (narrowed advisory-lock record/seal concurrency timing), and `bench/scenarios/m7_canary_gate.py` (default-on statistical P99 tolerance boundary and post-reconnect gateway readiness wait).
+
 - **Statistical Gating Math, Judge Compatibility & Calibration Binding (`internal/protocol/stats.go`, `internal/protocol/rubric.go`, `internal/model/client.go`, `internal/benchmark/calibration.go`, `internal/release/`)**:
   - Enabled `SignificanceAlpha = 0.05` by default in `release.Defaults()` (preserving `fallback_deterministic` for low-power sets and explicit `0` opt-out), fixed `interval()` to respect `cfg.Alpha`, raised `MinP99BootstrapCases` to `100` (preventing sample-maximum bootstrap below 100 cases), and switched multi-trial primary metric `PValue` computation to deterministic 2,000-draw paired sign-flip permutation testing with discordant-pair low-power checks.
   - Added `Request.ResponseFormat` (`{"type":"json_object"}`) and `protocol.ExtractJSONObject` markdown-fence extraction across `ParseRubricResults`, `eval/state.go:ReduceReply`, and `benchmark/diagnostics.go:DraftRubrics`.
@@ -115,6 +129,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.1.0] - 2026-11-28
 
 ### Added
+
+- **Real-LLM RSI Benchmark Datasets, Live DeepSeek Empirical Verification & Refreshed `M0–M8` Suite (`datasets/`, `deploy/config/models.deepseek.json`, `deploy/retail-ops.yml`, `bench/rsi_retail_ops.py`, `docs/benchmarks/rsi-real-llm.md`, `bench/results/REPORT.md`, `demo/`)**:
+  - Added multi-rule `datasets/retail-ops/` (24 visible, 16 disjoint L3 sealed, 16 judge calibration samples, `orders_server.py` reporting live read/write counts and seal status, `tool_policies.json`, `bootstrap_baseline.json`) and `datasets/python-fix/` (20 visible, 12 sealed) datasets with Python and Go validation suites.
+  - Added single-provider `deploy/config/models.deepseek.json`, Compose overlay `deploy/retail-ops.yml`, and stdlib runner `bench/rsi_retail_ops.py`, plus `baseline_version` separation in `examples/reflective-optimizer/optimizer.py`; archived and documented three live `deepseek-chat` empirical runs in [`docs/benchmarks/rsi-real-llm.md`](./docs/benchmarks/rsi-real-llm.md) (`16/16` Judge calibration $\kappa=1.000$, `REJECTED_SAFETY`, L3 `REJECTED_OVERFIT` `64.58 pp` gap, L3 latent safety veto catch on a `100%`-visible candidate, `+41.67 pp` / `p=0.000977` reflective improvement, and `0` live tool side effects).
+  - Re-ran full-scale `M0–M8` on the latest Double-SPI + Stateless Redis Replay + Interactive Dual-Pod Sandbox + Externalized Config architecture (`17,434 QPS` gateway ceiling / `+0.258 ms` `ΔP99`, `35,048 QPS` / `2.91 s` / `22.46×` net replay speedup, `0 / 84,652` HTTP 429s / `0.000%` neighbor attenuation, `3.469 s` fatal rollback, `0.203 s` orphan reap, `8` Prometheus targets), refreshed `bench/results/REPORT.md` and `docs/benchmarks/overview.md`, and rebuilt `demo/src/data/benchData.generated.json` via `npm run extract:strict`.
+- **Real PostgreSQL & Redis CI Storage Integration Suite (`test/storage_integration_test.go`, `.github/workflows/ci.yml`)**:
+  - Added `TestStorageIntegrationPostgres` (private isolated schema testing `workflow.Store` concurrent `Claim`/`FOR UPDATE SKIP LOCKED`, `RenewLease` Fencing CAS, `Wait`/`OutboxBridge.PublishPending`/`Resume`/`Finish`, `RecoverExpired`, zombie rejection, `AbortPendingTasks`, and `proxy.PGSetLocker` shared-vs-exclusive advisory locking via `pg_locks`) and `TestStorageIntegrationRedisQuota` (real Redis Lua RPM/TPM token buckets), wired into CI as the `integration-storage` job (`postgres:16-alpine` + `redis:7.4-alpine` under `-race`).
 
 - **Documentation Suite**: Added complete three-layer open-source documentation structure (`README.md`, `README_zh.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`, `.github/` templates, Diataxis-aligned `docs/` with 6 ADRs, API/CLI/Metrics references, and benchmark overview).
 - **Online Gateway & Memory-Safe Collector (`cmd/gateway`, `internal/collector`, `internal/configcenter`)**:
@@ -146,6 +167,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Full-scale `M0–M8` automated benchmark & chaos verification suite (`bench/run.py` + stdlib `bench/loadgen`) with audited results in `bench/results/REPORT.md`.
 
 ### Fixed
+
+- **Live-LLM Judge JSON Mode, Cost-First Release Gating, Workflow Metrics & Sandbox OOM Scoping (`internal/protocol/rubric.go`, `internal/release/gate.go`, `internal/workflow/store.go`, `deploy/k8s/sandbox/run.py`, `bench/scenarios/`)**:
+  - Added explicit `"JSON"` wording to `rubricJudgeInstruction` to satisfy strict OpenAI-compatible JSON mode providers such as DeepSeek.
+  - Updated `EvaluateGateWithTrials` so authoritative `cost_micros` supersedes unweighted `avg_agent_tokens` when `base.CostMicros > 0` and `primary != "avg_agent_tokens"`, preventing cheaper prompts with asymmetric input/output pricing from being rejected on raw token count.
+  - Pre-initialized bounded `evohelix_scheduler_fencing_rejected_total{op}` and `evohelix_scheduler_lease_reclaimed_total{reason}` zero series in `workflow.NewStoreMetrics()` so headless `worker` `/metrics` is non-empty at startup and Prometheus `increase()` observes initial `0 → 1` transitions.
+  - Scoped `RLIMIT_AS` in `deploy/k8s/sandbox/run.py` strictly to interactive `--mode exec` (protecting persistent exploration Pods) while retaining `RLIMIT_NPROC` on disposable `--mode oneshot` verification Pods so Kubernetes cgroup `memory.max` enforces physical RSS OOM (`exit code 137`).
+  - Aligned `bench/scenarios/m6_k3s_sandbox.py` (`ConfigMap/evohelix-config`), `bench/scenarios/m3_replay.py` (narrowed advisory-lock record/seal concurrency timing), and `bench/scenarios/m7_canary_gate.py` (default-on statistical P99 tolerance boundary and post-reconnect gateway readiness wait).
 
 - **Per-request `http.Transport` connection leak (`internal/model/client.go`)**: Replaced per-call client instantiation with a `sync.OnceValue` shared HTTP client (`MaxIdleConns=4096`, `MaxIdleConnsPerHost=2048`), recovering hot-path throughput `22.9×` (`745 → 17,031 QPS`) and eliminating M2 502 errors.
 - **False-full drops under ring contention (`internal/collector/ring.go`)**: Replaced third-party ring buffer `Offer` with a typed Vyukov bounded MPMC sequence ring buffer, bringing high-priority anomaly capture to `100.00%` (`1,029/1,029`) with `0` `queues_full` drops.

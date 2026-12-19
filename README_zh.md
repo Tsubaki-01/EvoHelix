@@ -114,7 +114,7 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 ### 3. 查看监控面板与运行单元测试
 
 - **Grafana（预置 15 面板 `EvoHelix` 看板）：** `http://localhost:3000`（账号密码：`admin` / `admin`）
-- **Prometheus（1s 采集粒度，9 个目标）：** `http://localhost:9090`
+- **Prometheus（1s 采集粒度，8 个核心目标）：** `http://localhost:9090`
 - **MinIO 控制台：** `http://localhost:9001`（`evohelix` / `evohelix-local`）
 - **Go 单元测试与双 SPI 集成测试：** `go test -count=1 ./...`
 
@@ -126,12 +126,12 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 
 | 核心子系统 | 关键工程设计 | 实测表现 |
 | :--- | :--- | :--- |
-| **高并发在线网关与采集** | 瘦身纯边缘代理（`X-Config-Ref`、参数校验隐式反馈、非阻塞 `input`+流式 `output` 双采集、零推理总线依赖）、双通道 Vyukov 无锁环、高/普通独立 Flusher + `errgroup.SetLimit(8)` 并发卸载、`256 MiB` 预算、定长 WAL（`quarantine/` 隔离 + `fsync`） | **`17,031 QPS`** 吞吐上限（`ΔP99 = +0.330 ms`）；8 并发卸载加速 **`7.93×`**（高优 `100%` 隔离）；损坏队头隔离后健康段 **`100%`** 恢复 |
-| **有状态确定性回放代理** | 4 分片有界 LRU（`32` 封板集 + 独立超时 `singleflight`）、$O(1)$ `exact`/`biz` 预建索引、L1/L2/L3 匹配、窄作用域 PG 咨询锁（外部 HTTP 脱离事务）、无状态 Redis 共享 `SessionOverlay` 与 `WriteAudit`（`EVALSHA` 原子 Lua + `HMGET` 零退化热路径 + `/readyz` Redis Ping） | **`21,305 QPS`**（L1 P50 `0.077 ms`）；**`249.4×`** 回归加速；空 `Execution` **`0 B/op`** 分配增量；多副本并发写入零丢更新 |
-| **双 SPI 评测与交互沙箱** | `TargetAgent` SPI（`POST /v1/invoke`，`full`/`prefix_fork`，10s `RunWithLease` 续租）、交互式探索沙箱 SPI（`worker` `:8092` 排空有序停机令牌路由、持久 `/tmp/workspace`、防符号链接逃逸导出并保留 `deleted_files`）→ 独立干净终审验收 Pod（`ProtectedPaths` + 只读 `overlay_files` + 进程组超时清理）、Layer 0 统一 Rubric Prompt（JSON 模式 + Markdown 围栏容错）、Write-Intent 断言、零依赖 Python SDK（`sdk/python/`）与参考示例（`examples/`） | 切主 **`5.14 s`**；死 Worker 回收 **`4.50 s`**；僵尸拦截 **`100%`**；沙箱 CAS 冲突降 **`61.1%`**、P50 获取加速 **`4.37×`** |
-| **独立计量推理总线** | 独立 `cmd/inference-proxy`（`/v1/chat/completions` 走 Kafka `SubmitSync` + `/v1/embeddings` 直连配额绕开 Kafka + Redis 权威 `cost_micros`/`llm_turns` + `429` 预算封顶）、可配置同步/评测回包分区、按模型 Kafka 隔离、有上限抖动指数退避、Redis Lua 双桶与 `9:1` 公平槽位、`llm.dlq` | **`0 / 83,495`** 上游 429；eval 退避期间 online 等待骤降 **`443×`**；**`2,000 → 1`** Redis `SUBSCRIBE`；同步评测与 Worker 零冲突 |
-| **基准诊断、校准与优化 SPI** | AST 编译期禁 `pgx`/`etcd` 的 `cmd/benchmark-service`：ClickHouse 坏例与失败 `rubric_results` 挖掘（过滤正向反馈、自动消费已审批 HITL 分诊、经 `GET /route` 动态跟踪当前稳定父版本）、PII 脱敏、`/v1/embeddings` 跨窗口防泄漏家族表与 Greedy Centroid 语义聚类（失败平滑降级）、不可变 Judge 校准（Cohen's $\kappa$、`veto_fnr`、`length_bias_rate`）、可见 ASI 诊断、实验账本（`POST`/`PATCH`）与四维 `ParetoFrontier`、`RSIOptimizer` SPI、稳态 `5%`/灰度 `20%` 非对称在线语义评估 | `internal/arch_test.go` 编译期强守卫；`TestDoubleSPI` 与 Go+Python 闭环 `TestEndToEndRSIClosedLoop`（`-race` 全绿）；物理零访问 L3 密封集 |
-| **统计显著性与密封门禁** | 默认开启（`α = 0.05`）的 Exact McNemar + 配对符号翻转置换检验 + 2,000 次 Paired Cluster Bootstrap 显著性门禁、模型绑定 HTTP `CalibrationClient`（可见与密封双门禁校验）、`InputRef` 白名单 + 密封日志脱敏、独占只写 `datasets/sealed/*` 两阶段门禁、etcd 6s 动态网关 Quorum、`5→25→50→100%` 灰度、`3.7s` 快路径 + `30s` 慢路径与在线 Veto 零容忍熔断 | 致命故障 **`3.735 s`** 端到端回滚（2s 毛刺 `0%` 误触发）；`pass^k` 统计显著性门禁；可见失败零浪费 L3 算力 |
+| **高并发在线网关与采集** | 瘦身纯边缘代理（`X-Config-Ref`、参数校验隐式反馈、非阻塞 `input`+流式 `output` 双采集、零推理总线依赖）、双通道 Vyukov 无锁环、高/普通独立 Flusher + `errgroup.SetLimit(8)` 并发卸载、`256 MiB` 预算、定长 WAL（`quarantine/` 隔离 + `fsync`） | **`17,434 QPS`** 吞吐上限（`ΔP99 = +0.258 ms`）；`1,000` 并发 SSE 零错误；8 并发卸载加速 **`7.93×`**（高优 `100%` 捕获）；损坏 WAL 隔离后 **`100%`** 恢复 |
+| **有状态确定性回放代理** | 4 分片有界 LRU（`32` 封板集 + 独立超时 `singleflight`）、$O(1)$ `exact`/`biz` 预建索引、L1/L2/L3 匹配、窄作用域 PG 咨询锁（外部 HTTP 脱离事务）、无状态 Redis 共享 `SessionOverlay` 与 `WriteAudit`（`EVALSHA` 原子 Lua + `HMGET` 零退化热路径 + `/readyz` Redis Ping） | **`35,048 QPS`**（L1 P50 `0.075 ms`）；**`366.6×`** 回归加速（净加速 `22.46×`）；空 `Execution` **`0 B/op`** 分配增量；零实写副作用 |
+| **双 SPI 评测与交互沙箱** | `TargetAgent` SPI（`POST /v1/invoke`，`full`/`prefix_fork`，10s `RunWithLease` 续租）、交互式探索沙箱 SPI（`worker` `:8092` 排空有序停机令牌路由、持久 `/tmp/workspace`、探索 `RLIMIT_AS` 保护、防符号链接逃逸导出并保留 `deleted_files`）→ 独立干净终审验收 Pod（`ProtectedPaths` + 只读 `overlay_files` + cgroup OOM `exit 137`）、Layer 0 统一 Rubric Prompt（JSON 模式 + Markdown 围栏容错）、Write-Intent 断言、零依赖 Python SDK（`sdk/python/`）与参考示例（`examples/`） | 切主 **`6.38 s`**；死 Worker 回收 **`5.01 s`**；僵尸拦截 **`100%`**；孤儿清理 **`0.203 s`**；KEDA `0→N→0` 唤醒 `4.63–4.98 s` |
+| **独立计量推理总线** | 独立 `cmd/inference-proxy`（`/v1/chat/completions` 走 Kafka `SubmitSync` + `/v1/embeddings` 直连配额绕开 Kafka + Redis 权威 `cost_micros`/`llm_turns` + `429` 预算封顶）、可配置同步/评测回包分区、按模型 Kafka 隔离、有上限抖动指数退避、Redis Lua 双桶与 `9:1` 公平槽位、`llm.dlq` | **`0 / 84,652`** 上游 429（`100.00%` RPM）；跨模型衰减 **`0.000%`**；eval 退避期间 online 等待骤降 **`443×`**；**`2,000 → 1`** Redis `SUBSCRIBE` |
+| **基准诊断、校准与优化 SPI** | AST 编译期禁 `pgx`/`etcd` 的 `cmd/benchmark-service`：ClickHouse 坏例与失败 `rubric_results` 挖掘（过滤正向反馈、自动消费已审批 HITL 分诊、经 `GET /route` 动态跟踪当前稳定父版本）、PII 脱敏、`/v1/embeddings` 跨窗口防泄漏家族表与 Greedy Centroid 语义聚类（失败平滑降级）、不可变 Judge 校准（Cohen's $\kappa$、`veto_fnr`、`length_bias_rate`）、可见 ASI 诊断、实验账本（`POST`/`PATCH`）与四维 `ParetoFrontier`、`RSIOptimizer` SPI、稳态 `5%`/灰度 `20%` 非对称在线语义评估 | 真实 `deepseek-chat` Judge 校准 **`16/16`（$\kappa=1.000$）**；多轮反思 **`+41.67 pp`（`p=0.000977`）**；`internal/arch_test.go` 编译期守卫；CI 真实 PG+Redis 集成测试 |
+| **统计显著性与密封门禁** | 默认开启（`α = 0.05`）的 Exact McNemar + 配对符号翻转置换检验 + 2,000 次 Paired Cluster Bootstrap 显著性门禁、`cost_micros` 优先 ROI 校验、模型绑定 HTTP `CalibrationClient`（可见与密封双门禁校验）、`InputRef` 白名单 + 密封日志脱敏、独占只写 `datasets/sealed/*` 两阶段门禁、etcd 6s 动态网关 Quorum、`5→25→50→100%` 灰度、`3.5s` 快路径 + `30s` 慢路径与在线 Veto 零容忍熔断 | 致命故障 **`3.469 s`** 端到端回滚（2s 毛刺 `0%` 误触发）；真实 L3 拦截 **`64.58 pp`** 过拟合缺口及可见 `100%` 候选的潜伏安全违规 |
 
 ## 文档导航
 
@@ -149,7 +149,8 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 | | [HTTP API Reference](./docs/reference/api.md) | 全平台核心 HTTP 服务的接口路径、请求头、JSON 结构与状态码 |
 | | [CLI & Binaries Reference](./docs/reference/cli.md) | 10 个 Go 服务二进制、Docker 构建参数、`bench/run.py` 与 `bench/loadgen` 命令行参考 |
 | | [Metrics & Observability](./docs/reference/metrics.md) | 全量 Prometheus 指标（9 个采集任务）、在线语义 Counter 指标与 Grafana 15 面板说明 |
-| **性能背书 (Benchmarks)** | [Benchmark & Chaos Verification](./docs/benchmarks/overview.md) | `M0–M8` 评测方法论、六维实测结果、4 个已修复瓶颈复盘与复现命令 |
+| **性能背书 (Benchmarks)** | [Benchmark & Chaos Verification](./docs/benchmarks/overview.md) | `M0–M8` 评测方法论、六维实测结果、真实瓶颈复盘、CI 真实存储集成与复现命令 |
+| | [Real-LLM RSI Empirical Benchmark](./docs/benchmarks/rsi-real-llm.md) | 基于 `datasets/retail-ops/` 的真实 `deepseek-chat` 多轮 RSI 实测（校准、安全拦截、L3 过拟合捕获与零实写） |
 | **交互式演示 (Showcase)** | [Interactive Architecture & Benchmark Showcase](./demo/README.md) | 零后端中英双语架构推演、16 节点拓扑、`M0–M8` 审计下钻与 W3C 链路瀑布流 |
 
 ## 参与贡献与安全披露

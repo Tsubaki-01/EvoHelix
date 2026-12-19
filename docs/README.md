@@ -32,6 +32,8 @@ Welcome to the **EvoHelix** documentation portal. Documentation is organized fol
   - [ADR-0006: Paired 4-Metric Offline Gate & Fast/Slow Dual-Path Canary Rollback](./architecture/adr/0006-dual-path-canary-and-offline-gate.md)
   - [ADR-0007: High-Concurrency, High-Availability & Cloud-Native Production Hardening](./architecture/adr/0007-high-concurrency-ha-cloud-native-hardening.md)
   - [ADR-0008: Pure-Platform Double-SPI Architecture, Standalone Inference Proxy & Compile-Time Sealed Isolation](./architecture/adr/0008-double-spi-and-sealed-isolation.md)
+  - [ADR-0009: Statistical Gating, Judge Meta-Evaluation & Interactive Sandbox](./architecture/adr/0009-statistical-gating-meta-eval-and-interactive-sandbox.md)
+  - [ADR-0010: Online Closed-Loop, Asymmetric Sampling & Runtime Hardening](./architecture/adr/0010-online-closed-loop-asymmetric-sampling-and-runtime-hardening.md)
 
 ### 4. Reference
 
@@ -46,5 +48,6 @@ Welcome to the **EvoHelix** documentation portal. Documentation is organized fol
 
 *Empirical evidence and reproducible stress/chaos validation.*
 
-- [**Benchmark & Chaos Verification Overview**](./benchmarks/overview.md) — `M0–M8` methodology, six-dimension KPI summary, 4 real bottlenecks discovered & resolved, known boundaries, and reproduction guide.
+- [**Benchmark & Chaos Verification Overview**](./benchmarks/overview.md) — `M0–M8` methodology, six-dimension KPI summary, resolved bottlenecks, known boundaries, and reproduction guide.
+- [**Real-LLM RSI Empirical Benchmark (`datasets/retail-ops`)**](./benchmarks/rsi-real-llm.md) — Live `deepseek-chat` multi-round RSI runs verifying Judge calibration ($\kappa=1.000$), `REJECTED_SAFETY`, L3 `REJECTED_OVERFIT`, latent sealed safety catches, and zero live write side effects.
 - [**Raw Audited Verification Report (`M0–M8`)**](../bench/results/REPORT.md) — Direct artifact-linked report generated from full-scale runs.
