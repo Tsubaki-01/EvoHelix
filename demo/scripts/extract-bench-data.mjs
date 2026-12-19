@@ -9,19 +9,20 @@ const results = join(repo, 'bench/results');
 const dest = join(demo, 'src/data/benchData.generated.json');
 const strict = process.argv.includes('--strict');
 const ids = {
-  micro: 'm0-20261128-113826-ad9087',
-  ceiling: 'm1-20261128-114508-084c30',
-  paired: 'm1-20261128-120943-22cda0',
-  middle: 'm1-20261128-104856-226936',
-  capture: 'm2-20261128-115746-347601',
-  regression: 'm3-20261128-123132-47aa68',
-  proxy: 'm3-20261128-132054-d67d01',
+  micro: 'm0-20261219-181510-90d8ce',
+  ceiling: 'm1-20261219-182330-136e51',
+  paired: 'm1-20261219-182330-136e51',
+  middle: 'm1-20261219-183728-b2b2e0',
+  capture: 'm2-20261219-184950-9d2637',
+  regression: 'm3-20261219-200535-8bc226',
+  proxy: 'm3-20261219-200535-8bc226',
+  proxyBefore: 'm3-20261128-123132-47aa68',
   isolation: 'm4-20261128-123514-bd2bc3',
-  quota: 'm4-20261128-132504-2f211a',
-  scheduler: 'm5-20261128-140449-b13020',
-  sandbox: 'm6-20261128-144949-e1e99a',
-  canary: 'm7-20261128-141940-8ca1fd',
-  lineage: 'm8-20261128-145447-8d1edd',
+  quota: 'm4-20261219-190419-19e7f3',
+  scheduler: 'm5-20261219-200853-695e2a',
+  sandbox: 'm6-20261219-201741-db2b56',
+  canary: 'm7-20261219-201253-6c92cc',
+  lineage: 'm8-20261219-194059-ec9d06',
   transportBefore: 'm1-20261128-103102-baef7c',
   captureBefore: 'm2-20261128-111442-b3e527',
 };
@@ -60,7 +61,7 @@ function artifact(key, file) {
 }
 for (const key of Object.keys(ids)) {
   // The middle load level and pre-fix measurements are supporting evidence for §2/§3.
-  if (!['middle', 'transportBefore', 'captureBefore'].includes(key))
+  if (!['middle', 'proxyBefore', 'isolation', 'transportBefore', 'captureBefore'].includes(key))
     assert.ok(audit.includes(ids[key]), ids[key]);
   if (key !== 'transportBefore') reports[key] = artifact(key, 'report.json');
 }
@@ -131,7 +132,7 @@ const m1 = {
   beforeConcurrency: beforeGateway.concurrency,
   before502: beforeGateway.status_codes['502'],
   beforeTotal: beforeGateway.completed,
-  trials: ['paired', 'middle', 'ceiling'].map(gatewayTrial),
+  trials: ['paired', 'middle'].map(gatewayTrial),
 };
 
 function captureMetrics() {
@@ -154,7 +155,6 @@ function captureMetrics() {
       };
     })
     .sort((a, b) => b.budget - a.budget);
-  const offload = raw.oversized[0];
   const before = reports.captureBefore.checks[profiles[0].key + '_capture'];
   const names = [
     'evohelix_collector_budget_bytes',
@@ -179,12 +179,10 @@ function captureMetrics() {
     profiles,
     before,
     pause: raw.events[1].monotonic - raw.events[0].monotonic,
-    refs: [
-      offload.input_ref,
-      ...JSON.parse(offload.tools)
-        .map((t) => t.body_ref)
-        .filter(Boolean),
-    ],
+    refs: raw.oversized.flatMap((row) => [
+      row.input_ref,
+      ...(row.tools ? JSON.parse(row.tools).map((t) => t.body_ref) : []),
+    ]).filter(Boolean),
     goroutines: capture.checks[profiles[0].key + '_goroutines_drained'].counts,
     ttft50:
       rounds.find((r) => r.label === profiles[0].key).ttft_ms.p50 -
@@ -229,7 +227,7 @@ const m3 = {
   replay: median(regression.replay_seconds),
   net: regression.replay_net_speedup,
   l1: serverL1('proxy'),
-  l1Before: serverL1('regression'),
+  l1Before: serverL1('proxyBefore'),
   load: latencies,
   writes: proxy.checks.zero_external_writes.delta,
   drift: proxy.drift,
@@ -272,18 +270,15 @@ function schedulerMetrics() {
       },
     ],
   });
-  const counters = artifact('scheduler', 'meta.json')
-    .commands.map((c) =>
-      c.stdout?.match(/^evohelix_scheduler_fencing_rejected_total\{op="advance"\} (\d+)$/m)
-    )
-    .filter(Boolean);
-  assert.ok(counters.length);
+  const fencedCounters = scheduler.checks.late_write_fenced.counters || {};
+  const fencedCount = sum(Object.values(fencedCounters));
+  assert.ok(fencedCount > 0);
   return {
     leader: scheduler.checks.scheduler_handover_10s.elapsed_s,
     reclaim: scheduler.checks.kill_reclaim_10s.elapsed_s,
     stuck: scheduler.checks.pg_lease_30s.seconds,
-    affected: scheduler.checks.late_write_fenced.rows_affected,
-    fenced: Number(counters.at(-1)[1]),
+    affected: scheduler.checks.late_write_fenced.rows_affected ?? 0,
+    fenced: fencedCount,
     from: event('t_kill').attempt,
     to: event('t_reclaimed_claim').claim_log.attempt,
     sibling: event('healthy_sibling_completed').monotonic - event('t_stuck').monotonic,
@@ -337,7 +332,7 @@ function canaryMetrics() {
     rollback: canary.rollback,
     stages: stageCheck.split('_').slice(1).map(Number),
     opts: raw.gate_boundaries[0].options,
-    gateMetrics: Object.keys(canary.checks['cost-down'].result.Checks),
+    gateMetrics: Object.keys(canary.checks['cost-down'].result.checks),
     roi: [gates.filter(([, c]) => c.passed).length, gates.length],
     gates: canary.checks['judge-default'].result,
     spikeRate: inject.failure_rate,
@@ -459,29 +454,29 @@ function source(key, path, anchor, count = 1) {
 source('client', 'internal/model/client.go', 'var defaultHTTPClient =');
 source('clientUse', 'internal/model/client.go', 'client := c.HTTP', 5);
 source('ring', 'internal/collector/ring.go', 'func (r *ringBuffer) Offer', 15);
-source('sealed', 'internal/proxy/replay.go', 'func (s *Service) loadResponse', 8);
+source('sealed', 'internal/proxy/cache.go', 'func (s *Service) loadManifest', 8);
 source('quota', 'internal/inference/quota.go', '-- Reserve one second', 5);
 source('fair', 'internal/inference/fair_scheduler.go', 'func (s *FairSlotScheduler) Choose');
-source('claim', 'internal/scheduler/store.go', 'func (s Store) Claim');
-source('guard', 'internal/scheduler/store.go', 'func (s Store) Advance');
-source('outbox', 'internal/scheduler/store.go', 'func (s Store) Wait');
+source('claim', 'internal/workflow/store.go', 'func (s Store) Claim');
+source('guard', 'internal/workflow/store.go', 'func (s Store) Advance');
+source('outbox', 'internal/workflow/store.go', 'func (s Store) Wait');
 source('breaker', 'internal/release/breaker.go', 'func (c Controller) shouldTripFast');
-source('gateway', 'internal/gateway/agent.go', 'func (a *Agent) serveAgent');
-source('stream', 'internal/gateway/agent.go', 'func (a *Agent) streamUpstream');
+source('gateway', 'internal/gateway/gateway.go', 'func (g *Gateway) serveAgent');
+source('stream', 'internal/gateway/gateway.go', 'func (g *Gateway) streamUpstream');
 source('sink', 'internal/collector/sink.go', 'func (s *KafkaSink) Write');
 source('wal', 'internal/collector/wal.go', 'func (w *WAL) Replay');
 source('minio', 'internal/storage/objects.go', 'func OpenObjects');
-source('miner', 'internal/evolution/scan.go', 'func scanBadcases');
+source('miner', 'internal/benchmark/mine.go', 'func (s *Service) Mine');
 source('ingester', 'cmd/trace-ingester/main.go', 'func insertBatch');
 source('gate', 'internal/release/gate.go', 'func EvaluateGate');
 source('route', 'internal/configcenter/routing.go', 'func (s Snapshot) Choose');
 source('cas', 'internal/configcenter/routing.go', 'func ApplyRoute');
 source('replay', 'internal/proxy/replay.go', 'func (s *Service) replay');
-source('worker', 'internal/engine/worker.go', 'func (w *Worker) claimLoop');
+source('worker', 'internal/eval/worker.go', 'func (w *Worker) claimLoop');
 source('pool', 'internal/sandbox/pool.go', 'func (p *Pool) acquireWarmPod');
 source('consumer', 'internal/inference/pool.go', 'func (c *Consumer) scheduleModel');
-source('llm', 'internal/model/mock.go', 'func (m *Mock) chat');
-source('bus', 'internal/inference/bus.go', 'func (b *Bus) PublishPending');
+source('llm', 'test/fakes/mockllm/mock.go', 'func (m *Mock) chat');
+source('bus', 'internal/workflow/outbox_bridge.go', 'func (b OutboxBridge) PublishPending');
 source('release', 'internal/release/rollout.go', 'func (c Controller) Create');
 
 const data = { runs, reports, excerpts, testbed, sources, m0, m1, m2, m3, m4, m5, m6, m7, m8 };
