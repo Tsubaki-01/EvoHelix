@@ -13,8 +13,10 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 )
 
+const calibrationPrefix = "benchmark/calibrations/"
+
 func calibrationKey(version string) (string, error) {
-	key, err := storage.JSONKey("benchmark/calibrations/", version)
+	key, err := storage.JSONKey(calibrationPrefix, version)
 	if err != nil {
 		return "", invalidInput("invalid judge_version")
 	}
@@ -22,17 +24,29 @@ func calibrationKey(version string) (string, error) {
 }
 
 func (s *Service) GetJudgeCalibration(ctx context.Context, version string) (protocol.JudgeCalibrationReport, error) {
-	var report protocol.JudgeCalibrationReport
 	key, err := calibrationKey(version)
 	if err != nil {
-		return report, err
+		return protocol.JudgeCalibrationReport{}, err
 	}
+	return s.readCalibration(ctx, key)
+}
+
+func (s *Service) readCalibration(ctx context.Context, key string) (protocol.JudgeCalibrationReport, error) {
+	var report protocol.JudgeCalibrationReport
 	raw, err := s.Objects.Get(ctx, key)
 	if err != nil {
 		return report, err
 	}
 	err = json.Unmarshal(raw, &report)
 	return report, err
+}
+
+func (s *Service) ListJudgeCalibrations(ctx context.Context) ([]protocol.JudgeCalibrationReport, error) {
+	rows, err := listJSONObjects(ctx, s.Objects, calibrationPrefix, s.readCalibration, func(protocol.JudgeCalibrationReport) bool { return true })
+	slices.SortFunc(rows, func(a, b protocol.JudgeCalibrationReport) int {
+		return cmp.Or(b.CalibratedAt.Compare(a.CalibratedAt), cmp.Compare(a.JudgeVersion, b.JudgeVersion))
+	})
+	return rows, err
 }
 
 func (s *Service) CalibrateJudge(ctx context.Context, req protocol.JudgeCalibrationRequest) (protocol.JudgeCalibrationReport, error) {

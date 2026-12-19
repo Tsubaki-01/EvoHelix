@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -197,6 +198,10 @@ func TestReleaseHTTPStatus(t *testing.T) {
 	}{
 		{"GET", "/releases/missing", "", 404}, {"GET", "/releases/broken", "", 500},
 		{"POST", "/releases/id/promote", `{"expected_stage":25}`, 409},
+		{"POST", "/releases/id/rollback", `{"expected_stage":25}`, 409},
+		{"POST", "/releases/old/rollback", `{"expected_stage":5}`, 409},
+		{"POST", "/releases/missing/rollback", "{}", 404},
+		{"POST", "/releases/id/rollback", "{", 400},
 		{"POST", "/releases/old/promote", `{"expected_stage":5}`, 409},
 		{"POST", "/releases/missing/promote", "{}", 404},
 		{"POST", "/releases/id/promote", "{", 400},
@@ -207,6 +212,129 @@ func TestReleaseHTTPStatus(t *testing.T) {
 		mux.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
 		if w.Code != tc.want {
 			t.Errorf("%s: %d want %d: %s", tc.path, w.Code, tc.want, w.Body)
+		}
+	}
+}
+
+func TestReleaseListAndLookup(t *testing.T) {
+	mux := http.NewServeMux()
+	Controller{DB: queryPool(t, func(q string, row testRow) string {
+		q = strings.Join(strings.Fields(q), " ")
+		if strings.Contains(q, "SELECT release_id FROM config_releases") {
+			row([]uint32{25}, "old")
+			return "SELECT 1"
+		}
+		for _, part := range []string{"to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id' #- '{sealed_gate_result,job_pair}'", "'history'", "FROM release_history", "ORDER BY generation", "ORDER BY c.created_at DESC", "'[]'::jsonb"} {
+			if !strings.Contains(q, part) {
+				t.Errorf("missing %s in %s", part, q)
+			}
+		}
+		if strings.Contains(q, "'CANARY'") {
+			if !strings.Contains(q, "LIMIT '1'") {
+				t.Error(q)
+			}
+			row([]uint32{3802}, `[{"release_id":"r","history":[]}]`)
+		} else {
+			if !strings.Contains(q, "LIMIT '50'") {
+				t.Error(q)
+			}
+			row([]uint32{3802}, "[]")
+		}
+		return "SELECT 1"
+	})}.Handle(mux)
+	for _, tc := range []struct {
+		query string
+		code  int
+		body  string
+	}{
+		{"", 200, "[]"}, {"?status=CANARY&limit=0", 200, `[{"release_id":"r","history":[]}]`},
+		{"?limit=no", 400, ""},
+		{"?parent_version=p&limit=no", 200, `{"exists":true,"release_id":"old"}`},
+		{"?config_version=c", 200, `{"exists":true,"release_id":"old"}`},
+		{"?dataset_version=d", 200, `{"exists":true,"release_id":"old"}`},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/releases"+tc.query, nil))
+		if w.Code != tc.code || tc.code == 200 && strings.TrimSpace(w.Body.String()) != tc.body {
+			t.Errorf("%s: %d %s", tc.query, w.Code, w.Body)
+		}
+	}
+}
+
+type rollbackKV struct {
+	stableRoute
+	tx rollbackTxn
+}
+
+func (k *rollbackKV) Txn(context.Context) clientv3.Txn { return &k.tx }
+
+type rollbackTxn struct {
+	clientv3.Txn
+	put clientv3.Op
+}
+
+func (tx *rollbackTxn) If(...clientv3.Cmp) clientv3.Txn      { return tx }
+func (tx *rollbackTxn) Then(ops ...clientv3.Op) clientv3.Txn { tx.put = ops[0]; return tx }
+func (tx *rollbackTxn) Commit() (*clientv3.TxnResponse, error) {
+	return &clientv3.TxnResponse{Succeeded: true, Header: &etcdserverpb.ResponseHeader{Revision: 42}}, nil
+}
+
+func TestManualRollback(t *testing.T) {
+	for _, tc := range []struct {
+		reason        string
+		busy, changed bool
+	}{
+		{reason: "manual rollback"}, {reason: "latency"},
+		{reason: "manual rollback", busy: true}, {reason: "manual rollback", changed: true},
+	} {
+		kv := &rollbackKV{}
+		var inserted, applied atomic.Bool
+		db := queryPool(t, func(q string, row testRow) string {
+			switch {
+			case strings.Contains(q, "FROM config_releases WHERE release_id"):
+				row([]uint32{25, 25, 25, 25, 25, 25, 25, 25, 20, 20, 20, 1184, 1184, 20, 3802, 1009, 25, 25, 25},
+					"id", "stable", "new", "data", "pass_rate", "CANARY", "base", "cand", "5", "1", "1", "2026-12-01 00:00:00+00", "2026-12-01 00:00:00+00", "0", "{}", "{}", "", "", "")
+			case strings.HasPrefix(q, "SELECT EXISTS"):
+				row([]uint32{16}, strconv.FormatBool(tc.busy))
+			case strings.Contains(q, "nextval"):
+				row([]uint32{20}, "2")
+			case strings.HasPrefix(q, "UPDATE config_releases") && strings.Contains(q, "rollback_reason"):
+				if !strings.Contains(q, "'ROLLING_BACK'") || !strings.Contains(q, tc.reason) {
+					t.Error(q)
+				}
+				if tc.changed {
+					return "UPDATE 0"
+				}
+				return "UPDATE 1"
+			case strings.HasPrefix(q, "INSERT INTO release_history"):
+				inserted.Store(strings.Contains(q, tc.reason) && strings.Contains(q, `"canary_ratio":0`))
+				return "INSERT 0 1"
+			case strings.HasPrefix(q, "SELECT target"):
+				row([]uint32{3802}, `{"generation":2,"stable_version":"stable","release_id":"id","canary_ratio":0}`)
+			case strings.HasPrefix(q, "UPDATE release_history"):
+				applied.Store(strings.Contains(q, "42"))
+				return "UPDATE 1"
+			default:
+				return strings.ToUpper(strings.Fields(q)[0]) + " 1"
+			}
+			return "SELECT 1"
+		})
+		mux := http.NewServeMux()
+		Controller{DB: db, Etcd: &clientv3.Client{KV: kv}}.Handle(mux)
+		body := `{"expected_stage":5,"reason":"  "}`
+		if tc.reason == "latency" {
+			body = `{"expected_stage":5,"reason":"latency"}`
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/releases/id/rollback", strings.NewReader(body)))
+		if tc.busy || tc.changed {
+			if w.Code != 409 || inserted.Load() || applied.Load() {
+				t.Errorf("%+v: %d %s", tc, w.Code, w.Body)
+			}
+			continue
+		}
+		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"rolled_back":true}` || !inserted.Load() || !applied.Load() || !strings.Contains(string(kv.tx.put.ValueBytes()), `"generation":2`) {
+			t.Fatalf("%d %s history=%v applied=%v put=%s", w.Code, w.Body, inserted.Load(), applied.Load(), kv.tx.put.ValueBytes())
 		}
 	}
 }

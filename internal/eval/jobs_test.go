@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -273,7 +274,7 @@ func TestJobReadsAndCompare(t *testing.T) {
 		}
 	})
 	h := Jobs{Store: store}.Handler()
-	for _, path := range []string{"/jobs/secret", "/v2/jobs/secret", "/v2/jobs/compare?a=base&b=secret", "/v2/jobs/compare?a=secret&b=cand", "/v2/jobs/compare?a=missing&b=secret"} {
+	for _, path := range []string{"/jobs/secret", "/v2/jobs/secret", "/jobs/secret/artifacts?case_id=c", "/v2/jobs/secret/artifacts", "/v2/jobs/compare?a=base&b=secret", "/v2/jobs/compare?a=secret&b=cand", "/v2/jobs/compare?a=missing&b=secret"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 403 {
@@ -307,6 +308,16 @@ func datasetObjects(t *testing.T) *storage.Objects {
 		switch {
 		case r.URL.Query().Has("location"):
 			io.WriteString(w, `<LocationConstraint>us-east-1</LocationConstraint>`)
+		case r.URL.Query().Has("list-type"):
+			if r.URL.Query().Get("prefix") != "datasets/visible/" {
+				t.Errorf("unexpected prefix: %s", r.URL)
+			}
+			io.WriteString(w, `<ListBucketResult><Contents><Key>datasets/visible/z.json</Key></Contents>
+				<Contents><Key>datasets/visible/note</Key></Contents>
+				<Contents><Key>datasets/visible/a.json</Key></Contents></ListBucketResult>`)
+		case r.URL.Path == "/datasets/artifacts/result.json":
+			w.Header().Set("Last-Modified", "Mon, 14 Dec 2026 00:00:00 GMT")
+			io.WriteString(w, `{ "result": 1 }`)
 		case strings.HasPrefix(r.URL.Path, "/datasets/datasets/"):
 			w.Header().Set("Last-Modified", "Mon, 14 Dec 2026 00:00:00 GMT")
 			switch r.URL.Path {
@@ -327,6 +338,116 @@ func datasetObjects(t *testing.T) *storage.Objects {
 		t.Fatal(err)
 	}
 	return objects
+}
+
+type versionsKV struct {
+	clientv3.KV
+	t    *testing.T
+	rows []*mvccpb.KeyValue
+}
+
+func (v *versionsKV) Get(_ context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	if key != configcenter.VersionsPrefix || string(clientv3.OpGet(key, opts...).RangeBytes()) != clientv3.GetPrefixRangeEnd(key) {
+		v.t.Errorf("expected config prefix scan: %s", key)
+	}
+	return &clientv3.GetResponse{Kvs: v.rows}, nil
+}
+
+func TestConsoleVersions(t *testing.T) {
+	kv := &versionsKV{t: t}
+	h := Jobs{Objects: datasetObjects(t), Etcd: &clientv3.Client{KV: kv}}.Handler()
+	check := func(path, want string, code int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != code || code == 200 && strings.TrimSpace(w.Body.String()) != want {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body)
+		}
+	}
+	check("/datasets", `[{"version":"a"},{"version":"z"}]`, 200)
+	check("/v2/configs", "[]", 200)
+	for i, name := range []string{"c", "b", "a"} {
+		kv.rows = append(kv.rows, &mvccpb.KeyValue{Key: []byte(configcenter.VersionsPrefix + name), Value: []byte(`{"model":"m","payload":{"x":1}}`), CreateRevision: int64(min(i+1, 2)), ModRevision: 5})
+	}
+	check("/configs", `[{"version":"a","model":"m","create_revision":2,"mod_revision":5},{"version":"b","model":"m","create_revision":2,"mod_revision":5},{"version":"c","model":"m","create_revision":1,"mod_revision":5}]`, 200)
+	kv.rows[0].Value = []byte("{")
+	check("/configs", "", 500)
+}
+
+func TestListJobs(t *testing.T) {
+	store := evalStore(t, func(q string, b *pgproto3.Backend) {
+		q = strings.Join(strings.Fields(q), " ")
+		for _, part := range []string{"WHERE NOT j.is_sealed", "ORDER BY j.created_at DESC", "to_jsonb(j)", "eval_tasks", "'progress'", "'total'", "'pending'", "'running'", "'waiting_llm'", "'succeeded'", "'failed'", "'aborted'", "'[]'::jsonb"} {
+			if !strings.Contains(q, part) {
+				t.Errorf("missing %s in %s", part, q)
+			}
+		}
+		if strings.Contains(q, "'RUNNING_JOB'") {
+			if !strings.Contains(q, "'v1'") || !strings.Contains(q, "'cfg'") || !strings.Contains(q, "LIMIT '200'") {
+				t.Error(q)
+			}
+			sendEvalRows(b, []uint32{3802}, []string{`[{"job_id":"j","progress":{"total":1}}]`})
+			return
+		}
+		if !strings.Contains(q, "LIMIT '50'") {
+			t.Error(q)
+		}
+		sendEvalRows(b, []uint32{3802}, []string{"[]"})
+	})
+	h := Jobs{Store: store}.Handler()
+	for _, tc := range []struct {
+		path string
+		code int
+		body string
+	}{
+		{"/jobs", 200, "[]"},
+		{"/v2/jobs?limit=999&status=RUNNING_JOB&dataset_version=v1&config_version=cfg", 200, `[{"job_id":"j","progress":{"total":1}}]`},
+		{"/jobs?limit=abc", 400, ""},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", tc.path, nil))
+		if w.Code != tc.code || tc.code == 200 && strings.TrimSpace(w.Body.String()) != tc.body {
+			t.Errorf("%s: %d %s", tc.path, w.Code, w.Body)
+		}
+	}
+}
+
+func TestGetJobArtifact(t *testing.T) {
+	store := evalStore(t, func(q string, b *pgproto3.Backend) {
+		switch {
+		case strings.Contains(q, "'unknown'"):
+			sendEvalRows(b, []uint32{16, 20})
+		case strings.HasPrefix(q, "SELECT is_sealed"):
+			sendEvalRows(b, []uint32{16, 20}, []string{"f", "2"})
+		case strings.Contains(q, "'none'"):
+			sendEvalRows(b, []uint32{25})
+		case strings.Contains(q, "'empty'"):
+			sendEvalRows(b, []uint32{25}, []string{""})
+		case strings.Contains(q, "'outside'"):
+			sendEvalRows(b, []uint32{25}, []string{"datasets/sealed/v.json"})
+		case strings.Contains(q, "'dots'"):
+			sendEvalRows(b, []uint32{25}, []string{"artifacts/../v.json"})
+		default:
+			if !strings.Contains(q, "artifacts_ref") || !strings.Contains(q, "'c'") || !strings.Contains(q, "'1'") {
+				t.Error(q)
+			}
+			sendEvalRows(b, []uint32{25}, []string{"artifacts/result.json"})
+		}
+	})
+	h := Jobs{Store: store, Objects: datasetObjects(t)}.Handler()
+	for path, code := range map[string]int{
+		"/jobs/unknown/artifacts?case_id=c": 404, "/jobs/j/artifacts": 400,
+		"/jobs/j/artifacts?case_id=c&trial_idx=-1": 400, "/jobs/j/artifacts?case_id=c&trial_idx=no": 400,
+		"/jobs/j/artifacts?case_id=none": 404, "/jobs/j/artifacts?case_id=empty": 404,
+		"/jobs/j/artifacts?case_id=outside": 404, "/jobs/j/artifacts?case_id=dots": 404,
+		"/v2/jobs/j/artifacts?case_id=c&trial_idx=1": 200,
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != code || code == 200 && (w.Header().Get("Content-Type") != "application/json" || w.Body.String() != `{ "result": 1 }`) {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body)
+		}
+	}
 }
 
 func TestSubmitJobsAndAB(t *testing.T) {
