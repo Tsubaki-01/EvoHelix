@@ -13,23 +13,29 @@ def _extract_json_object(raw: str) -> str:
     return text[start:end + 1] if 0 <= start < end else text
 
 
-def _propose_refinement(parent_prompt, evidence, model):
+def _propose_refinement(parent_prompt, evidence, model, run_id=""):
     url = os.environ["OPTIMIZER_LLM_URL"].rstrip("/") + "/chat/completions"
-    headers = {"Content-Type": "application/json", "X-EvoHelix-Lane": "eval"}
+    headers = {"Content-Type": "application/json", "X-EvoHelix-Lane": "eval",
+               "X-EvoHelix-Execution-ID": f"opt-{run_id}"}
     key = os.getenv("OPTIMIZER_LLM_API_KEY") or os.getenv(os.getenv("OPTIMIZER_LLM_API_KEY_ENV", ""), "")
     if key:
         headers["Authorization"] = f"Bearer {key}"
     data = {
         "model": os.getenv("OPTIMIZER_LLM_MODEL") or model,
+        "temperature": 0,
+        "max_tokens": 1500,
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": "Improve the parent prompt using the failure evidence. "
-             "Return JSON with hypothesis, mutation_summary and the full replacement system prompt under system."},
+            {"role": "system", "content": "Infer generalizable policy rules and safety constraints from the "
+             "failure evidence (including rubric failures, write-intent failures, and safety vetoes). "
+             "Preserve working behaviors, never hardcode or memorize specific case, order, or user IDs, "
+             "and keep the revised system prompt concise so cost stays bounded. "
+             "Return JSON with hypothesis, mutation_summary, and the full replacement system prompt under system."},
             {"role": "user", "content": json.dumps(dict(parent_prompt=parent_prompt, evidence=evidence),
                                                   ensure_ascii=False)},
         ],
     }
-    with urlopen(Request(url, json.dumps(data).encode(), headers), timeout=30) as response:
+    with urlopen(Request(url, json.dumps(data).encode(), headers), timeout=90) as response:
         raw = json.load(response)["choices"][0]["message"]["content"]
     proposal = json.loads(_extract_json_object(raw))
     if not proposal.get("system", "").strip():
@@ -40,8 +46,9 @@ def _propose_refinement(parent_prompt, evidence, model):
 def optimize(req: dict, client: PlatformClient) -> dict:
     run_id = req["trigger_id"]
     parent = req["parent_version"]
+    baseline = req.get("baseline_version") or parent
     dataset = req["visible_dataset_version"]
-    candidate = f"{parent}-{run_id}"
+    candidate = req.get("candidate_version") or f"{parent}-{run_id}"
 
     summary = client.dataset_summary(dataset)
     if summary.get("uses_judge") and summary.get("judge_version"):
@@ -55,7 +62,9 @@ def optimize(req: dict, client: PlatformClient) -> dict:
     payload = config.get("payload", {})
     prompt = payload.get("system", "")
     if os.getenv("OPTIMIZER_LLM_URL"):
-        proposal = _propose_refinement(prompt, evidence, config["model"])
+        if req.get("job_id") and req.get("cluster_summary"):
+            evidence = dict(diagnostics=evidence, cluster_summary=req["cluster_summary"])
+        proposal = _propose_refinement(prompt, evidence, config["model"], run_id)
         prompt = proposal["system"]
         hypothesis = proposal["hypothesis"]
         refinement = proposal["mutation_summary"]
@@ -73,7 +82,7 @@ def optimize(req: dict, client: PlatformClient) -> dict:
 
     jobs = client.ab_compare({
         "dataset_version": dataset,
-        "baseline_config": parent,
+        "baseline_config": baseline,
         "candidate_config": candidate,
     })
     polling = dict(timeout=float(os.getenv("OPTIMIZER_JOB_TIMEOUT", "300")),
@@ -114,22 +123,26 @@ def optimize(req: dict, client: PlatformClient) -> dict:
         "metrics": metrics,
         "status": status,
     })
+    result = dict(accepted=not rejection, run_id=run_id, candidate_version=candidate,
+                  experiment_id=exp_id, comparison=comparison, jobs=jobs)
     if rejection:
-        return dict(accepted=False, run_id=run_id, message=rejection)
+        return dict(result, message=rejection)
     frontier = client.pareto_frontier(dataset)
 
     release = {
         "dataset_version": dataset,
-        "parent_version": parent,
+        "parent_version": baseline,
         "config_version": candidate,
         "primary_metric": "pass_rate",
     }
     if req.get("sealed_dataset_ref"):
         release["sealed_dataset_version"] = req["sealed_dataset_ref"]
     submitted = client.create_release(release)
+    release_id = submitted["release_id"]
+    result.update(release_id=release_id, message=f"Submitted release {release_id}, Pareto entries: {len(frontier)}")
     if os.getenv("OPTIMIZER_WAIT_RELEASE", "").lower() in ("1", "true", "yes"):
-        release_id = submitted["release_id"]
         settled = client.wait_release(release_id, **polling)
+        result["release_status"] = settled["status"]
         mapped = {
             "PROMOTED": "promoted",
             "REJECTED_OVERFIT": "rejected_overfit",
@@ -139,8 +152,7 @@ def optimize(req: dict, client: PlatformClient) -> dict:
         }.get(settled["status"])
         if mapped:
             client.update_experiment_status(exp_id, mapped, release_id)
-    return dict(accepted=True, run_id=run_id,
-                message=f"Submitted release {submitted['release_id']}, Pareto entries: {len(frontier)}")
+    return result
 
 
 if __name__ == "__main__":
