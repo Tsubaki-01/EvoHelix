@@ -118,7 +118,7 @@ SELECT event_id, trace_id, event_type, error_type, tool_name, signal_type, signa
        input, input_ref, recording_set_id, tools, status, loop_detected, semantic_fail, rubric_results,
        toUInt8(latency_ms >= %[2]d) AS slow, toUInt8(occurred_at >= cutoff) AS recent
 FROM traces
-INNER JOIN (SELECT trace_id, max(semantic) AS semantic_fail, max(rubric_results) AS rubric_results FROM suspects GROUP BY trace_id) USING (trace_id)
+INNER JOIN (SELECT trace_id, max(semantic) AS semantic_fail, max(rubric_results) AS rubric_results FROM suspects GROUP BY trace_id) AS matched USING (trace_id)
 WHERE occurred_at >= cutoff OR event_type = 'request_finished'
 ORDER BY occurred_at, event_id
 LIMIT 1 BY event_id
