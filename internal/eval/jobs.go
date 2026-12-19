@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
@@ -327,6 +330,10 @@ func writeResult(w http.ResponseWriter, body any, err error) {
 
 func (j Jobs) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /datasets", j.listDatasets)
+	mux.HandleFunc("GET /configs", j.listConfigs)
+	mux.HandleFunc("GET /jobs", j.listJobs)
+	mux.HandleFunc("GET /jobs/{id}/artifacts", j.getJobArtifact)
 	mux.HandleFunc("PUT /datasets/{version}", j.putDataset)
 	mux.HandleFunc("GET /datasets/{version}", j.getDataset)
 	mux.HandleFunc("GET /datasets/{version}/summary", j.datasetSummary)
@@ -340,6 +347,97 @@ func (j Jobs) Handler() http.Handler {
 	root.Handle("/", mux)
 	root.Handle("/v2/", http.StripPrefix("/v2", mux))
 	return root
+}
+
+func (j Jobs) listDatasets(w http.ResponseWriter, r *http.Request) {
+	const prefix = "datasets/visible/"
+	keys, err := j.Objects.List(r.Context(), prefix)
+	rows := make([]map[string]string, 0, len(keys))
+	for _, key := range keys {
+		if version, ok := strings.CutSuffix(strings.TrimPrefix(key, prefix), ".json"); ok {
+			rows = append(rows, map[string]string{"version": version})
+		}
+	}
+	slices.SortFunc(rows, func(a, b map[string]string) int {
+		return strings.Compare(a["version"], b["version"])
+	})
+	writeResult(w, rows, err)
+}
+
+func (j Jobs) listConfigs(w http.ResponseWriter, r *http.Request) {
+	rows, err := configcenter.List(r.Context(), j.Etcd)
+	writeResult(w, rows, err)
+}
+
+func (j Jobs) listJobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, err := platform.QueryLimit(q, "limit", 50, 200)
+	if err != nil {
+		writeResult(w, nil, invalidInput(err.Error()))
+		return
+	}
+	var data json.RawMessage
+	err = j.Store.DB.QueryRow(r.Context(), `
+		SELECT coalesce(jsonb_agg(to_jsonb(j) || jsonb_build_object('progress', (
+			SELECT jsonb_build_object(
+				'total', count(*),
+				'pending', count(*) FILTER (WHERE status = 'PENDING'),
+				'running', count(*) FILTER (WHERE status = 'RUNNING'),
+				'waiting_llm', count(*) FILTER (WHERE status = 'WAITING_LLM'),
+				'succeeded', count(*) FILTER (WHERE status = 'SUCCEEDED'),
+				'failed', count(*) FILTER (WHERE status = 'FAILED'),
+				'aborted', count(*) FILTER (WHERE status = 'ABORTED'))
+			FROM eval_tasks t WHERE t.job_id = j.job_id
+		)) ORDER BY j.created_at DESC), '[]'::jsonb)
+		FROM (
+			SELECT j.* FROM eval_jobs j WHERE NOT j.is_sealed
+				AND ($1 = '' OR j.status = $1)
+				AND ($2 = '' OR j.dataset_version = $2)
+				AND ($3 = '' OR j.config_version = $3)
+			ORDER BY j.created_at DESC LIMIT $4
+		) j`, q.Get("status"), q.Get("dataset_version"), q.Get("config_version"), limit).Scan(&data)
+	writeResult(w, data, err)
+}
+
+func (j Jobs) getJobArtifact(w http.ResponseWriter, r *http.Request) {
+	ctx, id := r.Context(), r.PathValue("id")
+	if _, err := j.visibleTrials(ctx, id); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	q := r.URL.Query()
+	caseID := q.Get("case_id")
+	if caseID == "" {
+		writeResult(w, nil, invalidInput("case_id required"))
+		return
+	}
+	trial := 0
+	if q.Has("trial_idx") {
+		n, err := strconv.Atoi(q.Get("trial_idx"))
+		if err != nil || n < 0 {
+			writeResult(w, nil, invalidInput("trial_idx must be a non-negative integer"))
+			return
+		}
+		trial = n
+	}
+	var ref string
+	err := j.Store.DB.QueryRow(ctx, `SELECT coalesce(artifacts_ref, '') FROM eval_results
+		WHERE job_id = $1 AND case_id = $2 AND trial_idx = $3`, id, caseID, trial).Scan(&ref)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	if !strings.HasPrefix(ref, "artifacts/") || strings.Contains(ref, "..") {
+		writeResult(w, nil, storage.ErrNotFound)
+		return
+	}
+	raw, err := j.Objects.Get(ctx, ref)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(raw)
 }
 
 func (j Jobs) putDataset(w http.ResponseWriter, r *http.Request) {

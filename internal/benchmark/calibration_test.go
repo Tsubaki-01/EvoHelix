@@ -12,6 +12,22 @@ import (
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 )
 
+func TestListJudgeCalibrations(t *testing.T) {
+	objects := memoryObjects{"benchmark/other.json": []byte("ignore")}
+	h := (&Service{Objects: objects}).Handler()
+	list := func() string { return call(t, h, "GET", "/v2/judge/calibrations", "", 200) }
+	if got := strings.TrimSpace(list()); got != "[]" {
+		t.Fatal(got)
+	}
+	for version, day := range map[string]string{"a": "01", "b": "02", "c": "02"} {
+		objects["benchmark/calibrations/"+version+".json"] = []byte(`{"judge_version":"` + version + `","calibrated_at":"2026-12-` + day + `T00:00:00Z"}`)
+	}
+	var rows []protocol.JudgeCalibrationReport
+	if err := json.Unmarshal([]byte(list()), &rows); err != nil || len(rows) != 3 || rows[0].JudgeVersion != "b" || rows[1].JudgeVersion != "c" || rows[2].JudgeVersion != "a" {
+		t.Fatalf("calibrations: %v %v", rows, err)
+	}
+}
+
 func TestJudgeCalibration(t *testing.T) {
 	items := []protocol.RubricItem{{ID: "a", Level: "essential"}, {ID: "v", Level: "veto"}}
 	want, _ := protocol.BuildRubricJudgeRequest("m", "criteria", items, nil)

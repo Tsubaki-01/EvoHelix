@@ -71,20 +71,32 @@ func (s releaseStore) createReleaseWithJobs(ctx context.Context, dataset, sealed
 	return releaseID, err
 }
 
+const publicReleaseJSON = `to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id'
+	#- '{sealed_gate_result,job_pair}' || jsonb_build_object(
+		'history', coalesce((
+			SELECT jsonb_agg(to_jsonb(h) ORDER BY generation)
+			FROM release_history h
+			WHERE h.release_id = c.release_id
+		), '[]'::jsonb)
+	)`
+
 func (s releaseStore) releaseJSON(ctx context.Context, id string) (json.RawMessage, error) {
 	var row json.RawMessage
-	err := s.db.QueryRow(ctx, `
-		SELECT to_jsonb(c) - 'sealed_baseline_job_id' - 'sealed_candidate_job_id'
-			#- '{sealed_gate_result,job_pair}' || jsonb_build_object(
-			'history', coalesce((
-				SELECT jsonb_agg(to_jsonb(h) ORDER BY generation)
-				FROM release_history h
-				WHERE h.release_id = c.release_id
-			), '[]'::jsonb)
-		)
-		FROM config_releases c
+	err := s.db.QueryRow(ctx, `SELECT `+publicReleaseJSON+` FROM config_releases c
 		WHERE c.release_id = $1`, id).Scan(&row)
 	return row, err
+}
+
+func (s releaseStore) listReleases(ctx context.Context, status string, limit int) (json.RawMessage, error) {
+	var rows json.RawMessage
+	err := s.db.QueryRow(ctx, `
+		SELECT coalesce(jsonb_agg(`+publicReleaseJSON+` ORDER BY c.created_at DESC), '[]'::jsonb)
+		FROM (
+			SELECT c.* FROM config_releases c
+			WHERE ($1 = '' OR c.status = $1)
+			ORDER BY c.created_at DESC LIMIT $2
+		) c`, status, limit).Scan(&rows)
+	return rows, err
 }
 
 const pendingVisibleGate = `
@@ -310,8 +322,14 @@ func (s releaseStore) recordDecision(
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS(SELECT 1 FROM release_history WHERE revision IS NULL)
 			    OR EXISTS(SELECT 1 FROM config_releases WHERE status IN ('CANARY', 'ACTIVATING', 'ROLLING_BACK') AND release_id <> $1)`,
-			rel.ID).Scan(&busy); err != nil || busy {
+			rel.ID).Scan(&busy); err != nil {
 			return err
+		}
+		if busy {
+			if rollback {
+				return errStageMismatch
+			}
+			return nil
 		}
 
 		if currentStable != rel.Parent {
@@ -379,8 +397,14 @@ func (s releaseStore) recordDecision(
 			  AND ($10 OR slow_hits = 0)`,
 			rel.ID, nextStatus, nextRatio, route.Generation, rollbackReason,
 			rel.Status, rel.Generation, rel.Ratio, participants, rollback)
-		if err != nil || cmd.RowsAffected() == 0 {
+		if err != nil {
 			return err
+		}
+		if cmd.RowsAffected() == 0 {
+			if rollback {
+				return errStageMismatch
+			}
+			return nil
 		}
 
 		_, err = tx.Exec(ctx,

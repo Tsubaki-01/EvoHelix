@@ -99,6 +99,11 @@ func listJSONObjects[T any](ctx context.Context, objects ObjectStore, prefix str
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v2/judge/calibrate", post(s.CalibrateJudge))
+	mux.HandleFunc("GET /v2/traces", s.listTraces)
+	mux.HandleFunc("GET /v2/judge/calibrations", func(w http.ResponseWriter, r *http.Request) {
+		rows, err := s.ListJudgeCalibrations(r.Context())
+		writeResult(w, rows, err)
+	})
 	mux.HandleFunc("GET /v2/judge/calibrations/{version}", func(w http.ResponseWriter, r *http.Request) {
 		report, err := s.GetJudgeCalibration(r.Context(), r.PathValue("version"))
 		writeResult(w, report, err)

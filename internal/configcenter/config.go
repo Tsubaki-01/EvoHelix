@@ -2,10 +2,13 @@
 package configcenter
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -18,6 +21,35 @@ var (
 	ErrInvalidConfig  = errors.New("version and valid JSON payload required")
 	ErrConfigConflict = errors.New("version already exists with different configuration")
 )
+
+type ConfigSummary struct {
+	Version        string `json:"version"`
+	Model          string `json:"model"`
+	CreateRevision int64  `json:"create_revision"`
+	ModRevision    int64  `json:"mod_revision"`
+}
+
+func List(ctx context.Context, c *clientv3.Client) ([]ConfigSummary, error) {
+	res, err := c.Get(ctx, VersionsPrefix, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]ConfigSummary, 0, len(res.Kvs))
+	for _, kv := range res.Kvs {
+		var cfg protocol.ConfigEnvelope
+		if err := json.Unmarshal(kv.Value, &cfg); err != nil {
+			return nil, err
+		}
+		rows = append(rows, ConfigSummary{
+			Version: strings.TrimPrefix(string(kv.Key), VersionsPrefix), Model: cfg.Model,
+			CreateRevision: kv.CreateRevision, ModRevision: kv.ModRevision,
+		})
+	}
+	slices.SortFunc(rows, func(a, b ConfigSummary) int {
+		return cmp.Or(cmp.Compare(b.CreateRevision, a.CreateRevision), cmp.Compare(a.Version, b.Version))
+	})
+	return rows, nil
+}
 
 func Get(ctx context.Context, c *clientv3.Client, version string) (protocol.ConfigEnvelope, error) {
 	res, err := c.Get(ctx, VersionsPrefix+version)

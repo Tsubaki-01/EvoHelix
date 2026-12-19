@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -136,6 +137,18 @@ func WithHeaders(client *http.Client, headers map[string]string) *http.Client {
 	}
 	sender.Transport = headerTransport{sender.Transport, headers}
 	return &sender
+}
+
+// QueryLimit reads a positive query parameter, clamped to [1, upper].
+func QueryLimit(q url.Values, name string, fallback, upper int) (int, error) {
+	if !q.Has(name) {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(q.Get(name))
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer", name)
+	}
+	return min(max(n, 1), upper), nil
 }
 
 func TrimEscapedPath(r *http.Request, prefix, suffix string) (string, bool) {

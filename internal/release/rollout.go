@@ -466,6 +466,7 @@ func (c Controller) Handle(mux *http.ServeMux) {
 	mux.HandleFunc("GET /releases", c.findRelease)
 	mux.HandleFunc("GET /releases/{id}", c.getRelease)
 	mux.HandleFunc("POST /releases/{id}/promote", c.promote)
+	mux.HandleFunc("POST /releases/{id}/rollback", c.rollback)
 	mux.HandleFunc("POST /gateway-seconds", c.gatewaySeconds)
 	mux.HandleFunc("GET /route", c.getRoute)
 	mux.HandleFunc("GET /metrics", c.metrics)
@@ -519,13 +520,32 @@ func (c Controller) createRelease(w http.ResponseWriter, r *http.Request) {
 
 func (c Controller) findRelease(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	id, err := c.store().findReleaseID(r.Context(), q.Get("dataset_version"), q.Get("parent_version"), q.Get("config_version"))
-	writeResult(w, map[string]any{"exists": id != "", "release_id": id}, err)
+	dataset, parent, config := q.Get("dataset_version"), q.Get("parent_version"), q.Get("config_version")
+	if dataset != "" || parent != "" || config != "" {
+		id, err := c.store().findReleaseID(r.Context(), dataset, parent, config)
+		writeResult(w, map[string]any{"exists": id != "", "release_id": id}, err)
+		return
+	}
+	limit, err := platform.QueryLimit(q, "limit", 50, 200)
+	if err != nil {
+		writeResult(w, nil, invalidInput(err.Error()))
+		return
+	}
+	rows, err := c.store().listReleases(r.Context(), q.Get("status"), limit)
+	writeResult(w, rows, err)
 }
 
 func (c Controller) getRelease(w http.ResponseWriter, r *http.Request) {
 	row, err := c.store().releaseJSON(r.Context(), r.PathValue("id"))
 	writeResult(w, row, err)
+}
+
+func (c Controller) expectedCanary(r *http.Request, stage int) (Release, error) {
+	rel, err := c.store().getRelease(r.Context(), r.PathValue("id"))
+	if err == nil && (rel.Status != "CANARY" || stage != rel.Ratio) {
+		err = errStageMismatch
+	}
+	return rel, err
 }
 
 func (c Controller) promote(w http.ResponseWriter, r *http.Request) {
@@ -536,17 +556,33 @@ func (c Controller) promote(w http.ResponseWriter, r *http.Request) {
 		platform.WriteDecodeError(w, err, err.Error())
 		return
 	}
-	rel, err := c.store().getRelease(r.Context(), r.PathValue("id"))
-	if err != nil {
-		writeResult(w, nil, err)
-		return
+	rel, err := c.expectedCanary(r, req.Stage)
+	if err == nil {
+		err = c.evaluateStage(r.Context(), rel, true)
 	}
-	if rel.Status != "CANARY" || req.Stage != rel.Ratio {
-		writeResult(w, nil, errStageMismatch)
-		return
-	}
-	err = c.evaluateStage(r.Context(), rel, true)
 	writeResult(w, map[string]bool{"received": true}, err)
+}
+
+func (c Controller) rollback(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Stage  int    `json:"expected_stage"`
+		Reason string `json:"reason"`
+	}
+	if err := platform.DecodeJSON(r, &req); err != nil {
+		platform.WriteDecodeError(w, err, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		req.Reason = "manual rollback"
+	}
+	rel, err := c.expectedCanary(r, req.Stage)
+	if err == nil {
+		err = c.decide(r.Context(), rel, true, req.Reason, Observation{})
+	}
+	if err == nil {
+		err = c.syncPendingRoute(r.Context())
+	}
+	writeResult(w, map[string]bool{"rolled_back": true}, err)
 }
 
 func (c Controller) gatewaySeconds(w http.ResponseWriter, r *http.Request) {
