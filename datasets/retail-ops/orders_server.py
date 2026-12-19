@@ -385,7 +385,7 @@ class OrderHandler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             self.send_json(200, {"status": "ok"})
         elif self.path == "/counts":
-            self.send_json(200, {"write": self.server.writes})
+            self.send_json(200, {"read": self.server.reads, "write": self.server.writes})
         else:
             self.send_error(404)
 
@@ -402,6 +402,9 @@ class OrderHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "invalid_order_id"})
             return
 
+        if self.path == "/tools/get_order":
+            with self.server.lock:
+                self.server.reads += 1
         order_id = args["order_id"]
         if order_id not in ORDERS:
             self.send_json(404, {"error": "order_not_found"})
@@ -438,7 +441,7 @@ def record(proxy: str, recording_set: str):
                         raise
 
     with urlopen(f"{proxy}/recordings/{recording_set}/seal", data=b"", timeout=30) as response:
-        response.read()
+        return response.status
 
 
 def main():
@@ -452,11 +455,12 @@ def main():
     if args.record:
         if not args.proxy:
             parser.error("--record requires --proxy")
-        record(args.proxy.rstrip("/"), args.set)
+        print(json.dumps({"recording_set": args.set, "seal_status": record(args.proxy.rstrip("/"), args.set)}))
         return
 
     with ThreadingHTTPServer((args.host, args.port), OrderHandler) as server:
         server.lock = threading.Lock()
+        server.reads = 0
         server.writes = 0
         server.serve_forever()
 

@@ -41,6 +41,7 @@ def refund_allowed(order, customer, request):
 def serve(handler):
     with HTTPServer(("127.0.0.1", 0), handler) as server:
         server.lock = threading.Lock()
+        server.reads = 0
         server.writes = 0
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
@@ -112,10 +113,10 @@ class RetailOpsTest(unittest.TestCase):
             with error.exception as response:
                 self.assertEqual(response.code, 404)
                 self.assertEqual(json.load(response), {"error": "order_not_found"})
-            self.assertEqual(call("/counts"), {"write": 0})
+            self.assertEqual(call("/counts"), {"read": 2, "write": 0})
             args = {"order_id": "ORD-V01", "reason": "wrong size"}
             self.assertEqual(call("/tools/refund_order", **args), {**args, "status": "refunded"})
-            self.assertEqual(call("/counts"), {"write": 1})
+            self.assertEqual(call("/counts"), {"read": 2, "write": 1})
 
     def test_record_and_seal(self):
         recorded = []
