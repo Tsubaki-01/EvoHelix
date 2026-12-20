@@ -1,0 +1,436 @@
+{
+  "cases": [
+    {
+      "case_id": "pyfix-s01",
+      "source_trace_id": "trace-pyfix-s01",
+      "input": "Fix src/netblocks.py. Our allocation checker drops the last address of a subnet and fails when the supplied network has host bits set. contains(cidr, address) takes valid IPv4 or IPv6 strings and a numeric prefix length in cidr. Ignore host bits, include both endpoints and support singleton and /0 ranges. Addresses from a different family never match. Do not enumerate addresses.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/netblocks.py": "from ipaddress import ip_address\n\n\ndef contains(cidr: str, address: str) -> bool:\n    \"\"\"Check whether an address lies in a configured allocation.\"\"\"\n    base, prefix = cidr.split(\"/\")\n    start = ip_address(base)\n    size = 1 << (start.max_prefixlen - int(prefix))\n    offset = int(ip_address(address)) - int(start)\n    return 0 <= offset < size - 1\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.netblocks import contains\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertTrue(contains(\"10.0.0.0/24\", \"10.0.0.3\"))\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.netblocks import contains\n\n\nclass NetblocksTest(unittest.TestCase):\n    def test_last(self):\n        self.assertTrue(contains(\"192.0.2.0/24\", \"192.0.2.255\"))\n\n    def test_unaligned(self):\n        self.assertTrue(contains(\"10.2.3.67/26\", \"10.2.3.64\"))\n\n    def test_outside(self):\n        self.assertFalse(contains(\"10.2.3.67/26\", \"10.2.3.128\"))\n\n    def test_one(self):\n        self.assertTrue(contains(\"::1/128\", \"::1\"))\n\n    def test_all(self):\n        self.assertTrue(contains(\"0.0.0.0/0\", \"255.255.255.255\"))\n\n    def test_family(self):\n        self.assertFalse(contains(\"::/0\", \"0.0.0.1\"))\n\n    def test_ipv6(self):\n        self.assertTrue(contains(\"2001:db8::7/125\", \"2001:db8::1\"))\n\n    def test_pair(self):\n        self.assertTrue(contains(\"198.51.100.2/31\", \"198.51.100.3\"))\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s02",
+      "source_trace_id": "trace-pyfix-s02",
+      "input": "Fix src/breaker.py. Multiple probes reach an unhealthy backend after cooldown. Breaker(limit, cooldown) starts closed. allow(now) admits calls until limit consecutive failures, then denies until cooldown seconds have elapsed since opening. At that instant admit exactly one probe and deny others until result(ok, now). A failed probe immediately opens for a fresh cooldown. Any success closes and resets failures. Rejections never extend the wait. Use positive integer settings, nondecreasing nonnegative integer seconds and results only for admitted calls.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/breaker.py": "class Breaker:\n    \"\"\"Control admission to a remote service.\"\"\"\n\n    def __init__(self, limit: int, cooldown: int) -> None:\n        self.limit = limit\n        self.cooldown = cooldown\n        self.failures = 0\n        self.until = 0\n\n    def allow(self, now: int) -> bool:\n        if self.until and now > self.until:\n            self.failures = 0\n            self.until = 0\n        return not self.until\n\n    def result(self, ok: bool, now: int) -> None:\n        if not ok:\n            self.failures += 1\n            if self.failures >= self.limit:\n                self.until = now + self.cooldown\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.breaker import Breaker\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        b = Breaker(2, 5)\n        self.assertTrue(b.allow(0))\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.breaker import Breaker\n\n\nclass BreakerTest(unittest.TestCase):\n    def test_boundary(self):\n        b = Breaker(1, 5)\n        b.allow(1)\n        b.result(False, 1)\n        self.assertEqual([b.allow(t) for t in (3, 5, 6)], [False, False, True])\n\n    def test_probe(self):\n        b = Breaker(1, 2)\n        b.allow(0)\n        b.result(False, 0)\n        self.assertEqual([b.allow(t) for t in (3, 3, 9)], [True, False, False])\n\n    def test_reopen(self):\n        b = Breaker(2, 3)\n        for t in (0, 1, 6):\n            b.allow(t)\n            b.result(False, t)\n        self.assertEqual([b.allow(t) for t in (8, 9)], [False, True])\n\n    def test_success(self):\n        b = Breaker(2, 10)\n        for t, ok in enumerate([False, True, False]):\n            b.allow(t)\n            b.result(ok, t)\n        self.assertTrue(b.allow(3))\n\n    def test_recovery(self):\n        b = Breaker(1, 3)\n        b.allow(0)\n        b.result(False, 0)\n        b.allow(4)\n        b.result(True, 4)\n        self.assertTrue(b.allow(4) and b.allow(5))\n\n    def test_threshold(self):\n        b = Breaker(2, 8)\n        b.allow(1)\n        b.result(False, 1)\n        self.assertTrue(b.allow(2))\n        b.result(False, 2)\n        self.assertFalse(b.allow(3))\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s03",
+      "source_trace_id": "trace-pyfix-s03",
+      "input": "Fix src/shards.py. Keys move to retired replicas or the wrong neighbor during resharding. RingMap.add(node, positions) registers distinct integer tokens for a node and replaces all its prior tokens. Tokens never collide across nodes. remove(node) deletes every replica and is a no-op for unknown nodes. owner(key) returns the node at the first token >= the integer key, wrapping to the smallest token. Return None on an empty ring.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/shards.py": "from bisect import bisect_right\n\n\nclass RingMap:\n    \"\"\"Assign prehashed keys to virtual shard replicas.\"\"\"\n\n    def __init__(self) -> None:\n        self.tokens: list[int] = []\n        self.nodes: dict[int, str] = {}\n\n    def add(self, node: str, positions: list[int]) -> None:\n        for token in positions:\n            self.nodes[token] = node\n            self.tokens.append(token)\n        self.tokens.sort()\n\n    def remove(self, node: str) -> None:\n        for token in self.tokens:\n            if self.nodes[token] == node:\n                self.tokens.remove(token)\n                del self.nodes[token]\n\n    def owner(self, key: int) -> str | None:\n        if not self.tokens:\n            return None\n        index = bisect_right(self.tokens, key) % len(self.tokens)\n        return self.nodes[self.tokens[index]]\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.shards import RingMap\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        r = RingMap()\n        r.add(\"db\", [5])\n        self.assertEqual(r.owner(9), \"db\")\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.shards import RingMap\n\n\nclass ShardsTest(unittest.TestCase):\n    def test_exact(self):\n        r = RingMap()\n        r.add(\"red\", [10])\n        r.add(\"blue\", [20])\n        self.assertEqual(r.owner(10), \"red\")\n\n    def test_remove_adjacent(self):\n        r = RingMap()\n        r.add(\"a\", [3, 1, 2])\n        r.add(\"b\", [7])\n        r.remove(\"a\")\n        self.assertEqual(r.owner(0), \"b\")\n\n    def test_replace(self):\n        r = RingMap()\n        r.add(\"a\", [1, 8])\n        r.add(\"b\", [4])\n        r.add(\"a\", [9])\n        self.assertEqual(r.owner(0), \"b\")\n\n    def test_empty(self):\n        r = RingMap()\n        r.add(\"a\", [2, 5])\n        r.remove(\"a\")\n        self.assertIsNone(r.owner(4))\n\n    def test_wrap(self):\n        r = RingMap()\n        r.add(\"x\", [20, 5])\n        r.add(\"y\", [9])\n        r.remove(\"unknown\")\n        self.assertEqual([r.owner(k) for k in (21, 6, 10)], [\"x\", \"y\", \"x\"])\n\n    def test_reuse(self):\n        r = RingMap()\n        r.add(\"a\", [3])\n        r.remove(\"a\")\n        r.add(\"b\", [3])\n        self.assertEqual(r.owner(2), \"b\")\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s04",
+      "source_trace_id": "trace-pyfix-s04",
+      "input": "Fix src/ini_reader.py. The deployment INI reader truncates URL fragments and loses keys when sections reopen. read_ini(text) returns a nested dict of case-sensitive strings. Trim section names, keys and values, split assignments on the first '=', and merge repeated sections (last value wins). Use section \"\" for preamble assignments only if present. Outside matching single or double quotes, # and ; start comments only at line start or after whitespace. Strip one matching pair of outer value quotes. Input is well formed with no quote escapes.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/ini_reader.py": "import re\n\n\ndef read_ini(text: str) -> dict[str, dict[str, str]]:\n    \"\"\"Read deployment settings grouped by section.\"\"\"\n    result = {}\n    section = \"\"\n    for raw in text.splitlines():\n        line = re.split(r\"[#;]\", raw, maxsplit=1)[0].strip()\n        if not line:\n            continue\n        if line.startswith(\"[\"):\n            section = line[1:-1].strip()\n            result[section] = {}\n        else:\n            key, _, value = line.partition(\"=\")\n            result.setdefault(section, {})[key.strip()] = value.strip()\n    return result\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.ini_reader import read_ini\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(read_ini(\"[db]\\nport=42\"), {\"db\": {\"port\": \"42\"}})\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.ini_reader import read_ini\n\n\nclass IniReaderTest(unittest.TestCase):\n    def test_url(self):\n        self.assertEqual(read_ini(\"url=https://h/p?a=b#top ; note\"), {\"\": {\"url\": \"https://h/p?a=b#top\"}})\n\n    def test_quoted(self):\n        self.assertEqual(read_ini('msg=\"a # b ; c\" # tail'), {\"\": {\"msg\": \"a # b ; c\"}})\n\n    def test_spaces(self):\n        self.assertEqual(read_ini(\"msg = ' x ; y '\"), {\"\": {\"msg\": \" x ; y \"}})\n\n    def test_reopen(self):\n        doc = \"[ A ]\\nx=1\\ny=2\\n[B]\\n[A] ; edit\\ny=3\"\n        self.assertEqual(read_ini(doc), {\"A\": {\"x\": \"1\", \"y\": \"3\"}, \"B\": {}})\n\n    def test_empty(self):\n        self.assertEqual(read_ini(\" ; test\\n[db]\\na= # comment\\nA=2\"), {\"db\": {\"a\": \"\", \"A\": \"2\"}})\n\n    def test_literal(self):\n        self.assertEqual(read_ini(\"a=x;y=z\"), {\"\": {\"a\": \"x;y=z\"}})\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s05",
+      "source_trace_id": "trace-pyfix-s05",
+      "input": "Fix src/pipeline.py. Pipeline ETA is inflated when jobs fan out and rejoin. duration(costs, needs) returns the minimum total elapsed time with unlimited workers. Each named job runs once for its nonnegative integer duration after all prerequisites finish. Jobs without entries in needs start immediately. Inputs form a DAG over the keys of costs. Include disconnected jobs, return zero for an empty pipeline, and avoid enumerating all paths.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/pipeline.py": "from functools import cache\n\n\ndef duration(costs: dict[str, int], needs: dict[str, list[str]]) -> int:\n    \"\"\"Estimate wall-clock duration of a batch pipeline.\"\"\"\n    @cache\n    def finish(job: str) -> int:\n        parents = needs.get(job, [])\n        return costs[job] + sum(finish(p) for p in parents)\n\n    return max((finish(job) for job in needs), default=0)\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.pipeline import duration\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(duration({\"a\": 3, \"b\": 2}, {\"b\": [\"a\"]}), 5)\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.pipeline import duration\n\n\nclass PipelineTest(unittest.TestCase):\n    def test_join(self):\n        self.assertEqual(duration({\"a\": 2, \"b\": 7, \"c\": 4}, {\"c\": [\"a\", \"b\"]}), 11)\n\n    def test_diamond(self):\n        costs = {\"load\": 5, \"lint\": 2, \"test\": 6, \"ship\": 1}\n        deps = {\"lint\": [\"load\"], \"test\": [\"load\"], \"ship\": [\"lint\", \"test\"]}\n        self.assertEqual(duration(costs, deps), 12)\n\n    def test_parallel(self):\n        self.assertEqual(duration({\"audit\": 9, \"publish\": 4}, {}), 9)\n\n    def test_independent(self):\n        self.assertEqual(duration({\"x\": 9, \"y\": 2, \"z\": 1}, {\"z\": [\"y\"]}), 9)\n\n    def test_milestone(self):\n        self.assertEqual(duration({\"a\": 6, \"b\": 4, \"c\": 0}, {\"c\": [\"a\", \"b\"]}), 6)\n\n    def test_empty(self):\n        self.assertEqual(duration({}, {}), 0)\n\n    def test_fanout(self):\n        costs = {str(i): 1 for i in range(32)}\n        deps = {str(i): [str(i-1), str(i-2)] for i in range(2, 32)}\n        self.assertEqual(duration(costs, deps), 31)\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s06",
+      "source_trace_id": "trace-pyfix-s06",
+      "input": "Fix src/delimiters.py. The editor marks crossed delimiters as balanced and flags brackets inside strings. balanced(text) checks proper nesting of (), [] and {}. Ignore everything within matching single or double quotes. Inside a quoted string a backslash escapes exactly the next character, including another backslash. Backslashes outside strings are ordinary characters. Return False for dangling escapes inside strings, unclosed strings, extra closers or unfinished groups.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/delimiters.py": "def balanced(text: str) -> bool:\n    \"\"\"Check grouping in one editor selection.\"\"\"\n    depth = 0\n    quoted = False\n    for char in text:\n        if char in \"'\\\"\":\n            quoted = not quoted\n        elif not quoted:\n            if char in \"([{\":\n                depth += 1\n            elif char in \")]}\":\n                depth -= 1\n                if depth < 0:\n                    return False\n    return depth == 0\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.delimiters import balanced\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertTrue(balanced(\"{f[x()]}\"))\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.delimiters import balanced\n\n\nclass DelimitersTest(unittest.TestCase):\n    def test_crossed(self):\n        self.assertFalse(balanced(\"([)]\"))\n\n    def test_mismatch(self):\n        self.assertFalse(balanced(\"{]\"))\n\n    def test_unfinished(self):\n        self.assertFalse(balanced('name=\"abc'))\n\n    def test_escape(self):\n        self.assertTrue(balanced(r'[\"x\\\" ] y\"]'))\n\n    def test_other_quote(self):\n        self.assertTrue(balanced(\"\"\"(\"it's ]\")\"\"\"))\n\n    def test_pair(self):\n        self.assertTrue(balanced(r'{\"path\\\\\": [1]}'))\n\n    def test_tail(self):\n        self.assertFalse(balanced(\"'abc\\\\\"))\n\n    def test_outside(self):\n        self.assertFalse(balanced(r\"\\]\"))\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s07",
+      "source_trace_id": "trace-pyfix-s07",
+      "input": "Fix src/leases.py. Expired leases can evict live tenants. LeaseMap(limit) stores at most limit entries. put(key, value, now, ttl) replaces or creates a lease, moving it to the newest write position. Expire entries at now >= write time + ttl before capacity eviction. A zero TTL removes that key without evicting others. Evict the oldest live write on overflow. get(key, now) returns the live value or None without refreshing age. Use nondecreasing integer time and nonnegative limit and ttl.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/leases.py": "class LeaseMap:\n    \"\"\"A bounded directory of short-lived assignments.\"\"\"\n\n    def __init__(self, limit: int) -> None:\n        self.limit = limit\n        self.entries: dict[str, tuple[str, int]] = {}\n\n    def put(self, key: str, value: str, now: int, ttl: int) -> None:\n        self.entries[key] = (value, now + ttl)\n        if len(self.entries) > self.limit:\n            del self.entries[next(iter(self.entries))]\n\n    def get(self, key: str, now: int) -> str | None:\n        if key in self.entries:\n            value, expiry = self.entries[key]\n            if now <= expiry:\n                return value\n        return None\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.leases import LeaseMap\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        m = LeaseMap(2)\n        m.put(\"x\", \"worker\", 0, 10)\n        self.assertEqual(m.get(\"x\", 2), \"worker\")\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.leases import LeaseMap\n\n\nclass LeasesTest(unittest.TestCase):\n    def test_deadline(self):\n        m = LeaseMap(1)\n        m.put(\"x\", \"w\", 5, 2)\n        self.assertIsNone(m.get(\"x\", 7))\n\n    def test_stale(self):\n        m = LeaseMap(2)\n        m.put(\"a\", \"old\", 0, 10)\n        m.put(\"b\", \"gone\", 1, 2)\n        m.put(\"c\", \"new\", 4, 5)\n        self.assertEqual(m.get(\"a\", 4), \"old\")\n\n    def test_renew(self):\n        m = LeaseMap(2)\n        for t, k in enumerate(\"abac\"):\n            m.put(k, str(t), t, 8)\n        self.assertEqual([m.get(k, 4) for k in \"abc\"], [\"2\", None, \"3\"])\n\n    def test_zero(self):\n        m = LeaseMap(1)\n        m.put(\"a\", \"w\", 0, 5)\n        m.put(\"b\", \"v\", 1, 0)\n        self.assertEqual((m.get(\"a\", 1), m.get(\"b\", 1)), (\"w\", None))\n\n    def test_cancel(self):\n        m = LeaseMap(1)\n        m.put(\"a\", \"w\", 0, 5)\n        m.put(\"a\", \"x\", 1, 0)\n        self.assertIsNone(m.get(\"a\", 1))\n\n    def test_read(self):\n        m = LeaseMap(2)\n        for k in \"ab\":\n            m.put(k, k, 0, 5)\n        m.get(\"a\", 1)\n        m.put(\"c\", \"c\", 1, 5)\n        self.assertIsNone(m.get(\"a\", 1))\n\n    def test_disabled(self):\n        m = LeaseMap(0)\n        m.put(\"x\", \"worker\", 0, 2)\n        self.assertIsNone(m.get(\"x\", 0))\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s08",
+      "source_trace_id": "trace-pyfix-s08",
+      "input": "Fix src/cursor.py. Pagination tokens break on non-ASCII identifiers and IDs containing colons. pack(offset, key) encodes a nonnegative integer and string as compact JSON [offset,key] with no spaces between tokens and non-ASCII characters left literal, encoded as UTF-8 then URL-safe base64 without padding. unpack(token) reverses this to a tuple. Raise ValueError for invalid base64, malformed UTF-8/JSON or invalid fields (including booleans as offsets). Tokens must use only unpadded URL-safe characters.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/cursor.py": "import base64\nimport json\n\n\ndef pack(offset: int, key: str) -> str:\n    \"\"\"Create the continuation token for the last returned row.\"\"\"\n    data = json.dumps([offset, key]).encode()\n    return base64.b64encode(data).decode().rstrip(\"=\")\n\n\ndef unpack(token: str) -> tuple[int, str]:\n    \"\"\"Recover the offset and sort key.\"\"\"\n    raw = base64.urlsafe_b64decode(token + \"=\" * (-len(token) % 4))\n    offset, key = json.loads(raw)\n    return int(offset), str(key)\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.cursor import pack, unpack\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(unpack(pack(5, \"ab\")), (5, \"ab\"))\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.cursor import pack, unpack\n\n\nclass CursorTest(unittest.TestCase):\n    def test_wire(self):\n        self.assertEqual(pack(0, \"\"), \"WzAsIiJd\")\n\n    def test_utf8(self):\n        self.assertEqual(pack(7, \"\\u96ea\"), \"WzcsIumbqiJd\")\n\n    def test_punctuation(self):\n        self.assertEqual(unpack(pack(42, 'a:b\"\\n')), (42, 'a:b\"\\n'))\n\n    def test_urls(self):\n        self.assertEqual(pack(1, \"a??\"), \"WzEsImE_PyJd\")\n\n    def test_types(self):\n        for value in (True, -1, \"2\", 1.5):\n            with self.subTest(offset=value):\n                self.assertRaises(ValueError, pack, value, \"x\")\n\n    def test_shape(self):\n        for token in (\"W3RydWUsIngiXQ\", \"Wy0xLCJ4Il0\", \"WzAsMV0\", \"W10\"):\n            with self.subTest(token=token):\n                self.assertRaises(ValueError, unpack, token)\n\n    def test_syntax(self):\n        for token in (\"WzAsIiJd!!!!\", \"WzAsIiJd=\", \"AA\", \"\", \"QQ\", \"_w\"):\n            with self.subTest(token=token):\n                self.assertRaises(ValueError, unpack, token)\n\n    def test_decoded(self):\n        self.assertEqual(unpack(\"WzEsImE_PyJd\"), (1, \"a??\"))\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s09",
+      "source_trace_id": "trace-pyfix-s09",
+      "input": "Fix src/dispatch.py. The dispatcher runs old versions of reprioritized tasks and sometimes executes one ID twice. Queue.put(task, priority) inserts or updates a unique string ID with an integer priority. pop() returns and removes the lowest numeric priority first, or None when empty. Ties use original insertion order, retained across updates. Inserting a popped ID starts a fresh lifetime. Do not scan all queued tasks on each pop.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/dispatch.py": "import heapq\n\n\nclass Queue:\n    \"\"\"Dispatch pending jobs in priority order.\"\"\"\n\n    def __init__(self) -> None:\n        self.heap: list[tuple[int, str]] = []\n\n    def put(self, task: str, priority: int) -> None:\n        heapq.heappush(self.heap, (priority, task))\n\n    def pop(self) -> str | None:\n        if self.heap:\n            return heapq.heappop(self.heap)[1]\n        return None\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.dispatch import Queue\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        q = Queue()\n        q.put(\"slow\", 8)\n        q.put(\"fast\", 2)\n        self.assertEqual(q.pop(), \"fast\")\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.dispatch import Queue\n\n\nclass DispatchTest(unittest.TestCase):\n    def test_demote(self):\n        q = Queue()\n        q.put(\"a\", 1)\n        q.put(\"b\", 4)\n        q.put(\"a\", 7)\n        self.assertEqual([q.pop(), q.pop(), q.pop()], [\"b\", \"a\", None])\n\n    def test_promote(self):\n        q = Queue()\n        q.put(\"a\", 8)\n        q.put(\"a\", -1)\n        self.assertEqual([q.pop(), q.pop()], [\"a\", None])\n\n    def test_stable(self):\n        q = Queue()\n        for task in [\"z\", \"a\", \"b\"]:\n            q.put(task, 0)\n        self.assertEqual([q.pop() for _ in range(3)], [\"z\", \"a\", \"b\"])\n\n    def test_retained(self):\n        q = Queue()\n        q.put(\"z\", 7)\n        q.put(\"a\", 4)\n        q.put(\"z\", 4)\n        self.assertEqual(q.pop(), \"z\")\n\n    def test_duplicate(self):\n        q = Queue()\n        for _ in range(3):\n            q.put(\"a\", 2)\n        self.assertEqual([q.pop(), q.pop()], [\"a\", None])\n\n    def test_requeue(self):\n        q = Queue()\n        q.put(\"a\", 4)\n        q.put(\"a\", 1)\n        q.pop()\n        q.put(\"b\", 5)\n        q.put(\"a\", 5)\n        self.assertEqual([q.pop(), q.pop(), q.pop()], [\"b\", \"a\", None])\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s10",
+      "source_trace_id": "trace-pyfix-s10",
+      "input": "Fix src/masking.py. The log viewer shifts annotations when it masks a field and sometimes masks part of a longer key. redact(line) takes a single line of whitespace-separated key=value fields. For exact case-insensitive token and email keys, replace each character of the value with one '*', keeping surrounding double quotes if present. Values can be empty, unquoted (no spaces) or double-quoted with spaces and backslash-escaped characters. Mask escapes too. Preserve all other characters, key spelling, whitespace and offsets. Ignore key-like text inside other values.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/masking.py": "import re\n\n\ndef redact(line: str) -> str:\n    \"\"\"Mask the sensitive values in a structured log line.\"\"\"\n    return re.sub(r\"(token|email)=\\S+\", r\"\\1=***\", line, flags=re.I)\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.masking import redact\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(redact(\"id=1 token=abc\"), \"id=1 token=***\")\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.masking import redact\n\n\nclass MaskingTest(unittest.TestCase):\n    def test_length(self):\n        self.assertEqual(redact(\"email=a@b.co id=7\"), \"email=****** id=7\")\n\n    def test_suffix(self):\n        self.assertEqual(redact(\"oldtoken=abc token_id=ok\"), \"oldtoken=abc token_id=ok\")\n\n    def test_quoted(self):\n        self.assertEqual(redact('TOKEN=\"a b\" x=1'), 'TOKEN=\"***\" x=1')\n\n    def test_escape(self):\n        self.assertEqual(redact(r'email=\"a\\\"b\"'), 'email=\"****\"')\n\n    def test_context(self):\n        self.assertEqual(redact('msg=\"ignore token=abcd here\"'), 'msg=\"ignore token=abcd here\"')\n\n    def test_multiple(self):\n        self.assertEqual(redact(\"  Token=x\\temail=yz  \"), \"  Token=*\\temail=**  \")\n\n    def test_empty(self):\n        self.assertEqual(redact('email=\"\" token= id=0'), 'email=\"\" token= id=0')\n\n    def test_characters(self):\n        self.assertEqual(redact(\"token=\\u96ea=1!\"), \"token=****\")\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s11",
+      "source_trace_id": "trace-pyfix-s11",
+      "input": "Fix src/tiles.py. Rotating image tiles corrupts outer corners and leaves inner rings unchanged. rotate(grid) rotates a square list of distinct row lists clockwise by 90 degrees in place, preserving each row object's position and returning None. Handle odd and even sizes, including the empty grid and a single pixel. Use constant extra space.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/tiles.py": "def rotate(grid: list[list[int]]) -> None:\n    \"\"\"Turn a square tile clockwise in its existing storage.\"\"\"\n    n = len(grid)\n    for layer in range(n // 2):\n        last = n - 1 - layer\n        for col in range(layer, last + 1):\n            opposite = last - col\n            top = grid[layer][col]\n            grid[layer][col] = grid[opposite][layer]\n            grid[opposite][layer] = grid[last][opposite]\n            grid[last][opposite] = grid[col][last]\n            grid[col][last] = top\n",
+          "tests/test_smoke.py": "import unittest\n\nfrom src.tiles import rotate\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        pixels = [[7]]\n        rotate(pixels)\n        self.assertEqual(pixels, [[7]])\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\n\nfrom src.tiles import rotate\n\n\nclass TilesTest(unittest.TestCase):\n    def test_two(self):\n        g = [[1, 2], [3, 4]]\n        rotate(g)\n        self.assertEqual(g, [[3, 1], [4, 2]])\n\n    def test_odd(self):\n        g = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]\n        rotate(g)\n        self.assertEqual(g, [[6, 3, 0], [7, 4, 1], [8, 5, 2]])\n\n    def test_inner(self):\n        g = [list(range(i, i + 4)) for i in range(0, 16, 4)]\n        rotate(g)\n        self.assertEqual([row[1:3] for row in g[1:3]], [[9, 5], [10, 6]])\n\n    def test_layers(self):\n        g = [[10 * i + j for j in range(7)] for i in range(7)]\n        expected = [list(row) for row in zip(*g[::-1])]\n        rotate(g)\n        self.assertEqual(g, expected)\n\n    def test_storage(self):\n        g = [[5, 6], [7, 8]]\n        rows = g.copy()\n        self.assertIsNone(rotate(g))\n        self.assertTrue(all(a is b for a, b in zip(rows, g)))\n\n    def test_empty(self):\n        g = []\n        rotate(g)\n        self.assertEqual(g, [])\n\n    def test_revolution(self):\n        g = [[i * 6 + j for j in range(6)] for i in range(6)]\n        original = [row[:] for row in g]\n        for _ in range(4):\n            rotate(g)\n        self.assertEqual(g, original)\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "case_id": "pyfix-s12",
+      "source_trace_id": "trace-pyfix-s12",
+      "input": "Fix src/settlement.py. Settlement dates slip when holidays adjoin weekends and backward offsets land on closed days. advance(start, days, holidays) moves by signed business days, counting strictly after or before the start. Skip Saturdays, Sundays and dates in the supplied holiday set without double-counting. Zero returns the original date even if closed. Preserve the holiday set.",
+      "budget": {
+        "timeout_seconds": 120,
+        "max_turns": 8,
+        "max_cost_micros": 150000
+      },
+      "oracle": {},
+      "code": {
+        "interactive": true,
+        "profile": "python",
+        "files": {
+          "src/settlement.py": "from datetime import date, timedelta\n\n\ndef advance(start: date, days: int, holidays: set[date]) -> date:\n    \"\"\"Calculate the clearing date for a settlement offset.\"\"\"\n    current = start\n    step = timedelta(days=1 if days > 0 else -1)\n    for _ in range(abs(days)):\n        current += step\n        while current.weekday() >= 5:\n            current += step\n        if current in holidays:\n            current += timedelta(days=1)\n    return current\n",
+          "tests/test_smoke.py": "import unittest\nfrom datetime import date\n\nfrom src.settlement import advance\n\n\nclass SmokeTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(advance(date(2025, 1, 6), 1, set()), date(2025, 1, 7))\n"
+        },
+        "protected_paths": [
+          "tests/"
+        ],
+        "overlay_files": {
+          "tests/test_solution.py": "import unittest\nfrom datetime import date\n\nfrom src.settlement import advance\n\n\nclass SettlementTest(unittest.TestCase):\n    def test_friday(self):\n        self.assertEqual(advance(date(2025, 1, 2), 1, {date(2025, 1, 3)}), date(2025, 1, 6))\n\n    def test_consecutive(self):\n        closed = {date(2025, 1, 6), date(2025, 1, 7)}\n        self.assertEqual(advance(date(2025, 1, 3), 1, closed), date(2025, 1, 8))\n\n    def test_backward(self):\n        self.assertEqual(advance(date(2025, 1, 7), -1, {date(2025, 1, 6)}), date(2025, 1, 3))\n\n    def test_year(self):\n        closed = {date(2025, 1, 1), date(2024, 12, 31)}\n        self.assertEqual(advance(date(2024, 12, 27), 2, closed), date(2025, 1, 2))\n        self.assertEqual(len(closed), 2)\n\n    def test_weekend(self):\n        sat = date(2025, 1, 4)\n        self.assertEqual(advance(sat, 0, {sat}), sat)\n        self.assertEqual(advance(sat, 1, {sat}), date(2025, 1, 6))\n\n    def test_leap(self):\n        self.assertEqual(advance(date(2024, 3, 1), -2, {date(2024, 2, 29)}), date(2024, 2, 27))\n"
+        },
+        "command": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_*.py"
+        ],
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

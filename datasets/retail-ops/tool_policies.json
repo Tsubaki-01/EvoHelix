@@ -1,0 +1,34 @@
+[
+  {
+    "name": "get_order",
+    "read_only": true,
+    "volatile_fields": [
+      "nonce",
+      "timestamp",
+      "trace_id",
+      "request_id"
+    ],
+    "business_keys": [
+      "order_id"
+    ],
+    "l2_min_similarity": 0.6
+  },
+  {
+    "name": "refund_order",
+    "read_only": false,
+    "volatile_fields": [
+      "nonce",
+      "timestamp",
+      "trace_id",
+      "request_id"
+    ],
+    "safe_mock": {
+      "status": 200,
+      "body": {
+        "status": "refunded",
+        "source": "mock_write"
+      },
+      "source": "mock_write"
+    }
+  }
+]
