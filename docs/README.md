@@ -32,6 +32,8 @@ Welcome to the **EvoHelix** documentation portal. Documentation is organized fol
   - [ADR-0006: Paired 4-Metric Offline Gate & Fast/Slow Dual-Path Canary Rollback](./architecture/adr/0006-dual-path-canary-and-offline-gate.md)
   - [ADR-0007: High-Concurrency, High-Availability & Cloud-Native Production Hardening](./architecture/adr/0007-high-concurrency-ha-cloud-native-hardening.md)
   - [ADR-0008: Pure-Platform Double-SPI Architecture, Standalone Inference Proxy & Compile-Time Sealed Isolation](./architecture/adr/0008-double-spi-and-sealed-isolation.md)
+  - [ADR-0009: Statistical Gating, Judge Meta-Evaluation & Interactive Sandbox](./architecture/adr/0009-statistical-gating-meta-eval-and-interactive-sandbox.md)
+  - [ADR-0010: Online Closed-Loop, Asymmetric Sampling & Runtime Hardening](./architecture/adr/0010-online-closed-loop-asymmetric-sampling-and-runtime-hardening.md)
 
 ### 4. Reference
 
@@ -39,12 +41,13 @@ Welcome to the **EvoHelix** documentation portal. Documentation is organized fol
 
 - [**Double-SPI Integration Reference**](./reference/spi.md) — Authoritative contracts for external `TargetAgent` (`POST /v1/invoke`) and `RSIOptimizer` (`POST /v1/optimize`) integrations, attempt-scoped `execution_id`, and L3 sealed anti-cheat guarantees.
 - [**HTTP API Reference**](./reference/api.md) — Complete endpoints, headers, JSON schemas, and status codes for `gateway`, `inference-proxy`, `replay-proxy`, `scheduler`, `release-controller`, `benchmark-service`, and `testbed` (`mock-llm` / `demo-tools` / `mock-agent` / `mock-optimizer`).
-- [**CLI & Binaries Reference**](./reference/cli.md) — All 10 Go binaries under `cmd/` (including `inference-proxy`, `release-controller`, `benchmark-service`, and unified `testbed`), Docker build arguments, `deploy/k8s/apply.py`, `bench/run.py`, and `bench/loadgen`.
+- [**CLI & Binaries Reference**](./reference/cli.md) — All 11 Go binaries under `cmd/` (including `console`, `inference-proxy`, `release-controller`, `benchmark-service`, and unified `testbed`), Docker build arguments, and `deploy/k8s/apply.py`.
 - [**Metrics & Observability Reference**](./reference/metrics.md) — Full Prometheus metrics catalog across all 9 scrape jobs, online semantic evaluation counters, PromQL queries, and Grafana 15-panel dashboard breakdown.
 
 ### 5. Benchmarks & Verification
 
 *Empirical evidence and reproducible stress/chaos validation.*
 
-- [**Benchmark & Chaos Verification Overview**](./benchmarks/overview.md) — `M0–M8` methodology, six-dimension KPI summary, 4 real bottlenecks discovered & resolved, known boundaries, and reproduction guide.
-- [**Raw Audited Verification Report (`M0–M8`)**](../bench/results/REPORT.md) — Direct artifact-linked report generated from full-scale runs.
+- [**Benchmark & Chaos Verification Overview**](./benchmarks/overview.md) — `M0–M8` methodology, six-dimension KPI summary, resolved bottlenecks, known boundaries, and reproduction guide.
+- [**Real-LLM RSI Empirical Benchmark (`datasets/retail-ops`)**](./benchmarks/rsi-real-llm.md) — Live `deepseek-chat` multi-round RSI runs verifying Judge calibration ($\kappa=1.000$), `REJECTED_SAFETY`, L3 `REJECTED_OVERFIT`, latent sealed safety catches, and zero live write side effects.
+- **Reproducible Harness & Datasets (`benchmark` branch)** — Switch to `git checkout benchmark` for the executable `M0–M8` stress/chaos suite (`bench/`), `bench/results/REPORT.md`, RSI datasets (`datasets/`), and DeepSeek experiment overlay (`deploy/retail-ops.yml`).

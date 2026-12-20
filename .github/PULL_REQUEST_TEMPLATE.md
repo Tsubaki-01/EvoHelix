@@ -19,7 +19,7 @@ go test ./...
 ```
 
 - [ ] `go test ./...` passes locally
-- [ ] Relevant `bench/run.py` suite(s) or integration checks verified (if runtime paths changed)
+- [ ] Relevant `benchmark` branch suites (`bench/run.py`) or integration checks verified (if runtime paths changed)
 - [ ] No unintended edits to `go.mod` / `go.sum`
 - [ ] No weakened assertions or synthetic/unverified metrics
 

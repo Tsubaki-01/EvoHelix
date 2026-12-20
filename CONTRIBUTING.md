@@ -13,13 +13,18 @@ Thank you for your interest in contributing to **EvoHelix**! This guide covers l
 
 ```text
 EvoHelix/
-├── cmd/           # 10 service entrypoints (gateway, inference-proxy, replay-proxy, scheduler, worker, model-consumer, release-controller, benchmark-service, trace-ingester, testbed)
+├── cmd/           # 11 service entrypoints (gateway, inference-proxy, replay-proxy, scheduler, worker, model-consumer, release-controller, benchmark-service, trace-ingester, console, testbed)
 ├── internal/      # Layered domain packages (benchmark, bus, collector, configcenter, eval, gateway, inference, model, platform, protocol, proxy, release, runner, sandbox, storage, workflow) + arch_test.go
-├── test/          # Protocol test doubles (test/fakes/*) and Double-SPI E2E integration tests
+├── web/           # Live bilingual React 18 Control Plane Console (served by cmd/console)
+├── demo/          # Standalone zero-backend static architecture & benchmark showcase (GitHub Pages)
+├── sdk/           # Zero-dependency Python adapter SDK (sdk/python/)
+├── examples/      # Runnable TargetAgent and RSIOptimizer reference implementations
+├── test/          # Protocol test doubles (test/fakes/*), Double-SPI, Go+Python RSI, and PG/Redis storage integration tests
 ├── deploy/        # Docker Compose stacks, SQL schemas, Prometheus/Grafana configs, K8s/KEDA Kustomize manifests & sandbox runtime
-├── bench/         # Go loadgen + Python M0-M8 benchmark & chaos verification harness
-└── docs/          # Diataxis-aligned documentation, SPI/API references & ADRs
+└── docs/          # Diataxis-aligned documentation, SPI/API references, audited benchmark summaries & ADRs
 ```
+
+> **Note:** The executable `M0–M8` stress/chaos harness (`bench/`), RSI datasets (`datasets/`), and real-LLM experiment overlays live on the dedicated `benchmark` branch layered directly on top of `master`.
 
 ## Development Workflow
 
@@ -40,8 +45,10 @@ Every PR must pass the full Go test suite before review:
 # Run all Go unit & Double-SPI integration tests (add -race on Linux/macOS or CGO-enabled environments)
 go test -count=1 ./...
 
-# Run sandbox tamper-guard Python unit tests
+# Run Python unit tests (sandbox tamper guards, SDK, examples)
 python -m unittest discover -s deploy/k8s/sandbox -p "test_*.py" -v
+python -m unittest discover -s sdk/python/tests -p "test_*.py" -v
+python -m unittest discover -s examples -p "test_*.py" -v
 
 # Run core microbenchmarks (M0 targets)
 go test -run=^$ -bench=. -benchmem ./internal/collector ./internal/inference ./internal/proxy
@@ -59,9 +66,10 @@ docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f dep
 docker compose --profile testbed -p evohelix -f deploy/docker-compose.yml -f deploy/apps.yml -f deploy/compose.windows.yml up -d --build
 ```
 
-Run the relevant benchmark/chaos suite (use `--quick` for fast local iteration; full-scale runs are required before updating published metrics):
+Run the relevant benchmark/chaos suite on the `benchmark` branch (use `--quick` for fast local iteration; full-scale runs are required before updating published metrics):
 
 ```bash
+git checkout benchmark
 python bench/run.py --suite m1 --quick
 python bench/run.py --suite m3 --quick
 ```

@@ -2,7 +2,7 @@
 
 **零后端、开箱即用的 EvoHelix 交互式架构与压测审计前端展示台**，支持 **中 / EN 双语切换** 与 **浅色 / 深色主题切换**，可直接部署至 GitHub Pages 或本地一键预览。
 
-所有展示数据均由 [`scripts/extract-bench-data.mjs`](./scripts/extract-bench-data.mjs) 抽取自 [`../bench/results/REPORT.md`](../bench/results/REPORT.md) 与本地全量 `M0–M8` 归档 JSON，并以静态审计快照 [`src/data/benchData.generated.json`](./src/data/benchData.generated.json) 提交入库，**零编造、可追溯至原始审计产物与 Go 源码行号，且克隆后可直接独立构建而无需下载 278 MB 原始压测产物**。
+所有展示数据均由 [`scripts/extract-bench-data.mjs`](./scripts/extract-bench-data.mjs) 抽取自 `benchmark` 分支的 `bench/results/REPORT.md` 与本地全量 `M0–M8` 归档 JSON（总览见 [`../docs/benchmarks/overview.md`](../docs/benchmarks/overview.md)），并以静态审计快照 [`src/data/benchData.generated.json`](./src/data/benchData.generated.json) 提交入库，**零编造、可追溯至原始审计产物与 Go 源码行号，且克隆后可直接独立构建而无需下载原始压测产物或切换分支**。
 
 ---
 
@@ -54,7 +54,7 @@ npm run build
 npm run preview
 ```
 
-如果本地运行了新一轮全量压测并希望重新从 `../bench/results/` 同步基准快照，可运行：
+如果已在 `benchmark` 分支运行了新一轮全量压测并希望重新从 `../bench/results/` 同步基准快照，可在 `benchmark` 分支运行：
 
 ```bash
 # 本地无原始压测目录时会自动保留已提交快照；加 :strict 则强制要求全部原始产物存在
