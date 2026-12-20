@@ -23,6 +23,41 @@ jobs:
       - name: Test
         run: go test -race -count=1 ./...
 
+  integration-storage:
+    name: Storage Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: evohelix
+          POSTGRES_USER: evohelix
+          POSTGRES_PASSWORD: evohelix
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U evohelix -d evohelix"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_PG_URL: postgres://evohelix:evohelix@127.0.0.1:5432/evohelix?sslmode=disable
+      TEST_REDIS_ADDR: 127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Apply PostgreSQL schema
+        run: psql "$TEST_PG_URL" -v ON_ERROR_STOP=1 -f deploy/sql/postgres.sql
+      - name: Test storage
+        run: go test -race -count=1 -v ./internal/proxy ./test -run 'TestRedis|TestStorageIntegration'
+
   bench-harness-test:
     name: Bench Harness Unit Tests
     runs-on: ubuntu-latest
