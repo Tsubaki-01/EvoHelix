@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, benchmark]
   pull_request:
-    branches: [master]
+    branches: [master, benchmark]
 
 permissions:
   contents: read
@@ -68,9 +68,11 @@ jobs:
           python-version: "3.11"
       - name: Run Python unit tests
         run: |
+          python -m unittest discover -s bench -p "test_*.py" -v
           python -m unittest discover -s deploy/k8s/sandbox -p "test_*.py" -v
           python -m unittest discover -s sdk/python/tests -p "test_*.py" -v
           python -m unittest discover -s examples -p "test_*.py" -v
+          python -m unittest discover -s datasets -p "test_*.py" -v
 
   demo-build:
     name: Demo Static Build
