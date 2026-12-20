@@ -174,7 +174,7 @@ function BenchmarkBaseline() {
     <>
       <section className="panel">
         <PanelHead title={t('全规模压测与故障演练', 'Full-scale benchmarks & chaos drills')} icon={BookOpen}>
-          <code>bench/results/REPORT.md</code>
+          <code>docs/benchmarks/overview.md · branch: benchmark</code>
         </PanelHead>
         <div className="table-wrap">
           <table>

@@ -58,8 +58,8 @@ jobs:
       - name: Test storage
         run: go test -race -count=1 -v ./internal/proxy ./test -run 'TestRedis|TestStorageIntegration'
 
-  bench-harness-test:
-    name: Bench Harness Unit Tests
+  python-test:
+    name: Python Unit Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +68,6 @@ jobs:
           python-version: "3.11"
       - name: Run Python unit tests
         run: |
-          python -m unittest discover -s bench -p "test_*.py" -v
           python -m unittest discover -s deploy/k8s/sandbox -p "test_*.py" -v
           python -m unittest discover -s sdk/python/tests -p "test_*.py" -v
           python -m unittest discover -s examples -p "test_*.py" -v
