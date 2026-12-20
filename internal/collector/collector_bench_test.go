@@ -29,7 +29,7 @@ func BenchmarkCollectorOptimized(b *testing.B) {
 			span := c.Begin(ctx)
 			span.Field("input", payload)
 			span.Finish(event)
-			c.flushBatch(ctx, []*Capture{c.normal.pop()}, &c.normal)
+			c.flushBatch(ctx, []*Capture{c.normal.ring.Pop()}, &c.normal)
 		}
 	})
 }

@@ -139,7 +139,7 @@ func (t httpTransport) writes(w http.ResponseWriter, r *http.Request) {
 
 func (t httpTransport) call(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if _, ok := t.service.Policies().Get(name); !ok {
+	if _, ok := t.service.policies.Get(name); !ok {
 		http.NotFound(w, r)
 		return
 	}

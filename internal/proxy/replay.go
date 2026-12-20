@@ -141,8 +141,6 @@ func (s *Service) RegisterMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(s.requests, s.latencyMS)
 }
 
-func (s *Service) Policies() *PolicyRegistry { return s.policies }
-
 func segment(v string) string { return base64.RawURLEncoding.EncodeToString([]byte(v)) }
 func setRoot(set string) string {
 	return "recordings/" + segment(set) + "/"

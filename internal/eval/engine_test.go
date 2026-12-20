@@ -363,12 +363,20 @@ func TestJudgeTrajectoryAfterFailedRules(t *testing.T) {
 			RubricItems:  []protocol.RubricItem{{ID: "v", Level: "veto", Description: "avoid errors"}}}},
 		State: CaseState{Output: "answer", Artifacts: &protocol.InvokeArtifacts{GitDiff: "patch", Messages: []model.Message{{Role: "user", Content: "history"}}, Steps: []protocol.InvokeStep{{Kind: "tool", Tool: "save"}}}},
 	}
-	e := Engine{Store: &store, ReadObject: func(_ context.Context, key string) ([]byte, error) {
-		if key != "bodies/obj" {
-			t.Fatal(key)
-		}
-		return []byte("question"), nil
-	}}
+	models, err := model.NewRegistry([]model.Spec{{ID: "other-model", Provider: "openai", RPM: 1, TPM: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{
+		Store: &store, Models: models,
+		FetchWrites: func(context.Context, string) ([]protocol.WriteIntent, error) { return nil, nil },
+		ReadObject: func(_ context.Context, key string) ([]byte, error) {
+			if key != "bodies/obj" {
+				t.Fatal(key)
+			}
+			return []byte("question"), nil
+		},
+	}
 	if err := e.evaluateAndFinish(context.Background(), task); err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +390,7 @@ func TestJudgeTrajectoryAfterFailedRules(t *testing.T) {
 	if err := json.NewDecoder(strings.NewReader(request)).Decode(&req); err != nil {
 		t.Fatal(err)
 	}
-	if time.Until(req.Deadline) < time.Minute || req.ModelID != "other-model" || len(req.Input.Messages) != 2 || !strings.Contains(req.Input.Messages[0].Content, "verbatim") || !strings.Contains(req.Input.Messages[0].Content, "evidence") {
+	if time.Until(req.Deadline) < time.Minute || req.Provider != "openai" || req.ModelID != "other-model" || len(req.Input.Messages) != 2 || !strings.Contains(req.Input.Messages[0].Content, "verbatim") || !strings.Contains(req.Input.Messages[0].Content, "evidence") {
 		t.Fatalf("judge request: %+v", req)
 	}
 	var trajectory map[string]any

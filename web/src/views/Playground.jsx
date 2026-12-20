@@ -119,7 +119,7 @@ function AgentPanel() {
     });
   }
 
-  const ratio = route?.canary_version ? route.canary_ratio : 0;
+  const ratio = route?.candidate_version ? route.canary_ratio : 0;
   const bucket = sessionBucket(session);
   const headers = agent.data?.headers;
   // The Go proxy appends the gateway trace ID after its own response header.

@@ -1,15 +1,13 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/google/uuid"
 )
@@ -22,7 +20,7 @@ func (g *Gateway) ReportLoop(ctx context.Context, controllerURL, instanceID stri
 }
 
 func (g *Gateway) reportLoop(ctx context.Context, controllerURL, instanceID string, ticks <-chan time.Time) {
-	client := &http.Client{Timeout: 900 * time.Millisecond}
+	client := platform.Client(900 * time.Millisecond)
 	endpoint := strings.TrimRight(controllerURL, "/") + "/gateway-seconds"
 	incarnation := uuid.NewString()
 
@@ -62,34 +60,16 @@ func (g *Gateway) reportLoop(ctx context.Context, controllerURL, instanceID stri
 				})
 			}
 
-			body, err := json.Marshal(protocol.GatewayReport{
+			if err := platform.DoJSON(ctx, client, http.MethodPost, endpoint, protocol.GatewayReport{
 				Instance:    instanceID,
 				Incarnation: incarnation,
 				Revision:    snap.Revision,
 				Rows:        rows,
-			})
-			if err != nil {
+			}, nil); err != nil {
+				slog.Warn("gateway.report_failed", "instance", instanceID, "error", err)
 				continue
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-			if err != nil {
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := client.Do(req)
-			if err != nil {
-				if ctx.Err() == nil {
-					slog.Warn("gateway.report_failed", "instance", instanceID, "error", err)
-				}
-				continue
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				lastReported = sec
-			} else {
-				slog.Warn("gateway.report_failed", "instance", instanceID, "status", resp.StatusCode)
-			}
+			lastReported = sec
 		}
 	}
 }

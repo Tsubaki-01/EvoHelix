@@ -38,7 +38,6 @@ type Store struct {
 	DB             *pgxpool.Pool
 	Metrics        *StoreMetrics
 	OnTerminalFail TerminalFailHook
-	LeaseTTL       time.Duration
 }
 
 type StoreMetrics struct {
@@ -65,9 +64,6 @@ func (m *StoreMetrics) RegisterMetrics(reg prometheus.Registerer) {
 }
 
 func (s Store) LeaseDuration() time.Duration {
-	if s.LeaseTTL > 0 {
-		return s.LeaseTTL
-	}
 	return 30 * time.Second
 }
 

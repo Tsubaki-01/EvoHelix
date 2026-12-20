@@ -387,7 +387,12 @@ func TestDoubleSPI(t *testing.T) {
 	agent := httptest.NewServer((mockagent.Agent{}).Handler())
 	defer agent.Close()
 	inference := fakeInference(t)
+	models, err := model.NewRegistry([]model.Spec{{ID: "judge", Provider: "mock", RPM: 1, TPM: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	engine := &eval.Engine{
+		Models: models,
 		Config: func(_ context.Context, version string) (protocol.ConfigEnvelope, error) {
 			return protocol.ConfigEnvelope{Model: version}, nil
 		},

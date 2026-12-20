@@ -14,8 +14,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { getStatus } from './api/console';
-import { getToken, setToken } from './api/client';
+import { apiFetch, getToken, setToken } from './api/client';
 import { ErrorBanner, GrafanaLink, IconButton, Overlay, UIContext, useUI } from './ui';
 import Overview from './views/Overview';
 import Playground from './views/Playground';
@@ -138,7 +137,7 @@ function App() {
   const [toasts, setToasts] = useState([]);
   const { data: status, error } = useQuery({
     queryKey: ['console-status'],
-    queryFn: getStatus,
+    queryFn: ({ signal }) => apiFetch('/api/console/status', { signal }),
     refetchInterval: 5000,
   });
   const t = (zh, en) => (language === 'zh' ? zh : en);

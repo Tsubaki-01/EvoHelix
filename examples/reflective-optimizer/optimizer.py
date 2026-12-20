@@ -8,6 +8,10 @@ from urllib.request import Request, urlopen
 from evohelix_sdk import EvoHelixOptimizerServer, PlatformClient
 
 
+def _env_bool(name):
+    return os.getenv(name, "").lower() in ("1", "true", "yes")
+
+
 def _extract_json_object(raw: str) -> str:
     text = raw.strip()
     start, end = text.find("{"), text.rfind("}")
@@ -143,8 +147,8 @@ def optimize(req: dict, client: PlatformClient) -> dict:
     submitted = client.create_release(release)
     release_id = submitted["release_id"]
     result.update(release_id=release_id, message=f"Submitted release {release_id}, Pareto entries: {len(frontier)}")
-    if os.getenv("OPTIMIZER_WAIT_RELEASE", "").lower() in ("1", "true", "yes"):
-        terminal = os.getenv("OPTIMIZER_WAIT_TERMINAL", "").lower() in ("1", "true", "yes")
+    if _env_bool("OPTIMIZER_WAIT_RELEASE"):
+        terminal = _env_bool("OPTIMIZER_WAIT_TERMINAL")
         settled = client.wait_release(release_id, terminal=terminal, **polling)
         result["release_status"] = settled["status"]
         mapped = {
@@ -161,7 +165,7 @@ def optimize(req: dict, client: PlatformClient) -> dict:
 
 
 def handle(req, client):
-    if os.getenv("OPTIMIZER_ASYNC", "").lower() in ("1", "true", "yes"):
+    if _env_bool("OPTIMIZER_ASYNC"):
         threading.Thread(target=optimize, args=(req, client)).start()
         return dict(accepted=True, run_id=req["trigger_id"], message="queued")
     return optimize(req, client)

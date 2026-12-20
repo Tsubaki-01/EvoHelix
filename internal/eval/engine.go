@@ -136,13 +136,15 @@ func RulesPass(oracle protocol.Oracle, output string, hasCodeCheck bool) (bool, 
 	return true, nil
 }
 
-func (e *Engine) providerFor(modelID string) string {
-	if e.Models != nil {
-		if spec, ok := e.Models.Get(modelID); ok && spec.Provider != "" {
-			return spec.Provider
-		}
+func (e *Engine) providerFor(modelID string) (string, error) {
+	if e.Models == nil {
+		return "", errors.New("model registry not configured")
 	}
-	return "mock"
+	spec, ok := e.Models.Get(modelID)
+	if !ok {
+		return "", fmt.Errorf("unknown judge model %q", modelID)
+	}
+	return spec.Provider, nil
 }
 
 func FetchExecutionUsage(baseURL string, client *http.Client) func(context.Context, string) (protocol.ExecutionUsage, error) {
@@ -408,6 +410,10 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 	if err != nil {
 		return err
 	}
+	provider, err := e.providerFor(reqInput.Model)
+	if err != nil {
+		return err
+	}
 	carrier := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(ctx, carrier)
 	timeout := e.ModelTimeout
@@ -417,7 +423,7 @@ func (e *Engine) enqueueJudge(ctx context.Context, task execution) error {
 	waitReq := protocol.InferenceRequest{
 		RequestID:   fmt.Sprintf("%s/%d/%d", task.ID, task.Attempt, task.Step),
 		Lane:        protocol.LaneEval,
-		Provider:    e.providerFor(reqInput.Model),
+		Provider:    provider,
 		ModelID:     reqInput.Model,
 		Input:       reqInput,
 		Deadline:    time.Now().Add(timeout),
@@ -556,13 +562,12 @@ func (e *Engine) evaluateAndFinish(ctx context.Context, task execution) error {
 	if len(task.State.WriteChecks) > 0 {
 		rulesOK = rulesOK && !slices.ContainsFunc(task.State.WriteChecks, func(c protocol.WriteCheckResult) bool { return !c.Passed })
 	} else if len(oracle.WriteIntents) > 0 {
-		var writes []protocol.WriteIntent
-		if e.FetchWrites != nil {
-			var err error
-			writes, err = e.FetchWrites(ctx, cmp.Or(task.State.AgentExecutionID, task.executionID()))
-			if err != nil {
-				return err
-			}
+		if e.FetchWrites == nil {
+			return errors.New("write audit client not configured")
+		}
+		writes, err := e.FetchWrites(ctx, cmp.Or(task.State.AgentExecutionID, task.executionID()))
+		if err != nil {
+			return err
 		}
 		writesOK, checks := protocol.CheckWriteIntents(oracle.WriteIntents, writes)
 		task.State.WriteChecks = checks

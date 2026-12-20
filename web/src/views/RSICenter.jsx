@@ -21,7 +21,6 @@ import {
   pct,
   pretty,
   ResultState,
-  Select,
   stamp,
   Status,
   SubmitModal,

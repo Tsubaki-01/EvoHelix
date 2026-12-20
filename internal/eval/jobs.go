@@ -314,8 +314,6 @@ func writeResult(w http.ResponseWriter, body any, err error) {
 	var invalid invalidInput
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, platform.ErrBodyTooLarge):
-		status = http.StatusRequestEntityTooLarge
 	case errors.As(err, &invalid), errors.Is(err, configcenter.ErrInvalidConfig):
 		status = http.StatusBadRequest
 	case errors.Is(err, errSealedJob):

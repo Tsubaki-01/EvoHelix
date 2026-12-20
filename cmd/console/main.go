@@ -50,8 +50,8 @@ func newConsole() (*console, error) {
 		routes              []string
 	}{
 		{"scheduler", "SCHEDULER_URL", "http://localhost:8081", []string{
-			"GET /v2/datasets", "GET /v2/datasets/", "PUT /v2/datasets", "PUT /v2/datasets/",
-			"GET /v2/configs", "GET /v2/configs/", "PUT /v2/configs", "PUT /v2/configs/",
+			"GET /v2/datasets", "GET /v2/datasets/", "PUT /v2/datasets/",
+			"GET /v2/configs", "GET /v2/configs/", "PUT /v2/configs/",
 			"GET /v2/jobs", "GET /v2/jobs/", "POST /v2/jobs", "POST /v2/jobs/",
 		}},
 		{"release", "RELEASE_CONTROLLER_URL", "http://localhost:8088", []string{

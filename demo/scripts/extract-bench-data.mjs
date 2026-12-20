@@ -10,11 +10,9 @@ const dest = join(demo, 'src/data/benchData.generated.json');
 const strict = process.argv.includes('--strict');
 const ids = {
   micro: 'm0-20261219-181510-90d8ce',
-  ceiling: 'm1-20261219-182330-136e51',
   paired: 'm1-20261219-182330-136e51',
   middle: 'm1-20261219-183728-b2b2e0',
   capture: 'm2-20261219-184950-9d2637',
-  regression: 'm3-20261219-200535-8bc226',
   proxy: 'm3-20261219-200535-8bc226',
   proxyBefore: 'm3-20261128-123132-47aa68',
   isolation: 'm4-20261128-123514-bd2bc3',
@@ -65,7 +63,7 @@ for (const key of Object.keys(ids)) {
     assert.ok(audit.includes(ids[key]), ids[key]);
   if (key !== 'transportBefore') reports[key] = artifact(key, 'report.json');
 }
-const { micro, capture, regression, proxy, quota, isolation, scheduler, sandbox, canary, lineage } = reports;
+const { micro, capture, proxy, quota, isolation, scheduler, sandbox, canary, lineage } = reports;
 const sum = (values) => values.reduce((a, b) => a + b, 0);
 const range = (values) => [Math.min(...values), Math.max(...values)];
 const median = (values) => {
@@ -87,10 +85,10 @@ const m0 = {
   append: benchSeries('BenchmarkWALAppend', 'MB/s'),
   replay: benchSeries('BenchmarkWALReplay', 'MB/s'),
 };
-const ceiling = artifact('ceiling', 'closed-loop.json');
+const ceiling = artifact('paired', 'closed-loop.json');
 const beforeGateway = artifact('transportBefore', 'closed-loop.json');
 for (const [run, row] of [
-  ['ceiling', ceiling],
+  ['paired', ceiling],
   ['transportBefore', beforeGateway],
 ]) {
   excerpt(
@@ -220,12 +218,12 @@ const latencies = ['proxy-64.json', 'proxy-128.json'].map((file) => {
   return { concurrency, qps: achieved_qps, errors, p99: latency_ms.p99 };
 });
 const m3 = {
-  serial: regression.serial.estimated_full_seconds,
-  sample: regression.serial.measured_cases,
-  cases: regression.serial.total_cases,
-  direct: regression.direct_concurrent_seconds,
-  replay: median(regression.replay_seconds),
-  net: regression.replay_net_speedup,
+  serial: proxy.serial.estimated_full_seconds,
+  sample: proxy.serial.measured_cases,
+  cases: proxy.serial.total_cases,
+  direct: proxy.direct_concurrent_seconds,
+  replay: median(proxy.replay_seconds),
+  net: proxy.replay_net_speedup,
   l1: serverL1('proxy'),
   l1Before: serverL1('proxyBefore'),
   load: latencies,
@@ -474,7 +472,6 @@ source('cas', 'internal/configcenter/routing.go', 'func ApplyRoute');
 source('replay', 'internal/proxy/replay.go', 'func (s *Service) replay');
 source('worker', 'internal/eval/worker.go', 'func (w *Worker) claimLoop');
 source('pool', 'internal/sandbox/pool.go', 'func (p *Pool) acquireWarmPod');
-source('consumer', 'internal/inference/pool.go', 'func (c *Consumer) scheduleModel');
 source('llm', 'test/fakes/mockllm/mock.go', 'func (m *Mock) chat');
 source('bus', 'internal/workflow/outbox_bridge.go', 'func (b OutboxBridge) PublishPending');
 source('release', 'internal/release/rollout.go', 'func (c Controller) Create');

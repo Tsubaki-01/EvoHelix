@@ -133,7 +133,7 @@ class ExecutionContext:
                    endpoints=dict(llm_base_url=llm_base_url, tool_proxy_url=tool_proxy_url))
         return cls(req, api_key=api_key or "evohelix")
 
-    def gateway_headers(self, *, error_type: str = "", error_tool: str = "",
+    def gateway_headers(self, *, error_type: str = "",
                         loop_detected: bool = False) -> dict[str, str]:
         client = self.tool_client
         headers = {"X-Tool-Calls": str(client.tool_calls), "X-Tool-Errors": str(client.tool_errors)}
@@ -141,8 +141,6 @@ class ExecutionContext:
             headers["X-Loop-Detected"] = "true"
         if error_type:
             headers["X-Error-Type"] = error_type
-        if error_tool:
-            headers["X-Error-Tool"] = error_tool
         if client.steps:
             records = [dict(name=s["tool"], status=s["status"],
                             error_type="tool_error" if s["error"] else "") for s in client.steps]

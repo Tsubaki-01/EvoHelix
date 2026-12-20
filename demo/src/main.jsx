@@ -34,12 +34,8 @@ function readRoute() {
   };
 }
 function preference(key, choices) {
-  try {
-    const saved = localStorage.getItem('evohelix.' + key);
-    return choices.includes(saved) ? saved : choices[0];
-  } catch {
-    return choices[0];
-  }
+  const saved = localStorage.getItem('evohelix.' + key);
+  return choices.includes(saved) ? saved : choices[0];
 }
 function Bar({ view, language, setLanguage, theme, setTheme }) {
   const { t } = useUI();
@@ -122,10 +118,8 @@ function App() {
     document.documentElement.dataset.theme = theme;
     document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
     document.title = 'EvoHelix · ' + t(...tabs.find(([key]) => key === route.view)[1]);
-    try {
-      localStorage.setItem('evohelix.language', language);
-      localStorage.setItem('evohelix.theme', theme);
-    } catch {}
+    localStorage.setItem('evohelix.language', language);
+    localStorage.setItem('evohelix.theme', theme);
   }, [language, theme, route.view]);
   return (
     <UI.Provider value={{ t, language, openArtifact }}>

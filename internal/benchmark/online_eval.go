@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"hash/crc32"
 	"log/slog"
 	"strconv"
@@ -108,8 +109,11 @@ func healthScore(ev collector.Event, maxLatencyMS int64) float64 {
 }
 
 func (e *OnlineEvaluator) loadPayload(ctx context.Context, inline, ref string) (string, error) {
-	if inline != "" || ref == "" || e.Objects == nil {
+	if inline != "" || ref == "" {
 		return inline, nil
+	}
+	if e.Objects == nil {
+		return "", errors.New("object store not configured")
 	}
 	raw, err := e.Objects.Get(ctx, ref)
 	return string(raw), err

@@ -194,8 +194,8 @@ func TestGateEvidence(t *testing.T) {
 		{"tool primary without calls", "tool_error_rate", []protocol.EvalResult{b, improved}, false, "tool denominator"},
 		{"missing", "pass_rate", []protocol.EvalResult{improved}, false, "expected 2"},
 		{"extra", "pass_rate", []protocol.EvalResult{improved, b, {CaseID: "c"}}, false, "expected 2"},
-		{"wrong id", "pass_rate", []protocol.EvalResult{improved, {CaseID: "c"}}, false, "missing case b"},
-		{"duplicate", "pass_rate", []protocol.EvalResult{improved, improved}, false, "duplicate case"},
+		{"wrong id", "pass_rate", []protocol.EvalResult{improved, {CaseID: "c"}}, false, "unexpected or duplicate trial c/0"},
+		{"duplicate", "pass_rate", []protocol.EvalResult{improved, improved}, false, "unexpected or duplicate trial a/0"},
 		{"execution error", "pass_rate", []protocol.EvalResult{improved, {CaseID: "b", ExecutionError: "timeout"}}, false, "execution error"},
 		{"unknown primary", "invalid", []protocol.EvalResult{improved, b}, false, "unknown primary"},
 	} {

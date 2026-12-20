@@ -6,7 +6,6 @@ export const UI = createContext(null);
 export const useUI = () => useContext(UI);
 export const pad = (v) => String(v).padStart(2, '0');
 export function Inline({ children, svg = false }) {
-  if (typeof children !== 'string') return children;
   const FragmentTag = svg ? 'tspan' : 'span';
   return children.split(/([+\-]?\d[\d,.]*(?:[%×])?)/g).map((p, i) =>
     i % 2 ? (
@@ -18,7 +17,7 @@ export function Inline({ children, svg = false }) {
     )
   );
 }
-export function PageHead({ title, description, children }) {
+export function PageHead({ title, description }) {
   const { t } = useUI();
   return (
     <header className="page-head">
@@ -28,13 +27,11 @@ export function PageHead({ title, description, children }) {
           <Inline>{t(...description)}</Inline>
         </p>
       </div>
-      {children || (
-        <div className="snapshot">
-          <CalendarDays />
-          <span>{t('审计快照', 'Audit snapshot')}</span>
-          <time className="num">{data.testbed.date}</time>
-        </div>
-      )}
+      <div className="snapshot">
+        <CalendarDays />
+        <span>{t('审计快照', 'Audit snapshot')}</span>
+        <time className="num">{data.testbed.date}</time>
+      </div>
     </header>
   );
 }

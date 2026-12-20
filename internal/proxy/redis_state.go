@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -83,7 +84,10 @@ func (s *RedisStateStore) OverlayRead(ctx context.Context, id, namespace string,
 	}
 	var common, specific patch
 	for _, entry := range entries {
-		field, raw, _ := strings.Cut(entry, "\n")
+		field, raw, found := strings.Cut(entry, "\n")
+		if !found {
+			return nil, false, errors.New("corrupt redis overlay entry")
+		}
 		var target *patch
 		switch field {
 		case commonKey:

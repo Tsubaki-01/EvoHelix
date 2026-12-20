@@ -51,7 +51,8 @@ async function request(path, { method = 'GET', body, headers, signal } = {}) {
 
 export async function apiFetch(path, options) {
   const response = await request(path, options);
-  return parseText(await response.text());
+  if (response.headers.get('content-type')?.includes('application/json')) return response.json();
+  return response.text();
 }
 
 export async function streamAgent({ body, headers, onChunk, signal }) {
@@ -71,7 +72,7 @@ export async function streamAgent({ body, headers, onChunk, signal }) {
       (typeof value === 'string' ? value : streaming ? '' : raw);
     if (delta) {
       text += delta;
-      onChunk?.(delta);
+      onChunk(delta);
     }
   }
 

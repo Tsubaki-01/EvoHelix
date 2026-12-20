@@ -12,7 +12,7 @@ export const promRange = (query, start, end, step, signal) =>
   prom('query_range', { query, start, end, step }, signal);
 export const promTargets = ({ signal } = {}) => prom('targets', { state: 'active' }, signal);
 
-function sample(value) {
+export function sample(value) {
   return Number.isFinite(Number(value)) ? Number(value) : null;
 }
 

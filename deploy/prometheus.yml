@@ -28,7 +28,7 @@ scrape_configs:
       - targets: ["worker:8090"]
   - job_name: scheduler
     static_configs:
-      - targets: ["scheduler:8081"]
+      - targets: ["scheduler:8081", "scheduler-peer:8081"]
   - job_name: replay-proxy
     static_configs:
       - targets: ["replay-proxy:8084"]

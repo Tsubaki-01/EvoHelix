@@ -18,7 +18,6 @@ data:
   TOOLS_URL: http://demo-tools:8083
   UPSTREAM_URL: http://mock-agent:8082/v1/agent
   SCHEDULER_URL: http://scheduler:8081
-  CONTROLLER_URL: http://release-controller:8088
   RELEASE_CONTROLLER_URL: http://release-controller:8088
   PROMETHEUS_URL: http://prometheus:9090
   REPLAY_PROXY_URL: http://replay-proxy.evohelix.svc.cluster.local:8084
@@ -76,7 +75,6 @@ spec:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
@@ -143,7 +141,6 @@ spec:
             requests: {cpu: 200m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}

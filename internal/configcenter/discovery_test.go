@@ -149,7 +149,7 @@ func TestGatewayLeaseReregistration(t *testing.T) {
 	f := &gatewayRegistry{t: t, watches: make(chan gatewayWatch)}
 	client := &clientv3.Client{KV: f, Watcher: f, Lease: f}
 	done := make(chan error, 1)
-	go func() { done <- RegisterGateway(ctx, client, "gw-2", 0) }()
+	go func() { done <- RegisterGateway(ctx, client, "gw-2", 6) }()
 	key := GatewayKeyPrefix + "gw-2"
 	first := f.nextWatch(ctx, key, 2)
 	first <- clientv3.WatchResponse{Events: []*clientv3.Event{{Type: clientv3.EventTypeDelete, Kv: &mvccpb.KeyValue{Key: []byte(key)}}}}

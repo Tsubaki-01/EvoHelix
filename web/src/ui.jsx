@@ -13,7 +13,6 @@ export function useActiveRoute() {
     queryFn: getRoute,
     enabled: connected,
     refetchInterval: 5000,
-    select: (route) => ({ ...route, canary_version: route.canary_version ?? route.candidate_version }),
   });
 }
 
@@ -131,7 +130,7 @@ export function ActiveRoute() {
         </div>
         <div>
           <small>{t('灰度版本', 'Canary')}</small>
-          <code>{route?.canary_version || '—'}</code>
+          <code>{route?.candidate_version || '—'}</code>
         </div>
         <div>
           <small>{t('灰度流量', 'Canary traffic')}</small>

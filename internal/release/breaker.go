@@ -1,9 +1,6 @@
 package release
 
-import (
-	"context"
-	"time"
-)
+import "time"
 
 const (
 	fastWindowSeconds  = 3
@@ -11,12 +8,6 @@ const (
 	slowErrorFloor     = 0.05 // 5% candidate error rate floor for slow-window tripping.
 	slowWindowDuration = 30 * time.Second
 )
-
-// shouldTripFast checks whether all participating gateways reported 3 consecutive
-// complete 1-second buckets with >= 50 samples and > 20% error rate.
-func (c Controller) shouldTripFast(ctx context.Context, rel Release, participants []string, now time.Time) (bool, error) {
-	return c.store().hasConsecutiveFatalBuckets(ctx, rel.ID, rel.Ratio, now.Unix()-fastWindowSeconds, participants)
-}
 
 func semanticRegression(obs Observation, opts Options) bool {
 	ctrl, cand := obs.Control, obs.Candidate

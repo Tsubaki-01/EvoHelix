@@ -130,7 +130,7 @@ func run() error {
 		return nil
 	})
 	group.Go(func() error {
-		return platform.ServeContextWithReady(ctx, platform.Env("LISTEN_ADDR", ":8086"), s.Handler(), nil)
+		return platform.ServeContext(ctx, platform.Env("LISTEN_ADDR", ":8086"), s.Handler())
 	})
 	return group.Wait()
 }

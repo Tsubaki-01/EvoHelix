@@ -3,8 +3,10 @@ package inference
 import "github.com/Tsubaki-01/EvoHelix/internal/protocol"
 
 const (
-	onlineLane = 0
-	evalLane   = 1
+	onlineLane   = 0
+	evalLane     = 1
+	onlineWeight = 9
+	evalWeight   = 1
 )
 
 var laneNames = [2]string{protocol.LaneOnline, protocol.LaneEval}
@@ -13,16 +15,12 @@ var laneNames = [2]string{protocol.LaneOnline, protocol.LaneEval}
 type SlotConfig struct {
 	TotalSlots     int // Total concurrent upstream calls per model (default 100).
 	OnlineMaxSlots int // Upper cap for online lane; remainder is guaranteed to eval (default 90).
-	OnlineWeight   int // Weighted turns granted to online per cycle (default 9).
-	EvalWeight     int // Weighted turns granted to eval per cycle (default 1).
 }
 
 func DefaultSlotConfig() SlotConfig {
 	return SlotConfig{
 		TotalSlots:     100,
 		OnlineMaxSlots: 90,
-		OnlineWeight:   9,
-		EvalWeight:     1,
 	}
 }
 
@@ -33,12 +31,6 @@ func (c SlotConfig) normalized() SlotConfig {
 	}
 	if c.OnlineMaxSlots <= 0 || c.OnlineMaxSlots > c.TotalSlots {
 		c.OnlineMaxSlots = min(def.OnlineMaxSlots, c.TotalSlots)
-	}
-	if c.OnlineWeight <= 0 {
-		c.OnlineWeight = def.OnlineWeight
-	}
-	if c.EvalWeight <= 0 {
-		c.EvalWeight = def.EvalWeight
 	}
 	return c
 }
@@ -64,7 +56,7 @@ func (s *FairSlotScheduler) Choose(onlineReady, evalReady bool, onlineInFlight, 
 	}
 
 	evalReserved := s.cfg.TotalSlots - s.cfg.OnlineMaxSlots
-	isEvalTurn := s.turn >= s.cfg.OnlineWeight
+	isEvalTurn := s.turn >= onlineWeight
 
 	// Grant eval immediately when online is idle, or when eval holds fewer than its
 	// reserved floor and either its weighted turn arrived or online reached its cap.
@@ -85,8 +77,8 @@ func (s *FairSlotScheduler) RecordGrant(lane int, bothReady bool) {
 	if !bothReady {
 		return
 	}
-	cycle := s.cfg.OnlineWeight + s.cfg.EvalWeight
-	isEvalTurn := s.turn >= s.cfg.OnlineWeight
+	cycle := onlineWeight + evalWeight
+	isEvalTurn := s.turn >= onlineWeight
 	if (isEvalTurn && lane == evalLane) || (!isEvalTurn && lane == onlineLane) {
 		s.turn = (s.turn + 1) % cycle
 	}

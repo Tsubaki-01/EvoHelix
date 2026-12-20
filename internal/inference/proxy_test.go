@@ -143,7 +143,6 @@ func TestProxyRequestErrors(t *testing.T) {
 		body, lane, budget string
 		status             int
 	}{
-		{"{", "", "", 400},
 		{`{"messages":[{}]}`, "", "", 400},
 		{`{"model":"test"}`, "", "", 400},
 		{`{"model":"test","messages":[{}],"stream":true}`, "", "", 400},
@@ -175,6 +174,7 @@ func TestProxyRequestLimits(t *testing.T) {
 		body string
 		want int
 	}{
+		{"{", 400},
 		{strings.Repeat(" ", (4<<20)+1), 413},
 		{`{"model":"test","messages":[{"role":"user","content":"hi"}]}`, 504},
 	} {

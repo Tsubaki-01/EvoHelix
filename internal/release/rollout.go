@@ -379,7 +379,7 @@ func (c Controller) evaluateStage(ctx context.Context, rel Release, manualApprov
 
 	now := time.Now()
 	// 1. Fast path: 3 consecutive complete 1s buckets with >=50 samples and >20% errors.
-	if trip, err := c.shouldTripFast(ctx, rel, participants, now); err != nil {
+	if trip, err := c.store().hasConsecutiveFatalBuckets(ctx, rel.ID, rel.Ratio, now.Unix()-fastWindowSeconds, participants); err != nil {
 		return err
 	} else if trip {
 		return c.decide(ctx, rel, true, "three complete fatal error buckets", Observation{})
@@ -462,8 +462,6 @@ func writeResult(w http.ResponseWriter, body any, err error) {
 	var transport *url.Error
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, platform.ErrBodyTooLarge):
-		status = http.StatusRequestEntityTooLarge
 	case errors.As(err, &invalid):
 		status = http.StatusBadRequest
 	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, storage.ErrNotFound), errors.Is(err, configcenter.ErrConfigNotFound):

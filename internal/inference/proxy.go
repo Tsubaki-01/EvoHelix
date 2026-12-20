@@ -61,11 +61,7 @@ func proxyError(w http.ResponseWriter, status int, code, message string) {
 func (p *Proxy) chat(w http.ResponseWriter, r *http.Request) {
 	var req model.Request
 	if err := platform.DecodeJSON(r, &req); err != nil {
-		if errors.Is(err, platform.ErrBodyTooLarge) {
-			platform.WriteDecodeError(w, err, err.Error())
-			return
-		}
-		proxyError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		platform.WriteDecodeError(w, err, err.Error())
 		return
 	}
 	if req.Model == "" || len(req.Messages) == 0 {
@@ -236,11 +232,7 @@ func (p *Proxy) reserveEmbedding(w http.ResponseWriter, ctx context.Context, spe
 func (p *Proxy) embeddings(w http.ResponseWriter, r *http.Request) {
 	var req model.EmbeddingRequest
 	if err := platform.DecodeJSON(r, &req); err != nil {
-		if errors.Is(err, platform.ErrBodyTooLarge) {
-			platform.WriteDecodeError(w, err, err.Error())
-			return
-		}
-		proxyError(w, 400, "invalid_request", "supply model and 1..128 inputs")
+		platform.WriteDecodeError(w, err, "supply model and 1..128 inputs")
 		return
 	}
 	if req.Model == "" || len(req.Input) == 0 || len(req.Input) > model.MaxEmbeddingBatch {

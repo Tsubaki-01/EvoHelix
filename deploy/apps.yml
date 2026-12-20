@@ -8,8 +8,7 @@ x-env: &runtime
   CK_URL: http://clickhouse:8123
   REPLAY_PROXY_URL: http://replay-proxy:8084
   PROMETHEUS_URL: http://prometheus:9090
-  CONTROLLER_URL: http://release-controller:8088
-  GATEWAY_INSTANCES: gateway,gateway-b
+  RELEASE_CONTROLLER_URL: http://release-controller:8088
 x-models: &models
   MODELS_CONFIG_FILE: ${MODELS_CONFIG_FILE:-/etc/evohelix/models.local.json}
   MODEL_BASE_URL: ${MODEL_BASE_URL:-}
@@ -117,7 +116,6 @@ services:
       SANDBOX_SESSION_ADVERTISE_URL: http://worker:8092
       WORKER_METRICS_ADDR: ":8090"
       WORKER_DRAIN_TIMEOUT: "90s"
-    deploy: {replicas: 1}
     stop_grace_period: 120s
 
   model-consumer:
@@ -204,7 +202,7 @@ services:
       TOOL_BASE_URL: ${TOOLS_URL:-http://demo-tools:8083}
     ports: ["8082:8082"]
 
-  gateway:
+  gateway: &gateway
     image: evohelix/gateway:local
     build:
       context: ..
@@ -212,7 +210,7 @@ services:
       args: {COMMAND: gateway}
     restart: on-failure
     depends_on: *dependencies
-    environment:
+    environment: &gateway-env
       <<: *runtime
       UPSTREAM_URL: ${UPSTREAM_URL:-http://mock-agent:8082/v1/agent}
       DEFAULT_MODEL: ${DEFAULT_MODEL:-}
@@ -224,21 +222,10 @@ services:
     ports: ["8080:8080"]
 
   gateway-b:
-    image: evohelix/gateway:local
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-      args: {COMMAND: gateway}
-    restart: on-failure
-    depends_on: *dependencies
+    <<: *gateway
     environment:
-      <<: *runtime
-      UPSTREAM_URL: ${UPSTREAM_URL:-http://mock-agent:8082/v1/agent}
-      DEFAULT_MODEL: ${DEFAULT_MODEL:-}
-      ROUTING_ENABLED: "1"
+      <<: *gateway-env
       GATEWAY_ID: gateway-b
-      WAL_DIR: /tmp/evohelix/wal
-      STABLE_SNAPSHOT: /tmp/evohelix/stable.json
     volumes: [gateway-b-data:/tmp/evohelix]
     ports: ["8090:8080"]
 
@@ -256,7 +243,6 @@ services:
       prometheus: {condition: service_started}
     environment:
       LISTEN_ADDR: ":8095"
-      CONSOLE_STATIC_DIR: /srv/console
       CONSOLE_API_TOKEN: ${CONSOLE_API_TOKEN:-}
       CONSOLE_READ_ONLY: ${CONSOLE_READ_ONLY:-false}
       GRAFANA_URL: ${GRAFANA_URL:-http://localhost:3000}

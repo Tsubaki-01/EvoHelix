@@ -11,7 +11,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { createRelease, getRelease, listReleases, promoteRelease, rollbackRelease } from '../api/release';
-import { promQuery } from '../api/prom';
+import { promQuery, sample } from '../api/prom';
 import { ActiveRoute, ErrorBanner, Fields, Overlay, PageHead, PanelHead, useUI } from '../ui';
 import {
   CatalogFields,
@@ -321,7 +321,8 @@ function CanaryMetrics({ id }) {
             <td>{label}</td>
             {['control', 'candidate'].map((cohort) => {
               const raw = results[i].data?.data.result.find((row) => row.metric.cohort === cohort)?.value[1];
-              return <td key={cohort}>{Number.isFinite(Number(raw)) ? format(Number(raw)) : '—'}</td>;
+              const value = sample(raw);
+              return <td key={cohort}>{value !== null ? format(value) : '—'}</td>;
             })}
           </tr>
         ))}

@@ -4,15 +4,12 @@ package workflow
 import "encoding/json"
 
 const (
-	TaskPending    = "PENDING"
 	TaskRunning    = "RUNNING"
 	TaskWaitingLLM = "WAITING_LLM"
 	TaskSucceeded  = "SUCCEEDED"
 	TaskFailed     = "FAILED"
 	TaskAborted    = "ABORTED"
 
-	JobPending   = "PENDING"
-	JobRunning   = "RUNNING"
 	JobCompleted = "COMPLETED"
 	JobAborted   = "ABORTED"
 )

@@ -5,9 +5,9 @@ export const repository = 'https://github.com/Tsubaki-01/EvoHelix';
 export const blob = (path) => `${repository}/blob/HEAD/${path}`;
 export const number = (value, digits = 0) =>
   value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
-export const signed = (value, digits) => (value > 0 ? '+' : '') + number(value, digits);
+const signed = (value, digits) => (value > 0 ? '+' : '') + number(value, digits);
 export const ratio = (a, b) => `${number(a)} / ${number(b)}`;
-export const range = (values, digits) => values.map((v) => number(v, digits)).join('–');
+const range = (values, digits) => values.map((v) => number(v, digits)).join('–');
 export const suiteNames = {
   M0: ['微基准', 'Microbench'],
   M1: ['网关', 'Gateway'],
@@ -21,9 +21,9 @@ export const suiteNames = {
 };
 export const suiteRuns = {
   M0: ['micro'],
-  M1: ['paired', 'middle', 'ceiling'],
+  M1: ['paired', 'middle'],
   M2: ['capture'],
-  M3: ['regression', 'proxy'],
+  M3: ['proxy'],
   M4: ['quota', 'isolation'],
   M5: ['scheduler'],
   M6: ['sandbox'],
@@ -61,7 +61,7 @@ export const metrics = [
     ['回归耗时 · 回放中位数', 'Regression · median replay'],
     `${n(m3.replay, 2)} s`,
     [`串行估算 ${n(m3.serial, 2)} s`, `Serial estimate ${n(m3.serial, 2)} s`],
-    'regression',
+    'proxy',
     report
   ),
   metric(
@@ -70,7 +70,7 @@ export const metrics = [
     ['网关闭环吞吐', 'Closed-loop gateway ceiling'],
     `${n(m1.peak, 1)} QPS`,
     `c=${m1.concurrency} · ${n(m1.errors)} HTTP err`,
-    'ceiling',
+    'paired',
     'closed-loop.json'
   ),
   metric(
@@ -269,7 +269,7 @@ export const metrics = [
     ['回放净加速', 'Replay net speedup'],
     `${n(m3.net, 2)}×`,
     [`16 路直连 ${n(m3.direct, 2)} s`, `16-way direct ${n(m3.direct, 2)} s`],
-    'regression',
+    'proxy',
     report
   ),
   ...m3.load.map((v) =>

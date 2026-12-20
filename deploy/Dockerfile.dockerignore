@@ -7,3 +7,4 @@
 !cmd/**
 !test/
 !test/**
+test/*_test.go

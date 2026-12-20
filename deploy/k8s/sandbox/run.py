@@ -17,37 +17,21 @@ MAX_EXPORT_BYTES = 8 * 1024 * 1024
 OUTPUT_LIMIT = 256 * 1024
 TRUNCATED = b"\n[truncated]"
 
-
-def _positive_env(name, default):
-    raw = os.environ.get(name)
-    if not raw:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        value = 0
-    if value > 0:
-        return value
-    raise ValueError(f"{name} must be a positive integer")
+_RLIMIT_NPROC = 32
+_RLIMIT_AS_BYTES = 128 * 1024 * 1024
 
 
 def _apply_child_limits(include_as=True):
     """Guard against fork bombs and runaway memory growth inside the sandbox."""
     import resource
 
-    n = _positive_env("SANDBOX_RLIMIT_NPROC", 32)
-    limits = [(resource.RLIMIT_NPROC, n)]
+    limits = [(resource.RLIMIT_NPROC, _RLIMIT_NPROC)]
     if include_as:
-        limits.append((resource.RLIMIT_AS, _positive_env("SANDBOX_RLIMIT_AS_MB", 128) * 1024 * 1024))
+        limits.append((resource.RLIMIT_AS, _RLIMIT_AS_BYTES))
     for kind, limit in limits:
-        try:
-            resource.setrlimit(kind, (limit, limit))
-        except (ValueError, OSError):
-            pass
-
-
-def _apply_oneshot_limits():
-    _apply_child_limits(include_as=False)
+        _, hard = resource.getrlimit(kind)
+        effective = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+        resource.setrlimit(kind, (effective, effective))
 
 
 def _write_file(root, name, content):
@@ -83,7 +67,7 @@ def _oneshot(case):
             for path in overlays:
                 try:
                     path.chmod(0o644)
-                except OSError:
+                except FileNotFoundError:
                     pass
 
 
@@ -101,7 +85,7 @@ def _execute(root, case, separate=True):
     proc = subprocess.Popen(
         case["command"], cwd=root, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE if separate else subprocess.STDOUT,
-        preexec_fn=(_apply_child_limits if separate else _apply_oneshot_limits) if os.name == "posix" else None,
+        preexec_fn=(lambda: _apply_child_limits(include_as=separate)) if group else None,
         start_new_session=group,
     )
     streams = {"stdout": proc.stdout, "stderr": proc.stderr} if separate else {"output": proc.stdout}
@@ -138,19 +122,23 @@ def _export(root):
     files = {}
     skipped = total = 0
     for directory, dirs, names in os.walk(root, followlinks=False):
-        for name in dirs[:] + names:
+        kept = []
+        for name in dirs:
             path = Path(directory) / name
             if path.is_symlink():
                 skipped += 1
-                if name in dirs:
-                    dirs.remove(name)
+            elif not path.resolve().is_relative_to(root):
+                raise ValueError("path outside workspace")
+            elif name not in ("__pycache__", ".pytest_cache"):
+                kept.append(name)
+        dirs[:] = kept
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink():
+                skipped += 1
                 continue
             if not path.resolve().is_relative_to(root):
                 raise ValueError("path outside workspace")
-            if name in dirs:
-                if name in ("__pycache__", ".pytest_cache"):
-                    dirs.remove(name)
-                continue
             if not path.is_file():
                 continue
             with path.open("rb") as stream:

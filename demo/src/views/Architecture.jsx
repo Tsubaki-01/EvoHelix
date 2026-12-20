@@ -10,7 +10,6 @@ import {
   Cpu,
   DatabaseZap,
   Fingerprint,
-  GitBranch,
   Layers3,
   PanelRight,
   Pause,
@@ -201,7 +200,7 @@ function Inspector({ scenario, idx, sel, setSel, jump, playing, toggle, panelRef
             onClick={() =>
               openArtifact({
                 run: item.run,
-                file: item.run === 'ceiling' ? 'closed-loop.json' : 'report.json',
+                file: item.run === 'paired' ? 'closed-loop.json' : 'report.json',
               })
             }
           >

@@ -1,4 +1,4 @@
-import { data, number as n, ratio, speedup } from './measurements';
+import { data, number as n, ratio } from './measurements';
 
 const { m1, m2, m3, m4, m5, m6, m7, m8 } = data;
 const b = m2.profiles[0],
@@ -29,11 +29,9 @@ const r = {
   refs: reading('卸载对象', 'Offloaded objects', n(m2.refs.length)),
   pause: reading('实测暂停', 'Observed pause', elapsed(m2.pause)),
   bytes: reading('输入对象', 'Input object', `${n(m8.bytes)} B`),
-  targets: reading('抓取目标', 'Scrape targets', n(m8.targets.length)),
   trace: reading('工具错误', 'Tool error', JSON.parse(m8.trace.tools)[0].status),
   cases: reading('回归用例', 'Regression cases', n(m3.cases)),
   replay: reading('回放中位数', 'Replay median', `${n(m3.replay, 2)} s`),
-  speed: reading('相对串行估算', 'Vs serial estimate', `${n(speedup, 1)}×`),
   l1: reading('服务端 L1 P50', 'Server L1 P50', `${n(m3.l1, 3)} ms`),
   qps: reading('代理吞吐', 'Proxy throughput', `${n(m3.load[1].qps)} QPS`),
   writes: reading('后端写入', 'Live writes', n(m3.writes)),
@@ -44,7 +42,6 @@ const r = {
   mock: reading('未录制写操作', 'Unrecorded write', 'L3_write_mock'),
   live: reading('未录制读操作', 'Unrecorded read', 'L3_live_read'),
   check: reading('门禁指标', 'Gate metrics', n(m7.gateMetrics.length)),
-  roi: reading('ROI 边界检查', 'ROI checks', ratio(...m7.roi)),
   agent: reading('Agent token', 'Agent tokens', n(m7.gates.token_usage)),
   judge: reading('Judge token', 'Judge tokens', n(m7.gates.judge_tokens)),
   stages: reading('灰度阶段', 'Canary stages', steps),
@@ -98,7 +95,7 @@ export const nodes = [
     ],
     ['ceiling', 'conc', 'http'],
     'gateway',
-    'ceiling'
+    'paired'
   ),
   node(
     'collector',
@@ -391,7 +388,7 @@ export const scenarios = [
           'A local routing snapshot keeps version selection in memory. SSE forwarding runs independently of background event storage.',
         ],
         'stream',
-        'ceiling',
+        'paired',
         ['ceiling', 'conc', 'http'],
         ['gateway', 'etcd'],
         ['ingress', 'route']
@@ -439,7 +436,7 @@ export const scenarios = [
           'Exact and semantic matching share an immutable index. Writes terminate with a recorded result or a safe mock.',
         ],
         'replay',
-        'regression',
+        'proxy',
         ['cases', 'replay', 'writes'],
         ['clickhouse', 'scheduler', 'worker', 'proxy'],
         ['dataset', 'dispatch', 'tool']

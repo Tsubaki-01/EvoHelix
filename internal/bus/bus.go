@@ -33,12 +33,6 @@ func Consumer(brokers []string, group string, topics []string, opts ...kgo.Opt) 
 	return kgo.NewClient(append(defaults, opts...)...)
 }
 
-// Send injects the active W3C trace context into record headers and produces synchronously.
-func Send(ctx context.Context, client *kgo.Client, record *kgo.Record) error {
-	Inject(ctx, record)
-	return client.ProduceSync(ctx, record).FirstErr()
-}
-
 // Inject writes W3C trace headers from ctx into record, updating existing keys in place.
 func Inject(ctx context.Context, record *kgo.Record) {
 	carrier := propagation.MapCarrier{}

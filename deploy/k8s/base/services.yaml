@@ -45,7 +45,6 @@ spec:
             requests: {cpu: 250m, memory: 384Mi}
             limits: {cpu: "2", memory: 1Gi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
@@ -117,7 +116,6 @@ spec:
             requests: {cpu: 150m, memory: 256Mi}
             limits: {cpu: "1", memory: 1Gi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
@@ -189,7 +187,6 @@ spec:
             requests: {cpu: 150m, memory: 256Mi}
             limits: {cpu: "1", memory: 1Gi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
@@ -261,7 +258,6 @@ spec:
             requests: {cpu: 200m, memory: 128Mi}
             limits: {cpu: "2", memory: 512Mi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
@@ -322,7 +318,6 @@ spec:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
@@ -357,13 +352,8 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
-      volumes:
-        - name: config
-          configMap: {name: evohelix-config}
       containers:
         - name: benchmark-service
-          volumeMounts:
-            - {name: config, mountPath: /etc/evohelix, readOnly: true}
           image: evohelix/benchmark-service:local
           imagePullPolicy: IfNotPresent
           envFrom: [{configMapRef: {name: eval-services}}]
@@ -382,7 +372,6 @@ spec:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
@@ -430,7 +419,6 @@ spec:
             requests: {cpu: 150m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
@@ -469,14 +457,12 @@ spec:
           image: evohelix/console:local
           imagePullPolicy: IfNotPresent
           env:
-            - {name: OTEL_SERVICE_NAME, value: console}
             - {name: LISTEN_ADDR, value: ":8095"}
-            - {name: CONSOLE_STATIC_DIR, value: /srv/console}
             - {name: SCHEDULER_URL, value: "http://scheduler:8081"}
             - {name: RELEASE_CONTROLLER_URL, value: "http://release-controller:8088"}
             - {name: BENCHMARK_SERVICE_URL, value: "http://benchmark-service:8086"}
             - {name: GATEWAY_URL, value: "http://gateway:8080"}
-            - {name: REPLAY_PROXY_URL, value: "http://replay-proxy:8084"}
+            - {name: REPLAY_PROXY_URL, value: "http://replay-proxy.evohelix.svc.cluster.local:8084"}
             - {name: INFERENCE_PROXY_URL, value: "http://inference-proxy:8089"}
             - {name: PROMETHEUS_URL, value: "http://prometheus:9090"}
           ports: [{name: http, containerPort: 8095}]
@@ -492,7 +478,6 @@ spec:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
           securityContext:
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}

@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -11,11 +12,10 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// Options configures memory budget, slow-request classification, and ring sizing.
+// Options configures memory budget and slow-request classification.
 type Options struct {
-	Budget    int64
-	Slow      time.Duration
-	QueueSize int
+	Budget int64
+	Slow   time.Duration
 }
 
 type lane struct {
@@ -54,17 +54,14 @@ func New(sink Sink, wal *WAL, objects ObjectWriter, cfg Options) *Collector {
 	if cfg.Slow <= 0 {
 		cfg.Slow = time.Second
 	}
-	if cfg.QueueSize <= 0 {
-		cfg.QueueSize = 4096
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Collector{
 		cfg:     cfg,
 		objects: objects,
 		sink:    sink,
 		wal:     wal,
-		high:    lane{ring: newRingBuffer(uint64(cfg.QueueSize)), notify: make(chan struct{}, 1)},
-		normal:  lane{ring: newRingBuffer(uint64(cfg.QueueSize)), notify: make(chan struct{}, 1)},
+		high:    lane{ring: newRingBuffer(4096), notify: make(chan struct{}, 1)},
+		normal:  lane{ring: newRingBuffer(4096), notify: make(chan struct{}, 1)},
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 		cancel:  cancel,
@@ -155,7 +152,9 @@ func (c *Collector) run(ctx context.Context) {
 					return
 				case <-ticker.C:
 					replayCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					_ = c.wal.Replay(replayCtx, c.sink)
+					if err := c.wal.Replay(replayCtx, c.sink); err != nil && replayCtx.Err() == nil {
+						slog.Warn("collector.wal_replay_failed", "error", err)
+					}
 					cancel()
 				}
 			}
@@ -165,10 +164,6 @@ func (c *Collector) run(ctx context.Context) {
 	c.wg.Wait()
 	c.cancel()
 	close(c.done)
-}
-
-func (l *lane) pop() *Capture {
-	return l.ring.Pop()
 }
 
 func (c *Collector) drainLoop(ctx context.Context, l *lane) {
@@ -187,7 +182,7 @@ func (c *Collector) drainLoop(ctx context.Context, l *lane) {
 
 		for {
 			for len(batch) < cap(batch) {
-				next := l.pop()
+				next := l.ring.Pop()
 				if next == nil {
 					break
 				}

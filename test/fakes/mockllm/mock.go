@@ -1,7 +1,6 @@
 package mockllm
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -123,9 +123,7 @@ func (m *Mock) reserve(name string, cost int) (retrySeconds int, seq int64) {
 }
 
 func writeMockError(w http.ResponseWriter, status int, code, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	platform.WriteJSON(w, status, map[string]any{
 		"error": map[string]string{"code": code, "message": msg},
 	})
 }
@@ -133,8 +131,8 @@ func writeMockError(w http.ResponseWriter, status int, code, msg string) {
 func mockAnswer(messages []model.Message) string {
 	last := messages[len(messages)-1].Content
 	if messages[0].Role == "system" && strings.HasPrefix(messages[0].Content, "EVOHELIX_JUDGE:") {
-		var pair struct{ Output, Answer, Expected string }
-		if json.Unmarshal([]byte(last), &pair) == nil && pair.Expected != "" && strings.Contains(cmp.Or(pair.Output, pair.Answer), pair.Expected) {
+		var pair struct{ Output, Expected string }
+		if json.Unmarshal([]byte(last), &pair) == nil && pair.Expected != "" && strings.Contains(pair.Output, pair.Expected) {
 			return `{"score":1}`
 		}
 		return `{"score":0}`
@@ -211,17 +209,14 @@ func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
 		if !sleepCtx(r.Context(), time.Duration(intervals)*lim.ChunkDelay) {
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
 		msg := model.Message{Role: "assistant", Content: string(answer)}
-		if err := json.NewEncoder(w).Encode(map[string]any{
+		platform.WriteJSON(w, http.StatusOK, map[string]any{
 			"id":      compID,
 			"object":  "chat.completion",
 			"model":   req.Model,
 			"choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": finishReason}},
 			"usage":   usage,
-		}); err != nil {
-			return
-		}
+		})
 	}
 
 	m.complete(req.Model, usage.TotalTokens)
@@ -309,10 +304,8 @@ func (m *Mock) embeddings(w http.ResponseWriter, r *http.Request) {
 	for i, s := range req.Input {
 		out.Data = append(out.Data, model.EmbeddingData{Object: "embedding", Index: i, Embedding: trigrams(s)})
 	}
-	w.Header().Set("Content-Type", "application/json")
-	if json.NewEncoder(w).Encode(out) == nil {
-		m.complete(req.Model, cost)
-	}
+	platform.WriteJSON(w, http.StatusOK, out)
+	m.complete(req.Model, cost)
 }
 
 func trigrams(input string) []float64 {

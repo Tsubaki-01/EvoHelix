@@ -46,7 +46,7 @@ Shared across all services that connect to infrastructure backends:
 | `SLOW_THRESHOLD` | `1s` | Go duration above which requests are classified as high-priority anomalies (`100%` tail-sampled) |
 | `ROUTING_ENABLED` | `false` (`"1"` in Compose) | Enable etcd Watch canary routing and 1-second fast-path reporting to `release-controller` |
 | `STABLE_SNAPSHOT` | `var/stable.json` | Local fallback snapshot file written atomically whenever the `stable` version changes |
-| `CONTROLLER_URL` | `http://localhost:8088` | `release-controller` URL for `POST /gateway-seconds` reports |
+| `RELEASE_CONTROLLER_URL` | `http://localhost:8088` | `release-controller` URL for `POST /gateway-seconds` reports |
 | `GATEWAY_ID` | `gateway` | Unique gateway instance identifier registered under `/evohelix/gateways/<id>` (6s etcd lease) and included in fast-path reports (also used with static `GATEWAY_INSTANCES` fallback) |
 | `PPROF_ADDR` | `""` *(disabled)* | Optional separate bind address (e.g., `:6060`) serving `net/http/pprof` |
 
@@ -100,7 +100,6 @@ Shared across all services that connect to infrastructure backends:
 | `SANDBOX_SESSION_ADDR` | `:8092` | Worker HTTP listen address for interactive sandbox session execution (`POST /v2/sandbox/sessions/{id}/exec`) when `SANDBOX_ENABLED=true` |
 | `SANDBOX_SESSION_ADVERTISE_URL` | `""` *(auto from `POD_IP` or `127.0.0.1`)* | Explicit base URL advertised in `InvokeEndpoints.SandboxExecURL` (for Compose/local setups) |
 | `POD_IP` | `""` *(K8s Downward API `status.podIP`)* | Pod IP used to construct direct peer-to-peer `http://<POD_IP>:<port>` session URLs in Kubernetes |
-| `SANDBOX_RLIMIT_AS_MB` / `SANDBOX_RLIMIT_NPROC` | `128` / `32` | Per-process virtual memory (MiB) and process-count `rlimit` enforced inside `deploy/k8s/sandbox/run.py` |
 | `WORKER_METRICS_ADDR` | `""` *(disabled)* | Optional Prometheus `/metrics` listen address (e.g., `:8090` in K8s) |
 
 ### `cmd/model-consumer`

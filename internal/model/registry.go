@@ -50,10 +50,6 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (d Duration) MarshalJSON() ([]byte, error) {
-	return json.Marshal(time.Duration(d).String())
-}
-
 // Spec declares a model's provider endpoint, admission quotas, and token prices.
 type Spec struct {
 	UpstreamModel string   `json:"upstream_model,omitempty"`

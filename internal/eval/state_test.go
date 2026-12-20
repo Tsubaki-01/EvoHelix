@@ -107,7 +107,11 @@ func TestOfflineJudgePrompt(t *testing.T) {
 		queries <- q
 		b.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 1")})
 	})
-	e := Engine{Store: &store}
+	models, err := model.NewRegistry([]model.Spec{{ID: "judge", Provider: "mock", RPM: 1, TPM: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{Store: &store, Models: models}
 	oracle := protocol.Oracle{Model: "judge", Rubric: "criteria", RubricItems: []protocol.RubricItem{{ID: "a", Level: "essential"}}}
 	if err := e.enqueueJudge(context.Background(), execution{Task: workflow.Task{ID: "t"}, Case: protocol.EvalCase{Input: "q", Oracle: oracle}}); err != nil {
 		t.Fatal(err)

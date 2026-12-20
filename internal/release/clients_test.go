@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 )
 
 func TestPromSemanticWindow(t *testing.T) {
@@ -63,7 +65,7 @@ func TestPromSemanticWindow(t *testing.T) {
 
 func TestDatasetSummary(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /datasets/{version}/summary", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /v2/datasets/{version}/summary", func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("version") != "set/a" {
 			t.Errorf("version = %q", r.PathValue("version"))
 		}
@@ -99,7 +101,7 @@ func TestDatasetClientDefaultAndErrorLimit(t *testing.T) {
 	}))
 	defer srv.Close()
 	_, err := (HTTPDatasetClient{BaseURL: srv.URL}).Summary(context.Background(), "v")
-	var failure *HTTPError
+	var failure *platform.HTTPError
 	if !errors.As(err, &failure) || len(failure.Body) != 4096 {
 		t.Fatalf("error: %v", err)
 	}
@@ -127,7 +129,7 @@ func TestCreatePropagatesDatasetError(t *testing.T) {
 		}
 		_, err := c.Create(context.Background(), "missing", "stable", "candidate", "", Defaults())
 		srv.Close()
-		var failure *HTTPError
+		var failure *platform.HTTPError
 		if !errors.As(err, &failure) || failure.StatusCode != code || failure.Body != body {
 			t.Fatalf("dataset error = %v", err)
 		}

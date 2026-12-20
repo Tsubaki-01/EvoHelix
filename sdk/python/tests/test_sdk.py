@@ -265,7 +265,6 @@ class SDKTests(unittest.TestCase):
             ("GET", "/s/v2/jobs/a%2Fb%20c", client.get_job, [v]),
             ("POST", "/s/v2/jobs/ab-compare", client.ab_compare, [data]),
             ("GET", "/s/v2/jobs/compare?a=a%2Fb+c&b=x%26y", client.compare_jobs, [v, "x&y"]),
-            ("PUT", "/r/v2/sealed-datasets/a%2Fb%20c", client.put_sealed_dataset, [v, data]),
             ("POST", "/r/releases", client.create_release, [data]),
             ("GET", "/r/releases/a%2Fb%20c", client.get_release, [v]),
         ]:

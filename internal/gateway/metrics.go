@@ -62,10 +62,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Buckets: latencyBuckets,
 		}, labels),
 	}
-	if reg != nil {
-		reg.MustRegister(m.requests, m.failed, m.toolCalls, m.toolErrors, m.feedback, m.latencyMS, m.ttftMS)
-		registerRuntimeMetrics(reg)
-	}
+	reg.MustRegister(m.requests, m.failed, m.toolCalls, m.toolErrors, m.feedback, m.latencyMS, m.ttftMS)
+	registerRuntimeMetrics(reg)
 	return m
 }
 
@@ -101,9 +99,6 @@ func registerRuntimeMetrics(reg prometheus.Registerer) {
 }
 
 func (m *Metrics) Observe(route protocol.RouteTag, unixSec, latencyMS int64, failed bool, calls, toolErrors int) {
-	if m == nil {
-		return
-	}
 	stage := strconv.Itoa(route.Stage)
 	m.requests.WithLabelValues(route.Release, stage, route.Version, route.Cohort).Inc()
 	m.latencyMS.WithLabelValues(route.Release, stage, route.Version, route.Cohort).Observe(float64(latencyMS))
@@ -143,24 +138,15 @@ func (m *Metrics) Observe(route protocol.RouteTag, unixSec, latencyMS int64, fai
 }
 
 func (m *Metrics) ObserveTTFT(route protocol.RouteTag, ttftMS int64) {
-	if m == nil {
-		return
-	}
 	m.ttftMS.WithLabelValues(route.Release, strconv.Itoa(route.Stage), route.Version, route.Cohort).Observe(float64(ttftMS))
 }
 
 func (m *Metrics) Feedback(route protocol.RouteTag) {
-	if m == nil {
-		return
-	}
 	m.feedback.WithLabelValues(route.Release, strconv.Itoa(route.Stage), route.Version, route.Cohort).Inc()
 }
 
 // Seconds returns a snapshot of completed counts for the requested Unix second.
 func (m *Metrics) Seconds(unixSec int64) []protocol.GatewaySecond {
-	if m == nil {
-		return nil
-	}
 	slot := &m.ring[unixSec&(secondRingSize-1)]
 	slot.mu.Lock()
 	defer slot.mu.Unlock()

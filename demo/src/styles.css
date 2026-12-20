@@ -36,7 +36,6 @@
   --status-pass-border: #a7f3d0;
   --status-warn: #d97706;
   --status-warn-soft: #fffbeb;
-  --status-warn-border: #fde68a;
   --status-fail: #dc2626;
   --status-fail-soft: #fef2f2;
   --status-fail-border: #fecaca;
@@ -80,7 +79,6 @@
   --status-pass-border: rgba(16, 185, 129, 0.3);
   --status-warn: #fbbf24;
   --status-warn-soft: rgba(245, 158, 11, 0.12);
-  --status-warn-border: rgba(245, 158, 11, 0.3);
   --status-fail: #f87171;
   --status-fail-soft: rgba(239, 68, 68, 0.12);
   --status-fail-border: rgba(239, 68, 68, 0.3);
@@ -692,14 +690,6 @@ code {
   fill: var(--text-secondary);
   font: 600 13px var(--font-sans);
 }
-.zone-code {
-  fill: var(--text-muted);
-  font: 9px var(--font-mono);
-  letter-spacing: 1px;
-}
-.zone-2 .zone-code {
-  fill: var(--accent-secondary);
-}
 .edge {
   --edge: var(--edge-rest);
   color: var(--edge);
@@ -1309,6 +1299,7 @@ tbody tr:hover {
 }
 .status {
   display: inline-flex;
+  flex-shrink: 0;
   gap: 4px;
   width: fit-content;
   border: 1px solid var(--border-subtle);
@@ -1456,9 +1447,6 @@ tbody tr:hover {
   overflow-wrap: anywhere;
   font-size: 11px;
   color: var(--text-secondary);
-}
-.status {
-  flex-shrink: 0;
 }
 .raw-artifact {
   border: 1px solid var(--border-subtle);
@@ -2116,9 +2104,6 @@ tbody tr:hover {
   }
   .topology-svg {
     min-width: 660px;
-  }
-  .inspect-body {
-    flex: 1;
   }
   .inspector .readings {
     display: grid;

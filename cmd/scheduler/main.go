@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -118,7 +119,9 @@ func run() error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = leader.Run(leaderCtx)
+		if err := leader.Run(leaderCtx); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("scheduler.leader", "error", err)
+		}
 	}()
 
 	err = platform.ServeContext(ctx, platform.Env("LISTEN_ADDR", ":8081"), mux)

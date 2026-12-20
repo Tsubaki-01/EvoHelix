@@ -115,24 +115,24 @@ class SessionTests(unittest.TestCase):
         return self.mode("exec", command=[sys.executable, "-c", script], seconds=seconds)
 
     def test_limits(self):
-        mb, n = "SANDBOX_RLIMIT_AS_MB", "SANDBOX_RLIMIT_NPROC"
-        for env, expected in [({mb: "256", n: "48"}, (256, 48)), ({}, (128, 32)), ({mb: "", n: ""}, (128, 32))]:
-            resource = Mock()
-            with patch.dict(sys.modules, resource=resource), patch.dict(os.environ, env, clear=True):
-                run._apply_child_limits()
-            size = expected[0] << 20
-            resource.setrlimit.assert_any_call(resource.RLIMIT_AS, (size, size))
-            resource.setrlimit.assert_any_call(resource.RLIMIT_NPROC, (expected[1], expected[1]))
+        resource = Mock()
+        resource.getrlimit.side_effect = [(16, 16), (0, resource.RLIM_INFINITY)]
+        with patch.dict(sys.modules, resource=resource):
+            run._apply_child_limits()
+        resource.setrlimit.assert_any_call(resource.RLIMIT_NPROC, (16, 16))
+        resource.setrlimit.assert_any_call(resource.RLIMIT_AS, (128 << 20, 128 << 20))
 
-        for name in (mb, n):
-            for value in ("bad", "0", "-5"):
-                with patch.dict(sys.modules, resource=Mock()), patch.dict(os.environ, {name: value}, clear=True):
-                    with self.assertRaisesRegex(ValueError, f"{name} must be a positive integer"):
-                        run._apply_child_limits()
+    def test_limit_error(self):
+        resource = Mock()
+        resource.getrlimit.return_value = (0, resource.RLIM_INFINITY)
+        resource.setrlimit.side_effect = OSError
+        with patch.dict(sys.modules, resource=resource), self.assertRaises(OSError):
+            run._apply_child_limits()
 
     def test_oneshot_limits(self):
         resource = Mock()
-        with patch.dict(sys.modules, resource=resource), patch.dict(os.environ, {}, clear=True):
+        resource.getrlimit.return_value = (0, resource.RLIM_INFINITY)
+        with patch.dict(sys.modules, resource=resource):
             run._apply_child_limits(include_as=False)
         resource.setrlimit.assert_called_once_with(resource.RLIMIT_NPROC, (32, 32))
 

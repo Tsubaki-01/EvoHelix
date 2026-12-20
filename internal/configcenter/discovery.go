@@ -17,9 +17,6 @@ const GatewayKeyPrefix = "/evohelix/gateways/"
 
 // RegisterGateway keeps a gateway discoverable until shutdown, including across lease loss.
 func RegisterGateway(ctx context.Context, etcd *clientv3.Client, gatewayID string, ttlSeconds int64) error {
-	if ttlSeconds <= 0 {
-		ttlSeconds = 6
-	}
 	key := GatewayKeyPrefix + gatewayID
 	for ctx.Err() == nil {
 		grant, err := etcd.Grant(ctx, ttlSeconds)
@@ -27,16 +24,13 @@ func RegisterGateway(ctx context.Context, etcd *clientv3.Client, gatewayID strin
 			var put *clientv3.PutResponse
 			put, err = etcd.Put(ctx, key, gatewayID, clientv3.WithLease(grant.ID))
 			if err == nil {
-				_ = platform.KeepLeaseAlive(ctx, etcd, key, grant, put.Header.Revision)
+				err = platform.KeepLeaseAlive(ctx, etcd, key, grant, put.Header.Revision)
 			}
 			if ctx.Err() != nil {
 				cleanup, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 				defer cancel()
 				_, err := etcd.Revoke(cleanup, grant.ID)
 				return err
-			}
-			if err == nil {
-				continue // Lost or expired lease. Publish a new registration immediately.
 			}
 		}
 		if ctx.Err() != nil {

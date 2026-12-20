@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"github.com/jackc/pgx/v5"
@@ -710,9 +711,9 @@ func (calibrationStub) Get(_ context.Context, version string) (protocol.JudgeCal
 	case "missing":
 		return r, storage.ErrNotFound
 	case "remote":
-		return r, &HTTPError{StatusCode: 404}
+		return r, &platform.HTTPError{StatusCode: 404}
 	case "offline":
-		return r, &HTTPError{StatusCode: 503}
+		return r, &platform.HTTPError{StatusCode: 503}
 	case "failed":
 		r.Passed = false
 	case "expired":

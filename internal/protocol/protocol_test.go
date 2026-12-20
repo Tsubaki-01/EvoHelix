@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
-
-	"github.com/Tsubaki-01/EvoHelix/internal/model"
 )
 
 func TestInferenceTaskMeta(t *testing.T) {
@@ -24,21 +22,10 @@ func TestInferenceTaskMeta(t *testing.T) {
 
 func TestAgentConfig(t *testing.T) {
 	temperature := 0.0
-	payload := AgentConfigPayload{
-		System: "instructions",
-		FewShot: []model.Message{
-			{Role: "user", Content: "example"},
-			{Role: "assistant", Content: "answer"},
-		},
-		Temperature: &temperature, MaxTokens: 128, MaxTurns: 4,
-		ToolPolicyVersion: "v1", LoopDetectEnabled: true,
-	}
-	env, err := EncodeAgentConfig("gpt4o", payload, map[string]string{"owner": "eval"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	payload := AgentConfigPayload{System: "instructions", Temperature: &temperature, MaxTokens: 128}
+	env := ConfigEnvelope{Payload: json.RawMessage(`{"system":"instructions","temperature":0,"max_tokens":128}`)}
 	got, err := DecodeAgentConfig(env)
-	if err != nil || env.Model != "gpt4o" || env.Meta["owner"] != "eval" || !reflect.DeepEqual(got, payload) {
+	if err != nil || !reflect.DeepEqual(got, payload) {
 		t.Fatalf("decoded config = %+v, envelope = %+v, err = %v", got, env, err)
 	}
 	if _, err := DecodeAgentConfig(ConfigEnvelope{Payload: json.RawMessage(`{`)}); err == nil {
@@ -78,8 +65,7 @@ func TestContractJSON(t *testing.T) {
 		{"sandbox result", &SandboxExecResult{}, `{"passed":true,"cas_conflicts":0,"exit_code":0,"output":"1",
 			"timed_out":false,"started_unix_ms":10,"duration_ms":2,"pod_uid":"u","startup_ms":3,"pool_wait":false,"mode":"warm"}`},
 		{"envelope", &ConfigEnvelope{}, `{"payload":{"custom":true},"meta":{"owner":"eval"}}`},
-		{"agent", &AgentConfigPayload{}, `{"system":"s","few_shot":[{"role":"user","content":"hi"}],"temperature":0,
-			"max_tokens":128,"max_turns":2,"tool_policy_version":"v1","loop_detect_enabled":true}`},
+		{"agent", &AgentConfigPayload{}, `{"system":"s","temperature":0,"max_tokens":128}`},
 		{"route", &RouteConfig{}, `{"generation":1,"release_id":"r","stable_version":"a","candidate_version":"b","canary_ratio":5}`},
 		{"dataset", &Dataset{}, `{"cases":[{"case_id":"c","source_trace_id":"t","input":"x","recording_set_id":"s",
 			"tools":[{"name":"read","args":{"id":"42"}}],"oracle":{"schema":{"type":"string"},"threshold":0},

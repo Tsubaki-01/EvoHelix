@@ -76,7 +76,7 @@ func TestDurationJSON(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &d); err != nil || time.Duration(d) != 20*time.Millisecond {
 			t.Fatal(d, err)
 		}
-		if b, err := json.Marshal(d); err != nil || string(b) != `"20ms"` {
+		if b, err := json.Marshal(d); err != nil || string(b) != "20000000" {
 			t.Fatal(string(b), err)
 		}
 	}

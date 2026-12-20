@@ -15,7 +15,7 @@ import {
   Server,
   Workflow,
 } from 'lucide-react';
-import { metricQuery, overviewKeys } from '../api/metrics';
+import { metricQuery } from '../api/metrics';
 import { ErrorBanner, Fields, PanelHead, useUI } from '../ui';
 import { bytes, number } from './Charts';
 
@@ -86,11 +86,10 @@ const labels = {
 
 function Reading({ name }) {
   const { connected } = useUI();
-  const shared = overviewKeys.includes(name);
-  const { data: value, error } = useQuery(metricQuery(name, connected && !shared));
+  const { data: value, error } = useQuery(metricQuery(name, connected));
   return (
     <div>
-      {!shared && <ErrorBanner error={error} />}
+      <ErrorBanner error={error} />
       <div className="between">
         <small>{labels[name]}</small>
         <code>{['buffer', 'wal'].includes(name) ? bytes(value) : number(value, 3)}</code>

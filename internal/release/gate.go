@@ -36,26 +36,6 @@ func gateTotals(stats protocol.RunStats) protocol.GateTotals {
 	}
 }
 
-// Keep the single-trial diagnostic names used by existing release clients.
-func evidenceReason(err error, rows []protocol.EvalResult, expectedIDs []string, trialsPerCase int) string {
-	if trialsPerCase > 1 || len(rows) != len(expectedIDs) {
-		return err.Error()
-	}
-	seen := make(map[string]bool, len(rows))
-	for _, r := range rows {
-		if seen[r.CaseID] {
-			return "duplicate case " + r.CaseID
-		}
-		seen[r.CaseID] = true
-	}
-	for _, id := range expectedIDs {
-		if !seen[id] {
-			return "missing case " + id
-		}
-	}
-	return err.Error()
-}
-
 func EvaluateGate(primary string, baseline, candidate []protocol.EvalResult, expectedIDs []string, usesTools bool) protocol.GateResult {
 	return EvaluateGateWithTrials(primary, baseline, candidate, expectedIDs, usesTools, 1)
 }
@@ -78,7 +58,7 @@ func EvaluateGateWithOptions(primary string, baseline, candidate []protocol.Eval
 		if errors.Is(err, protocol.ErrExecutionFailed) {
 			res.Status = "GATE_REJECTED"
 		}
-		res.Reason = evidenceReason(err, baseline, expectedIDs, trialsPerCase)
+		res.Reason = err.Error()
 		return res
 	}
 	res.Baseline = gateTotals(base)
@@ -87,7 +67,7 @@ func EvaluateGateWithOptions(primary string, baseline, candidate []protocol.Eval
 		if errors.Is(err, protocol.ErrExecutionFailed) {
 			res.Status = "GATE_REJECTED"
 		}
-		res.Reason = evidenceReason(err, candidate, expectedIDs, trialsPerCase)
+		res.Reason = err.Error()
 		return res
 	}
 	res.Candidate = gateTotals(cand)
@@ -227,7 +207,7 @@ func EvaluateSealedGateWithOptions(primary string, visibleGate protocol.GateResu
 	if _, ok := checks[primary]; !ok {
 		checks[primary] = sig.Gain >= 0
 	}
-	lowPower := sig.LowPower || len(expectedSealedIDs) < opts.MinStatCases
+	lowPower := sig.LowPower
 	gap := res.GeneralizationGap
 	if opts.SignificanceAlpha > 0 && !lowPower {
 		gap = res.GeneralizationGapCILow

@@ -65,10 +65,7 @@ func (s *Service) enqueue(ctx context.Context, b Badcase) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	key, err := triageKey(id)
-	if err != nil {
-		return false, err
-	}
+	key := triagePrefix + id + ".json"
 	err = s.Objects.Create(ctx, key, raw)
 	if errors.Is(err, storage.ErrExists) {
 		return false, nil

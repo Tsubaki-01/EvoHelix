@@ -27,7 +27,7 @@ const incidents = [
     change: `${n(m1.peak / m1.before, 1)}×`,
     delta: ['吞吐恢复', 'throughput recovery'],
     before: ['transportBefore', 'closed-loop.json'],
-    after: ['ceiling', 'closed-loop.json'],
+    after: ['paired', 'closed-loop.json'],
     code: ['client', 'clientUse'],
     story: [
       [
@@ -90,7 +90,7 @@ const incidents = [
     values: [`${n(m3.l1Before, 3)} ms`, `${n(m3.l1, 3)} ms`],
     change: `${n(m3.l1Before / m3.l1)}×`,
     delta: ['延迟加速比', 'latency speedup'],
-    before: ['regression', 'raw.json'],
+    before: ['proxyBefore', 'raw.json'],
     after: ['proxy', 'raw.json'],
     code: ['sealed'],
     story: [

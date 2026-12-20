@@ -47,9 +47,6 @@
   --dot-grid: #cbd5e1;
   --plot-muted: #94a3b8;
   --edge-rest: #aabbcb;
-  --edge-primary: var(--accent-primary);
-  --edge-warn: var(--status-warn);
-  --edge-fail: var(--status-fail);
   --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   --node-stroke: #b9c9d6;
   --zone-fill: rgba(248, 250, 252, 0.52);
@@ -318,8 +315,7 @@ dd {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
-pre,
-.code {
+pre {
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: 7px;
@@ -1251,7 +1247,7 @@ button.danger,
 button.danger:hover:not(:disabled),
 button.rollback:hover:not(:disabled) {
   color: white;
-  background: #b42323;
+  background: var(--ink-fail);
   border-color: transparent;
 }
 .diagnostics {

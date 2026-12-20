@@ -3,6 +3,7 @@ package benchmark
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -184,7 +185,9 @@ func (s *Service) RunPeriodicScan(ctx context.Context, interval time.Duration, p
 	platform.RunPeriodic(ctx, interval, "benchmark.mine", func(ctx context.Context) error {
 		req := periodicMineRequest(interval, parentVersion, sealedRef)
 		if s.Release != nil {
-			if stable, err := s.Release.CurrentStable(ctx); err == nil && stable != "" {
+			if stable, err := s.Release.CurrentStable(ctx); err != nil {
+				slog.WarnContext(ctx, "benchmark.current_stable_failed", "error", err)
+			} else if stable != "" {
 				req.ParentVersion = stable
 			}
 		}

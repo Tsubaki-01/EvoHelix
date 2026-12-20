@@ -81,9 +81,6 @@ class PlatformClient:
     def compare_jobs(self, a, b):
         return self._request(self.scheduler + "/v2/jobs/compare", a=a, b=b)
 
-    def put_sealed_dataset(self, version, data):
-        return self._request(self.release + "/v2/sealed-datasets/" + _segment(version), data, method="PUT")
-
     def create_release(self, data):
         return self._request(self.release + "/releases", data)
 

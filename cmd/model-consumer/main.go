@@ -42,6 +42,13 @@ func run() error {
 		return err
 	}
 
+	if slots.TotalSlots < 1 {
+		return errors.New("MODEL_TOTAL_SLOTS must be positive")
+	}
+	if slots.OnlineMaxSlots < 0 || slots.OnlineMaxSlots > slots.TotalSlots {
+		return errors.New("MODEL_ONLINE_MAX_SLOTS must be between 0 and MODEL_TOTAL_SLOTS")
+	}
+
 	consumer := inference.NewConsumer(bus, models, slots)
 	promReg := prometheus.NewRegistry()
 	consumer.RegisterMetrics(promReg)

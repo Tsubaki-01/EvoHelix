@@ -110,7 +110,7 @@ func run() error {
 
 	handler := gw.Handler()
 	if gw.Router != nil {
-		go gw.ReportLoop(ctx, platform.Env("CONTROLLER_URL", "http://localhost:8088"), gatewayID)
+		go gw.ReportLoop(ctx, platform.Env("RELEASE_CONTROLLER_URL", "http://localhost:8088"), gatewayID)
 	}
 
 	return platform.ServeContextWithReady(ctx, platform.Env("LISTEN_ADDR", ":8080"), handler, gw.Ready)

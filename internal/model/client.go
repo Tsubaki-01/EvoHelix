@@ -46,7 +46,6 @@ type Request struct {
 	Tools          json.RawMessage `json:"tools,omitempty"`
 	ToolChoice     json.RawMessage `json:"tool_choice,omitempty"`
 	Temperature    *float64        `json:"temperature,omitempty"`
-	StreamOptions  json.RawMessage `json:"stream_options,omitempty"`
 }
 
 type Usage struct {

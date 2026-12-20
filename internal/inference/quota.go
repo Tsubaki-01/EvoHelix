@@ -62,9 +62,6 @@ type RedisQuotaLimiter struct {
 }
 
 func (r RedisQuotaLimiter) Reserve(ctx context.Context, provider, modelID string, limits model.Limits, tokens int) (time.Duration, error) {
-	if provider == "" {
-		provider = "mock"
-	}
 	key := "inference:quota:" + provider + ":" + modelID
 	waitMS, err := dualTokenBucketScript.Run(ctx, r.Client, []string{key}, limits.RPM, limits.TPM, tokens).Int64()
 	return time.Duration(waitMS) * time.Millisecond, err

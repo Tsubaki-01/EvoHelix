@@ -20,7 +20,7 @@ type HTTPDatasetClient struct {
 }
 
 func (c HTTPDatasetClient) Summary(ctx context.Context, version string) (protocol.DatasetSummary, error) {
-	endpoint := strings.TrimRight(c.BaseURL, "/") + "/datasets/" + url.PathEscape(version) + "/summary"
+	endpoint := strings.TrimRight(c.BaseURL, "/") + "/v2/datasets/" + url.PathEscape(version) + "/summary"
 	var summary protocol.DatasetSummary
 	err := getJSON(ctx, c.Client, endpoint, &summary)
 	return summary, err
@@ -40,8 +40,6 @@ func (c HTTPCalibrationClient) Get(ctx context.Context, version string) (protoco
 	err := getJSON(ctx, c.Client, endpoint, &report)
 	return report, err
 }
-
-type HTTPError = platform.HTTPError
 
 func getJSON(ctx context.Context, client *http.Client, endpoint string, out any) error {
 	return platform.DoJSON(ctx, platform.NoRedirect(client), http.MethodGet, endpoint, nil, out)

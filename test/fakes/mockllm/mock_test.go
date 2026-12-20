@@ -22,10 +22,9 @@ func TestChatCompletions(t *testing.T) {
 	h := New(map[string]model.Limits{"test": {RPM: 60, TPM: 6000}}).Handler()
 	for _, tc := range []struct{ system, input, want string }{
 		{"", "hello", "hello"},
-		{"EVOHELIX_JUDGE: match", `{"answer":"green tea","expected":"tea"}`, `{"score":1}`},
-		{"EVOHELIX_JUDGE: match", `{"answer":"coffee","expected":"tea"}`, `{"score":0}`},
+		{"EVOHELIX_JUDGE: match", `{"answer":"green tea","expected":"tea"}`, `{"score":0}`},
 		{"EVOHELIX_JUDGE: match", `{"output":"green tea","expected":"tea"}`, `{"score":1}`},
-		{"EVOHELIX_JUDGE: match", `{"output":"coffee","answer":"tea","expected":"tea"}`, `{"score":0}`},
+		{"EVOHELIX_JUDGE: match", `{"output":"coffee","expected":"tea"}`, `{"score":0}`},
 	} {
 		req := model.Request{Model: "test", Messages: []model.Message{
 			{Role: "system", Content: tc.system},

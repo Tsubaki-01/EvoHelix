@@ -29,7 +29,7 @@ func TestSnapshotChoose(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := Snapshot{
-				Route:           Route{Stable: "a", Candidate: tc.candidate, Ratio: tc.ratio},
+				RouteConfig:     protocol.RouteConfig{Stable: "a", Candidate: tc.candidate, Ratio: tc.ratio},
 				StableConfig:    protocol.ConfigEnvelope{Model: "stable"},
 				CandidateConfig: protocol.ConfigEnvelope{Model: "new"},
 			}
@@ -57,10 +57,7 @@ func TestSnapshotChoose(t *testing.T) {
 }
 
 func TestStableSnapshotRoundTrip(t *testing.T) {
-	cfg, err := protocol.EncodeAgentConfig("m", protocol.AgentConfigPayload{System: "answer"}, map[string]string{"owner": "test"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := protocol.ConfigEnvelope{Model: "m", Payload: json.RawMessage(`{"system":"answer"}`), Meta: map[string]string{"owner": "test"}}
 	path := filepath.Join(t.TempDir(), "router", "stable.json")
 	writer := Router{snapshotFile: path}
 	if err := writer.persistStableSnapshot("v2", cfg); err != nil {
@@ -70,7 +67,7 @@ func TestStableSnapshotRoundTrip(t *testing.T) {
 	if err := reader.loadLocalSnapshot(); err != nil {
 		t.Fatal(err)
 	}
-	if got := reader.Current(); got.Route != (Route{Stable: "v2"}) || !reflect.DeepEqual(got.StableConfig, cfg) {
+	if got := reader.Current(); got.RouteConfig != (protocol.RouteConfig{Stable: "v2"}) || !reflect.DeepEqual(got.StableConfig, cfg) {
 		t.Fatalf("restored snapshot = %+v", got)
 	}
 	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 || entries[0].Name() != "stable.json" {
@@ -108,7 +105,7 @@ func (s *routeSource) Get(ctx context.Context, key string, _ ...clientv3.OpOptio
 				return nil, ctx.Err()
 			}
 		}
-		raw, _ := json.Marshal(Route{Stable: version})
+		raw, _ := json.Marshal(protocol.RouteConfig{Stable: version})
 		resp.Kvs = []*mvccpb.KeyValue{{ModRevision: 42, Value: raw}}
 	case VersionsPrefix + "v3", VersionsPrefix + "stable":
 		resp.Kvs = []*mvccpb.KeyValue{{Value: s.config}}
@@ -125,10 +122,7 @@ func TestRouterDegradedMode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "router", "stable.json")
-	cfg, err := protocol.EncodeAgentConfig("m", protocol.AgentConfigPayload{System: "local"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := protocol.ConfigEnvelope{Model: "m", Payload: json.RawMessage(`{"system":"local"}`)}
 	if err := (&Router{snapshotFile: path}).persistStableSnapshot("v2", cfg); err != nil {
 		t.Fatal(err)
 	}

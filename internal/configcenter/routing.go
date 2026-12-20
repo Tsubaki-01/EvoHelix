@@ -20,12 +20,9 @@ import (
 
 const RouteKey = "/evohelix/config/route"
 
-// Route is the etcd-replicated canary routing pointer.
-type Route = protocol.RouteConfig
-
 // Snapshot holds an immutable in-memory route and its resolved configs.
 type Snapshot struct {
-	Route
+	protocol.RouteConfig
 	StableConfig    protocol.ConfigEnvelope `json:"stable_config"`
 	CandidateConfig protocol.ConfigEnvelope `json:"candidate_config,omitempty"`
 	Revision        int64                   `json:"revision"`
@@ -106,7 +103,7 @@ func (r *Router) persistStableSnapshot(version string, cfg protocol.ConfigEnvelo
 	if r.snapshotFile == "" {
 		return nil
 	}
-	local := Snapshot{Route: Route{Stable: version}, StableConfig: cfg}
+	local := Snapshot{RouteConfig: protocol.RouteConfig{Stable: version}, StableConfig: cfg}
 	raw, err := json.Marshal(local)
 	if err != nil {
 		return err
@@ -114,12 +111,12 @@ func (r *Router) persistStableSnapshot(version string, cfg protocol.ConfigEnvelo
 	return platform.WriteFileAtomic(r.snapshotFile, raw, 0o600)
 }
 
-func (r *Router) apply(ctx context.Context, route Route, modRev int64) error {
+func (r *Router) apply(ctx context.Context, route protocol.RouteConfig, modRev int64) error {
 	stableCfg, err := Get(ctx, r.etcd, route.Stable)
 	if err != nil {
 		return err
 	}
-	snap := Snapshot{Route: route, StableConfig: stableCfg, Revision: modRev}
+	snap := Snapshot{RouteConfig: route, StableConfig: stableCfg, Revision: modRev}
 	if route.Candidate != "" {
 		snap.CandidateConfig, err = Get(ctx, r.etcd, route.Candidate)
 		if err != nil {
@@ -147,7 +144,7 @@ func (r *Router) reload(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	route := Route{Stable: "stable"}
+	route := protocol.RouteConfig{Stable: "stable"}
 	var modRev int64
 	if len(resp.Kvs) > 0 {
 		if err := json.Unmarshal(resp.Kvs[0].Value, &route); err != nil {
@@ -190,9 +187,9 @@ func (r *Router) watchLoop(ctx context.Context, rev int64) {
 				break watch
 			}
 			for _, ev := range batch.Events {
-				var route Route
+				var route protocol.RouteConfig
 				if ev.Type == clientv3.EventTypeDelete {
-					route = Route{Stable: "stable"}
+					route = protocol.RouteConfig{Stable: "stable"}
 				} else if err := json.Unmarshal(ev.Kv.Value, &route); err != nil {
 					slog.Warn("configcenter.decode_route", "error", err)
 					break watch
@@ -213,7 +210,7 @@ func (r *Router) watchLoop(ctx context.Context, rev int64) {
 }
 
 // ApplyRoute atomically advances etcd RouteKey via generation CAS, fencing out-of-order writes.
-func ApplyRoute(ctx context.Context, c *clientv3.Client, next Route) (int64, error) {
+func ApplyRoute(ctx context.Context, c *clientv3.Client, next protocol.RouteConfig) (int64, error) {
 	raw, err := json.Marshal(next)
 	if err != nil {
 		return 0, err
@@ -226,7 +223,7 @@ func ApplyRoute(ctx context.Context, c *clientv3.Client, next Route) (int64, err
 		var modRev int64
 		if len(cur.Kvs) > 0 {
 			kv := cur.Kvs[0]
-			var prev Route
+			var prev protocol.RouteConfig
 			if err := json.Unmarshal(kv.Value, &prev); err != nil {
 				return 0, err
 			}

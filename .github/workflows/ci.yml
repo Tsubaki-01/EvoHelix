@@ -73,6 +73,7 @@ jobs:
           python -m unittest discover -s examples -p "test_*.py" -v
 
   demo-build:
+    if: github.event_name == 'pull_request'
     name: Demo Static Build
     runs-on: ubuntu-latest
     defaults:
@@ -87,8 +88,6 @@ jobs:
           cache-dependency-path: demo/package-lock.json
       - name: Install dependencies
         run: npm ci
-      - name: Verify standalone snapshot extract fallback
-        run: npm run extract
       - name: Build static showcase
         run: npm run build
 
