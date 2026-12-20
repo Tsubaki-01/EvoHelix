@@ -82,3 +82,26 @@ func TestWorkerLosesLeaseDuringDrain(t *testing.T) {
 		t.Fatal("watch still active")
 	}
 }
+
+func TestWorkerRetriesReplies(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reg := &workerRegistry{watch: make(chan clientv3.WatchResponse)}
+	store := evalStore(t, func(_ string, b *pgproto3.Backend) {
+		b.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 0")})
+	})
+	w := Worker{Engine: &Engine{Store: &store}, Registry: &clientv3.Client{KV: reg, Lease: reg, Watcher: reg}, ID: "w", Slots: 1}
+	calls := 0
+	w.Replies = func(intake context.Context, _ func(context.Context, protocol.InferenceReply) error) error {
+		calls++
+		if calls == 1 {
+			return errors.New("broker disconnected")
+		}
+		cancel()
+		<-intake.Done()
+		return intake.Err()
+	}
+	if err := w.Run(ctx); err != nil || calls != 2 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}

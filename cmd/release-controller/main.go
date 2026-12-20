@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/Tsubaki-01/EvoHelix/internal/release"
 	"github.com/Tsubaki-01/EvoHelix/internal/storage"
 	"golang.org/x/sync/errgroup"
@@ -44,9 +46,10 @@ func run() error {
 
 	group, ctx := errgroup.WithContext(root)
 	ctrl := release.Controller{
-		DB:      db,
-		Etcd:    etcd,
-		Objects: objects,
+		RouteCache: new(atomic.Pointer[protocol.RouteConfig]),
+		DB:         db,
+		Etcd:       etcd,
+		Objects:    objects,
 		Datasets: release.HTTPDatasetClient{
 			BaseURL: platform.Env("SCHEDULER_URL", "http://localhost:8081"),
 			Client:  platform.Client(30 * time.Second),

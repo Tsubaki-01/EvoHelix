@@ -16,7 +16,7 @@ The Kustomize layout under `deploy/k8s/` establishes strict namespace, RBAC, net
 | `deploy/k8s/base/sandbox-policy.yaml` | `NetworkPolicy/sandbox-egress`, `LimitRange/sandbox-resources` | Blocks **all** pod egress (`egress: []`) and enforces container limits (`50m/32Mi` request, `500m/128Mi` limit) in `evohelix-sandboxes` |
 | `deploy/k8s/base/evaluation.yaml` | `ConfigMap/eval-services`, `Deployment/scheduler` (`replicas: 2` + anti-affinity + PDB), `Service/scheduler`, `Deployment/eval-worker` (`terminationGracePeriodSeconds: 120`, `WORKER_DRAIN_TIMEOUT=90s`, zero shell `preStop`) | HA etcd-elected evaluation scheduler and distroless-compatible KEDA workers with `/healthz` + `/readyz` probes and `resources` |
 | `deploy/k8s/base/services.yaml` | 7 Deployments, 7 Services, 6 PDBs, 3 HPAs | Production workloads for `gateway` (HPA `2..10`, Downward API `GATEWAY_ID`), `replay-proxy` (HPA `2..6`), `inference-proxy` (HPA `2..6`), `model-consumer`, `release-controller` (`replicas: 2` + anti-affinity), `benchmark-service`, and `trace-ingester` |
-| `deploy/k8s/base/scaler.yaml` | `ScaledObject/eval-workers` | KEDA `0 → 8 → 0` autoscaling triggered by PostgreSQL (`PENDING`/`RUNNING` count) AND Kafka (`llm.reply.events` partitions `2,3` lag) |
+| `deploy/k8s/base/scaler.yaml` | `ScaledObject/eval-workers` | KEDA `0 → 8 → 0` autoscaling triggered by PostgreSQL (`PENDING`/`RUNNING` count) AND Kafka (`llm.reply.eval` lag) |
 | `deploy/k8s/overlays/gvisor/` | Kustomize overlay | Patches `ConfigMap/eval-services` to set `SANDBOX_RUNTIME_CLASS: gvisor` for kernel-level sandbox isolation |
 | `deploy/k8s/apply.py` | Python helper | Binds running Compose middleware & testbed IPs into `evohelix` Service/Endpoints and applies `kubectl apply -k deploy/k8s` |
 
@@ -113,7 +113,7 @@ kubectl -n evohelix get deploy,pods
 kubectl -n evohelix-sandboxes get pods -l app=evohelix-sandbox
 ```
 
-Within a few seconds, `scheduler` acquires etcd leadership (`/evohelix/scheduler/leader`) and reconciles `SANDBOX_CAPACITY` (`4`) pre-warmed `eval-*` pods in `evohelix-sandboxes` to `Running (1/1 Ready)`.
+Within a few seconds, `scheduler` acquires etcd leadership (`/evohelix/scheduler/leader`) and reconciles `SANDBOX_CAPACITY` (`8` in K8s) pre-warmed `eval-*` pods in `evohelix-sandboxes` to `Running (1/1 Ready)`.
 
 2. **Verify KEDA `ScaledObject` readiness:**
 
@@ -122,7 +122,7 @@ kubectl -n evohelix get scaledobject eval-workers
 kubectl -n evohelix describe scaledobject eval-workers
 ```
 
-When idle, `eval-worker` sits at `0` replicas (`minReplicaCount: 0`). Submitting an evaluation job with `code` assertions wakes `eval-worker` within ~3–5 seconds via either the PostgreSQL trigger (`PENDING`/`RUNNING` rows) or the Kafka trigger (`llm.reply.events` partitions `2,3` lag), runs each untrusted script inside a freshly leased one-shot sandbox pod, deletes the pod immediately on completion, and scales `eval-worker` back to `0` after the 30-second cooldown window.
+When idle, `eval-worker` sits at `0` replicas (`minReplicaCount: 0`). Submitting an evaluation job with `code` assertions wakes `eval-worker` within ~3–5 seconds via either the PostgreSQL trigger (`PENDING`/`RUNNING` rows) or the Kafka trigger (`llm.reply.eval` lag), runs each untrusted script inside a freshly leased one-shot sandbox pod, deletes the pod immediately on completion, and scales `eval-worker` back to `0` after the 30-second cooldown window.
 
 ---
 

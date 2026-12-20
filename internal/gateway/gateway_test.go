@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,10 +11,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/collector"
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
 	"github.com/Tsubaki-01/EvoHelix/internal/platform"
+	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/prometheus/client_golang/prometheus"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -39,16 +42,7 @@ func TestGatewaySnapshotReadiness(t *testing.T) {
 	if route.Version != "stable" || route.Cohort != "control" || cfg.Model != "test" {
 		t.Fatal(route, cfg)
 	}
-	path := filepath.Join(t.TempDir(), "stable.json")
-	if err := os.WriteFile(path, []byte(`{"stable_version":"v1","stable_config":{"model":"test"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	router, err := configcenter.NewRouter(ctx, &clientv3.Client{KV: offlineKV{}}, path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := localRouter(t)
 	g.Router = router
 	if !router.Degraded() || probe() != 200 {
 		t.Fatal("gateway with local snapshot should serve while etcd is offline")
@@ -107,6 +101,7 @@ func TestAgentPassThrough(t *testing.T) {
 		if r.Header.Get("X-Source-Trace") != "source" || r.Header.Get("X-Config-Ref") != "configs/v2" || r.Header.Get("X-Execution-ID") != "task/2" {
 			t.Errorf("missing execution headers: %v", r.Header)
 		}
+		w.Header().Set("X-Loop-Detected", "true")
 		w.Header().Set("X-Tool-Calls", "2")
 		w.Header().Set("X-Tool-Errors", "1")
 		w.Header().Set("X-Error-Tool", "read")
@@ -131,7 +126,7 @@ func TestAgentPassThrough(t *testing.T) {
 		t.Fatalf("response: %v", w)
 	}
 	e := rec.event
-	if e.Status != "error" || e.ToolName != "read" || e.ErrorType != "tool_error" || len(e.Tools) != 1 || e.Tools[0].Status != 503 {
+	if !e.LoopDetected || e.Status != "error" || e.ToolName != "read" || e.ErrorType != "tool_error" || len(e.Tools) != 1 || e.Tools[0].Status != 503 {
 		t.Fatalf("event: %+v", e)
 	}
 }
@@ -204,5 +199,74 @@ func TestDefaultModelHeader(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
+	}
+}
+
+func localRouter(t *testing.T) *configcenter.Router {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stable.json")
+	if err := os.WriteFile(path, []byte(`{"stable_version":"v1","stable_config":{"model":"test"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	router, err := configcenter.NewRouter(ctx, &clientv3.Client{KV: offlineKV{}}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return router
+}
+
+func TestReportRetriesMissedSecond(t *testing.T) {
+	g := Gateway{Router: localRouter(t), Metrics: NewMetrics(prometheus.NewRegistry())}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ticks := make(chan time.Time, 3)
+	for sec := int64(100); sec <= 102; sec++ {
+		g.Metrics.Observe(protocol.RouteTag{Release: "r", Version: "v1", Cohort: "control"}, sec, 10, false, 0, 0)
+		ticks <- time.Unix(sec+1, 0)
+	}
+	reports := make(chan protocol.GatewayReport, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var report protocol.GatewayReport
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+			t.Error(err)
+		}
+		reports <- report
+		switch len(reports) {
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 3:
+			cancel()
+		}
+	}))
+	defer server.Close()
+	g.reportLoop(ctx, server.URL, "gw", ticks)
+	if len(reports) != 3 {
+		t.Fatalf("reports=%d", len(reports))
+	}
+	<-reports
+	failed, retry := <-reports, <-reports
+	if len(failed.Rows) != 1 || failed.Rows[0].Unix != 101 || len(retry.Rows) != 2 || retry.Rows[0].Unix != 101 || retry.Rows[1].Unix != 102 {
+		t.Fatalf("failed=%v retry=%v", failed.Rows, retry.Rows)
+	}
+}
+
+func TestAgentTrailers(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "X-Loop-Detected, X-Tool-Calls, X-Tool-Errors, X-Tool-Records")
+		w.Header().Set("X-Error-Tool", "read")
+		io.WriteString(w, "data: done\n\n")
+		w.Header().Set("X-Loop-Detected", "true")
+		w.Header().Set("X-Tool-Calls", "1")
+		w.Header().Set("X-Tool-Errors", "1")
+		w.Header().Set("X-Tool-Records", base64.StdEncoding.EncodeToString([]byte(`[{"name":"read","status":503}]`)))
+	}))
+	defer up.Close()
+	rec := &eventRecorder{}
+	g := Gateway{UpstreamURL: up.URL, Capture: rec}
+	g.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/agent", strings.NewReader(`{"session_id":"s","input":"hi","stream":true}`)))
+	if !rec.event.LoopDetected || rec.event.ToolName != "read" || len(rec.event.Tools) != 1 {
+		t.Fatal(rec.event)
 	}
 }

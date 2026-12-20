@@ -16,8 +16,6 @@ x-models: &models
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
   DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
   OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-  REPLY_SYNC_PARTITIONS: ${REPLY_SYNC_PARTITIONS:-2}
-  REPLY_EVAL_PARTITIONS: ${REPLY_EVAL_PARTITIONS:-2}
 x-dependencies: &dependencies
   postgres-init: {condition: service_completed_successfully}
   kafka-init: {condition: service_completed_successfully}
@@ -117,6 +115,7 @@ services:
       INFERENCE_PROXY_URL: http://inference-proxy:8089
       SANDBOX_SESSION_ADDR: ":8092"
       SANDBOX_SESSION_ADVERTISE_URL: http://worker:8092
+      WORKER_METRICS_ADDR: ":8090"
       WORKER_DRAIN_TIMEOUT: "90s"
     deploy: {replicas: 1}
     stop_grace_period: 120s

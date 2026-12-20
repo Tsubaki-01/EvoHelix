@@ -18,12 +18,13 @@ var defaultVolatileFields = []string{"nonce", "timestamp", "trace_id", "request_
 
 // ToolPolicy defines how the replay proxy normalizes, matches, and safeguards a tool.
 type ToolPolicy struct {
-	Name            string    `json:"name"`
-	ReadOnly        bool      `json:"read_only"`
-	VolatileFields  []string  `json:"volatile_fields,omitempty"`
-	BusinessKeys    []string  `json:"business_keys,omitempty"`
-	L2MinSimilarity float64   `json:"l2_min_similarity,omitempty"`
-	SafeMock        *Response `json:"safe_mock,omitempty"`
+	OverlayNamespace string    `json:"overlay_namespace,omitempty"`
+	Name             string    `json:"name"`
+	ReadOnly         bool      `json:"read_only"`
+	VolatileFields   []string  `json:"volatile_fields,omitempty"`
+	BusinessKeys     []string  `json:"business_keys,omitempty"`
+	L2MinSimilarity  float64   `json:"l2_min_similarity,omitempty"`
+	SafeMock         *Response `json:"safe_mock,omitempty"`
 }
 
 func (p ToolPolicy) volatileSet() []string {

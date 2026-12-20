@@ -639,3 +639,12 @@ func TestSealedTelemetry(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestWorkspaceUnifiedDiff(t *testing.T) {
+	var a protocol.InvokeArtifacts
+	mergeWorkspace(&a, map[string]string{"main": "one\nold\nend\n", "gone": "bye\n"}, map[string]string{"main": "one\nnew\nend\n", "added": "hi\n"}, nil)
+	want := "--- /dev/null\n+++ b/added\n@@ -0,0 +1,1 @@\n+hi\n--- a/main\n+++ b/main\n@@ -2,1 +2,1 @@\n-old\n+new\n--- a/gone\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n"
+	if a.GitDiff != want {
+		t.Fatal(a.GitDiff)
+	}
+}

@@ -119,9 +119,10 @@ func run() error {
 	}
 
 	group, ctx := errgroup.WithContext(ctx)
-	var serveSessions func(context.Context) error
+	drainCtx, stopDrain := context.WithCancel(context.Background())
+	defer stopDrain()
 	if platform.EnvBool("SANDBOX_ENABLED", false) {
-		pool, err := sandbox.OpenFromEnv(ctx, reg)
+		pool, err := sandbox.OpenFromEnv(drainCtx, reg)
 		if err != nil {
 			return err
 		}
@@ -135,15 +136,15 @@ func run() error {
 		engine.StartSandboxSession = func(ctx context.Context, spec protocol.SandboxExecSpec) (eval.SandboxSession, error) {
 			return sessions.Start(ctx, spec)
 		}
-		serveSessions = func(sessionCtx context.Context) error {
-			return platform.ServeContext(sessionCtx, sessionAddr, sessions.Handler())
-		}
+		group.Go(func() error {
+			return platform.ServeContext(drainCtx, sessionAddr, sessions.Handler())
+		})
 	}
 
 	if addr := platform.Env("WORKER_METRICS_ADDR", ""); addr != "" {
 		mux := http.NewServeMux()
 		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-		group.Go(func() error { return platform.ServeContext(ctx, addr, mux) })
+		group.Go(func() error { return platform.ServeContext(drainCtx, addr, mux) })
 	}
 
 	worker := eval.Worker{
@@ -153,21 +154,15 @@ func run() error {
 		Slots:        slots,
 		Replies:      infBus.EvalReplies,
 	}
-	runWorkerWithSessions(group, ctx, worker.Run, serveSessions)
-	return group.Wait()
+	return runWorkerWithSessions(group, ctx, worker.Run, stopDrain)
 }
 
-func runWorkerWithSessions(group *errgroup.Group, ctx context.Context, run, serve func(context.Context) error) {
-	if serve == nil {
-		group.Go(func() error { return run(ctx) })
-		return
-	}
-	sessionCtx, stopSessions := context.WithCancel(context.Background())
-	group.Go(func() error { return serve(sessionCtx) })
+func runWorkerWithSessions(group *errgroup.Group, ctx context.Context, run func(context.Context) error, stopDrain context.CancelFunc) error {
 	group.Go(func() error {
-		defer stopSessions()
+		defer stopDrain()
 		return run(ctx)
 	})
+	return group.Wait()
 }
 
 func main() {

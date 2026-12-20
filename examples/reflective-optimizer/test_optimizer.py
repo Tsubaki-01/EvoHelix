@@ -5,18 +5,18 @@ import sys
 import unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
 from evohelix_sdk import EvoHelixOptimizerServer
-from .optimizer import optimize
+from . import optimizer
 
 
 class ExampleTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, OPTIMIZER_LLM_URL="", OPTIMIZER_WAIT_RELEASE="", OPTIMIZER_POLL_INTERVAL="0")
+        env = patch.dict(os.environ, OPTIMIZER_ASYNC="", OPTIMIZER_LLM_URL="", OPTIMIZER_WAIT_RELEASE="", OPTIMIZER_POLL_INTERVAL="0")
         env.start()
         self.addCleanup(env.stop)
         self.calls = []
@@ -48,7 +48,7 @@ class ExampleTests(unittest.TestCase):
         self.addCleanup(fake.server_close)
         self.addCleanup(fake.shutdown)
         self.url = "http://%s:%s" % fake.server_address
-        server = EvoHelixOptimizerServer(optimize, port=0).start_background()
+        server = EvoHelixOptimizerServer(optimizer.handle, port=0).start_background()
         self.addCleanup(server.close)
         self.endpoint = "http://%s:%s/v1/optimize" % server.server_address
 
@@ -101,6 +101,7 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(record, dict(experiment_id="exp-t", parent_version="p", config_version="p-t",
                                       dataset_version="d", job_id="b", metrics=want_metrics, status="recorded"))
         self.assertEqual(bodies["/releases"], dict(dataset_version="d", parent_version="p", config_version="p-t",
+                                                   baseline_job_id="a", candidate_job_id="b",
                                                    primary_metric="pass_rate", sealed_dataset_version="sealed"))
         self.calls.clear()
         self.replies["/v2/datasets/d/summary"]["uses_judge"] = False
@@ -130,19 +131,19 @@ class ExampleTests(unittest.TestCase):
 
     def test_reflect_and_wait(self):
         self.prepare_comparison()
-        os.environ.update(OPTIMIZER_LLM_URL=self.url + "/v1", OPTIMIZER_WAIT_RELEASE="true",
+        os.environ.update(OPTIMIZER_LLM_URL=self.url + "/v1", OPTIMIZER_WAIT_RELEASE="true", OPTIMIZER_WAIT_TERMINAL="yes",
                           OPTIMIZER_LLM_API_KEY="key", OPTIMIZER_LLM_MODEL="reflect")
         proposal = dict(system="new", hypothesis="h", mutation_summary="change")
         self.replies["/v1/chat/completions"] = {"choices": [{"message": {
             "content": "```json\n" + json.dumps(proposal) + "\n```"}}]}
         self.replies["/v2/jobs/a"] = iter([dict(status="RUNNING"), dict(status="COMPLETED")]).__next__
-        self.replies["/releases/r"] = {"status": "PROMOTED"}
+        self.replies["/releases/r"] = iter(dict(status=s) for s in ("READY_FOR_CANARY", "CANARY", "ACTIVE")).__next__
         self.replies["/v2/experiments/exp-t"] = {}
         criteria = {"visible_criteria": ["failed criterion"]}
         result = self.trigger(job_id="job", baseline_version="stable", cluster_summary=criteria)
         self.assertTrue(result["accepted"])
         self.assertEqual((result["release_id"], result["release_status"], result["candidate_version"],
-                          result["experiment_id"]), ("r", "PROMOTED", "p-t", "exp-t"))
+                          result["experiment_id"]), ("r", "ACTIVE", "p-t", "exp-t"))
         self.assertEqual(result["comparison"], self.replies["/v2/jobs/compare?a=a&b=b"])
         self.assertEqual([c[0] for c in self.calls].count("/v2/jobs/a"), 2)
         calls = {path: (body, headers) for path, body, headers in self.calls}
@@ -162,3 +163,18 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(calls["/v2/experiments"][0]["hypothesis"], "h")
         self.assertEqual(self.patch_path, "/v2/experiments/exp-t")
         self.assertEqual(self.calls[-1][1], dict(status="promoted", release_id="r"))
+
+    def test_async_server(self):
+        os.environ["OPTIMIZER_ASYNC"] = "true"
+        started, finish = Event(), Event()
+
+        def blocked(req, client):
+            started.set()
+            finish.wait(5)
+
+        with patch.object(optimizer, "optimize", blocked):
+            try:
+                self.assertEqual(self.trigger(), dict(accepted=True, run_id="t", message="queued"))
+                self.assertTrue(started.wait(1))
+            finally:
+                finish.set()

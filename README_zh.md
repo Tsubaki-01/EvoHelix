@@ -29,7 +29,7 @@
 flowchart LR
     Client["线上请求 (SSE / HTTP)"] --> GW["在线网关 Gateway (x2+)<br/>纯边缘代理 + X-Config-Ref<br/>Vyukov 无锁环 + 并发卸载 + WAL"]
     GW -->|"透传 + X-Config-*"| ExtAgent["外部 TargetAgent<br/>(TargetAgent SPI: /v1/invoke)"]
-    GW -->|非阻塞异步采集| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.events / llm.dlq")]
+    GW -->|非阻塞异步采集| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.* / llm.dlq")]
     GW -.->|"Watch + 6s 租约 + 快照"| Etcd[("etcd<br/>路由、ConfigEnvelope 与活跃网关")]
     GW -.->|1s 全量快路径上报| Rel["发布控制器 Release Controller<br/>五维 Pareto 与两阶段 L3 密封门禁"]
 

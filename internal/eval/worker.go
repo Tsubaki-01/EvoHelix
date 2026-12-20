@@ -137,20 +137,26 @@ func (w *Worker) Run(ctx context.Context) error {
 	}()
 
 	var pollers sync.WaitGroup
-	replyErr := make(chan error, 1)
 	pollers.Add(2)
 	go func() { defer pollers.Done(); w.claimLoop(intakeCtx) }()
-	go func() { defer pollers.Done(); replyErr <- w.Replies(intakeCtx, w.HandleReply) }()
+	go func() {
+		defer pollers.Done()
+		for intakeCtx.Err() == nil {
+			if err := w.Replies(intakeCtx, w.HandleReply); err != nil && intakeCtx.Err() == nil {
+				slog.Warn("worker.replies_error", "worker_id", w.ID, "error", err)
+				select {
+				case <-intakeCtx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			}
+		}
+	}()
 
-	var runErr error
 	select {
 	case <-ctx.Done():
 	case <-leaseDone:
 		stopWork()
-	case runErr = <-replyErr:
-		if runErr == nil {
-			runErr = errors.New("reply consumer stopped")
-		}
 	}
 
 	// Stop intake before draining active steps and releasing remaining leases.
@@ -178,5 +184,5 @@ func (w *Worker) Run(ctx context.Context) error {
 	if errors.Is(revokeErr, rpctypes.ErrLeaseNotFound) {
 		revokeErr = nil
 	}
-	return errors.Join(runErr, leaseErr, releaseErr, revokeErr)
+	return errors.Join(leaseErr, releaseErr, revokeErr)
 }

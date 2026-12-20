@@ -62,6 +62,7 @@ func queryPool(t *testing.T, handle func(string, testRow) string) *pgxpool.Pool 
 		conn.TypeMap().RegisterDefaultPgType(protocol.RouteConfig{}, "jsonb")
 		conn.TypeMap().RegisterDefaultPgType(Observation{}, "jsonb")
 		conn.TypeMap().RegisterDefaultPgType(Options{}, "jsonb")
+		conn.TypeMap().RegisterDefaultPgType(&protocol.EarlyAbortPolicy{}, "jsonb")
 		conn.TypeMap().RegisterDefaultPgType(protocol.GateResult{}, "jsonb")
 		conn.TypeMap().RegisterDefaultPgType(protocol.SealedGateResult{}, "jsonb")
 		return nil
@@ -169,7 +170,7 @@ func TestInvalidSealedDatasetID(t *testing.T) {
 	if w.Code != 400 || objects.key != "" {
 		t.Fatalf("status=%d key=%q", w.Code, objects.key)
 	}
-	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "../experiments/evil", "old", "new", "", Defaults()); err == nil || objects.reads != 0 {
+	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "../experiments/evil", "old", "new", "", "", "", Defaults()); err == nil || objects.reads != 0 {
 		t.Fatalf("invalid sealed dataset read: %d, %v", objects.reads, err)
 	}
 }
@@ -420,12 +421,12 @@ func TestCreateCrossModelRelease(t *testing.T) {
 	mux := http.NewServeMux()
 	ctrl.Handle(mux)
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest("POST", "/releases", strings.NewReader(`{"dataset_version":"visible","sealed_dataset_version":"holdout","parent_version":"old","config_version":"new","primary_metric":"cost_micros","options":{"trials_per_case":3}}`)))
+	mux.ServeHTTP(w, httptest.NewRequest("POST", "/releases", strings.NewReader(`{"dataset_version":"visible","sealed_dataset_version":"holdout","parent_version":"old","config_version":"new","primary_metric":"cost_micros","options":{"trials_per_case":3,"early_abort":{"min_completed":4}}}`)))
 	if w.Code != 200 || len(inserts) != 3 || objects.reads != 1 || len(configs.keys) != 2 || configs.keys[0] == configs.keys[1] {
 		t.Fatalf("create: %d %s, inserts=%v configs=%v", w.Code, w.Body, inserts, configs.keys)
 	}
 	for _, q := range inserts[:2] {
-		if !strings.Contains(q, "trials_per_case, is_sealed") || !strings.Contains(q, "'3' , 'f'") || !strings.Contains(q, "'visible'") {
+		if !strings.Contains(q, `"min_completed":4`) || !strings.Contains(q, "trials_per_case, is_sealed, early_abort") || !strings.Contains(q, "'3' , 'f'") || !strings.Contains(q, "'visible'") {
 			t.Errorf("visible job: %s", q)
 		}
 	}
@@ -439,11 +440,11 @@ func TestCreateCrossModelRelease(t *testing.T) {
 	}
 
 	objects.data = []byte(`{"cases":[]}`)
-	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "holdout", "old", "new", "", Defaults()); err == nil || len(inserts) != 3 {
+	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "holdout", "old", "new", "", "", "", Defaults()); err == nil || len(inserts) != 3 {
 		t.Fatal("invalid holdout created jobs")
 	}
 	objects.err = errors.New("MinIO offline")
-	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "holdout", "old", "new", "", Defaults()); !errors.Is(err, objects.err) || len(inserts) != 3 {
+	if _, err := ctrl.CreateWithSealed(context.Background(), "visible", "holdout", "old", "new", "", "", "", Defaults()); !errors.Is(err, objects.err) || len(inserts) != 3 {
 		t.Fatalf("read failure: %v", err)
 	}
 }
@@ -531,7 +532,7 @@ func TestCheckGates(t *testing.T) {
 						if !strings.Contains(q, "c.sealed_baseline_job_id") || !strings.Contains(q, "c.sealed_candidate_job_id") {
 							t.Errorf("wrong pair: %s", q)
 						}
-						row([]uint32{25, 25, 25, 25, 3802, 3802}, "release", "holdout", "sealed-base", "sealed-cand", `{"trials_per_case":2}`, `{"candidate":{"pass_rate":1}}`)
+						row([]uint32{25, 25, 25, 25, 3802, 3802, 25, 25}, "release", "holdout", "sealed-base", "sealed-cand", `{"trials_per_case":2}`, `{"candidate":{"pass_rate":1}}`, "pass_rate", "cand")
 					}
 					return "SELECT 1"
 				case strings.Contains(q, "FROM eval_results"):
@@ -539,7 +540,7 @@ func TestCheckGates(t *testing.T) {
 						return "SELECT 0"
 					}
 					id, prefix := "visible-id", ""
-					if tc.pending == "SEALED_GATE_PENDING" {
+					if strings.Contains(q, "sealed-") {
 						id, prefix = "private-id", "sealed-"
 					}
 					candidate := strings.Contains(q, "'"+prefix+"cand'")
@@ -787,5 +788,62 @@ func TestCalibrationModelsAndDefaultAlpha(t *testing.T) {
 	}
 	if ok, reason, err := c.checkJudgeCalibration(context.Background(), true, "fresh", []string{"m", "other"}); ok || reason != "uncalibrated_judge: model mismatch" || err != nil {
 		t.Fatal(reason, err)
+	}
+}
+
+func TestMetricsRouteCache(t *testing.T) {
+	c := Controller{RouteCache: new(atomic.Pointer[protocol.RouteConfig])}
+	mux := http.NewServeMux()
+	c.Handle(mux)
+	check := func(want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
+			t.Fatal(w.Body.String())
+		}
+	}
+	check(`evohelix_canary_ratio{release="",stable="stable",candidate=""} 0`)
+	c.RouteCache.Store(&protocol.RouteConfig{Release: "r", Stable: "a", Candidate: "b", Ratio: 25})
+	check(`evohelix_canary_ratio{release="r",stable="a",candidate="b"} 25`)
+}
+
+func TestReleaseReuse(t *testing.T) {
+	c := Controller{Etcd: &clientv3.Client{KV: &modelConfigs{}}, Datasets: visibleSummary{}}
+	var inserts int
+	c.DB = queryPool(t, func(q string, row testRow) string {
+		switch {
+		case strings.Contains(q, "FROM eval_jobs"):
+			for _, part := range []string{"NOT is_sealed", "'PENDING'", "'RUNNING'", "'COMPLETED'", "dataset_version", "trials_per_case", "'visible'", "config_version", "'old'", "'new'", "'base'"} {
+				if !strings.Contains(q, part) {
+					t.Errorf("missing %s in %s", part, q)
+				}
+			}
+			count := "2"
+			if strings.Contains(q, "'wrong'") {
+				count = "1"
+			}
+			row([]uint32{20}, count)
+			return "SELECT 1"
+		case strings.HasPrefix(q, "INSERT"):
+			inserts++
+			if !strings.Contains(q, "config_releases") || !strings.Contains(q, "'base'") || !strings.Contains(q, "'cand'") {
+				t.Error(q)
+			}
+			return "INSERT 0 1"
+		}
+		return strings.ToUpper(q)
+	})
+	mux := http.NewServeMux()
+	c.Handle(mux)
+	for id, want := range map[string]int{"": 400, "wrong": 400, "cand": 200} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/releases", strings.NewReader(`{"dataset_version":"visible","parent_version":"old","config_version":"new","baseline_job_id":"base","candidate_job_id":"`+id+`"}`)))
+		if w.Code != want {
+			t.Errorf("%s: %d %s", id, w.Code, w.Body)
+		}
+	}
+	if inserts != 1 {
+		t.Fatal(inserts)
 	}
 }

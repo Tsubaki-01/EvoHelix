@@ -193,18 +193,16 @@ func TestFencingMetrics(t *testing.T) {
 }
 
 func TestRecoveryReasonsPerTask(t *testing.T) {
-	statuses := []string{TaskWaitingLLM, TaskRunning}
+	var selects atomic.Int32
 	store := metricStore(t, func(query string, b *pgproto3.Backend) {
 		q := strings.ToUpper(strings.TrimSpace(query))
 		switch {
 		case strings.HasPrefix(q, "SELECT"):
-			if len(statuses) > 0 {
-				sendRow(b, []string{statuses[0], "job", "case", "stable", "worker", "1", "0", "2", "{}", "{}", "0", "full", "f", statuses[0]})
-				statuses = statuses[1:]
+			if selects.Add(1) == 1 {
+				sendRow(b, []string{TaskWaitingLLM, "job", "case", "stable", "worker", "1", "0", "2", "{}", "{}", "0", "full", "f", TaskWaitingLLM})
+				sendRowData(b, []string{TaskRunning, "job", "case", "stable", "worker", "1", "0", "2", "{}", "{}", "0", "full", "f", TaskRunning})
 			}
-			q = "SELECT 0"
-		case strings.Contains(q, "WAIT_DEADLINE > NOW()"):
-			q = "UPDATE 0"
+			q = "SELECT 2"
 		case strings.HasPrefix(q, "UPDATE"):
 			sendRow(b, []string{"30"})
 			q = "UPDATE 1"
@@ -219,7 +217,7 @@ func TestRecoveryReasonsPerTask(t *testing.T) {
 	if err := store.RecoverExpired(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if reasons[TaskWaitingLLM] != "model reply deadline exceeded" || reasons[TaskRunning] != "step lease expired" {
+	if selects.Load() != 1 || reasons[TaskWaitingLLM] != "model reply deadline exceeded" || reasons[TaskRunning] != "step lease expired" {
 		t.Fatal(reasons)
 	}
 }
@@ -227,32 +225,22 @@ func TestRecoveryReasonsPerTask(t *testing.T) {
 func TestLeaseReclaimMetrics(t *testing.T) {
 	for _, tc := range []struct {
 		reason, status, worker string
-		renew, commitError     bool
+		commitError            bool
 	}{
-		{"dead_worker", TaskRunning, "dead", false, false},
-		{"step_timeout", TaskRunning, "", false, false},
-		{"wait_timeout", TaskWaitingLLM, "", false, false},
-		{"", TaskWaitingLLM, "", true, false},
-		{"", TaskRunning, "", false, true},
+		{"dead_worker", TaskRunning, "dead", false},
+		{"step_timeout", TaskRunning, "", false},
+		{"wait_timeout", TaskWaitingLLM, "", false},
+		{"", TaskRunning, "", true},
 	} {
 		t.Run(tc.status+tc.reason, func(t *testing.T) {
-			selected := false
 			store := metricStore(t, func(query string, b *pgproto3.Backend) {
 				q := strings.ToUpper(strings.TrimSpace(query))
 				switch {
 				case strings.HasPrefix(q, "SELECT"):
-					if !selected {
-						selected = true
-						values := []string{"task", "job", "case", "stable", "worker", "1", "0", "0", "{}", "{}", "2", "full", "f", tc.status}
-						sendRow(b, values)
-					}
-					b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
+					sendRow(b, []string{"task", "job", "case", "stable", "worker", "1", "0", "0", "{}", "{}", "2", "full", "f", tc.status})
+					b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 				case strings.HasPrefix(q, "UPDATE"):
-					tag := "UPDATE 1"
-					if strings.Contains(q, "WAIT_DEADLINE > NOW()") && !tc.renew {
-						tag = "UPDATE 0"
-					}
-					b.Send(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
+					b.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 1")})
 				case q == "COMMIT" && tc.commitError:
 					b.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: "commit failed"})
 				default:
@@ -289,8 +277,7 @@ func TestLeaseReclaimMetrics(t *testing.T) {
 
 func sendRow(b *pgproto3.Backend, values []string) {
 	fields := make([]pgproto3.FieldDescription, len(values))
-	row := make([][]byte, len(values))
-	for i, v := range values {
+	for i := range values {
 		fields[i] = pgproto3.FieldDescription{Name: []byte("col"), DataTypeOID: 25, DataTypeSize: -1}
 		if len(values) == 1 || i >= 5 && i <= 7 || i == 10 {
 			fields[i].DataTypeOID = 20
@@ -301,9 +288,16 @@ func sendRow(b *pgproto3.Backend, values []string) {
 		if i == 8 || i == 9 {
 			fields[i].DataTypeOID = 3802
 		}
-		row[i] = []byte(v)
 	}
 	b.Send(&pgproto3.RowDescription{Fields: fields})
+	sendRowData(b, values)
+}
+
+func sendRowData(b *pgproto3.Backend, values []string) {
+	row := make([][]byte, len(values))
+	for i, v := range values {
+		row[i] = []byte(v)
+	}
 	b.Send(&pgproto3.DataRow{Values: row})
 }
 

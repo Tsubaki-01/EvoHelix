@@ -9,16 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"log/slog"
-	"math"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/bus"
 	"github.com/Tsubaki-01/EvoHelix/internal/model"
-	"github.com/Tsubaki-01/EvoHelix/internal/platform"
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -31,22 +28,12 @@ import (
 
 const (
 	onlineTopic         = "llm.req.online"
-	repliesTopic        = "llm.reply.events"
+	syncRepliesTopic    = "llm.reply.sync"
+	evalRepliesTopic    = "llm.reply.eval"
 	evalTopicPrefix     = "llm.req.eval."
 	DLQTopic            = "llm.dlq"
 	gatewayNotifyPrefix = "inference:notify:gw:"
 )
-
-func (b *Bus) replyPartition(replyTarget, key string) int32 {
-	if replyTarget != "" {
-		return hashPartition(key, b.syncReplyPartitions)
-	}
-	return b.syncReplyPartitions + hashPartition(key, b.evalReplyPartitions)
-}
-
-func hashPartition(key string, numPartitions int32) int32 {
-	return int32(crc32.ChecksumIEEE([]byte(key)) % uint32(numPartitions))
-}
 
 type recordWriter interface {
 	ProduceSync(context.Context, ...*kgo.Record) kgo.ProduceResults
@@ -55,8 +42,6 @@ type recordWriter interface {
 
 // Bus produces inference requests/replies over Kafka and wakes synchronous callers via Redis.
 type Bus struct {
-	syncReplyPartitions, evalReplyPartitions int32
-
 	brokers     []string
 	writer      recordWriter
 	cache       *redis.Client
@@ -75,29 +60,16 @@ type Bus struct {
 
 // Open constructs a Bus with explicit Kafka brokers, Redis client, and model registry.
 func Open(brokers []string, cache *redis.Client, models *model.Registry) (*Bus, error) {
-	syncN, err := platform.EnvInt("REPLY_SYNC_PARTITIONS", 2)
-	if err != nil || syncN <= 0 || syncN > math.MaxInt32 {
-		return nil, errors.New("REPLY_SYNC_PARTITIONS must be a positive int32")
-	}
-	evalN, err := platform.EnvInt("REPLY_EVAL_PARTITIONS", 2)
-	if err != nil || evalN <= 0 || evalN > math.MaxInt32-syncN {
-		return nil, errors.New("REPLY_EVAL_PARTITIONS must be positive and total reply partitions must fit int32")
-	}
-	writer, err := bus.Producer(brokers, kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	writer, err := bus.Producer(brokers)
 	if err != nil {
 		return nil, err
 	}
-	b := newBus(brokers, writer, cache, models)
-	b.syncReplyPartitions, b.evalReplyPartitions = int32(syncN), int32(evalN)
-	return b, nil
+	return newBus(brokers, writer, cache, models), nil
 }
 
 func newBus(brokers []string, writer recordWriter, cache *redis.Client, models *model.Registry) *Bus {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Bus{
-		syncReplyPartitions: 2,
-		evalReplyPartitions: 2,
-
 		muxCtx:    ctx,
 		stopMux:   cancel,
 		brokers:   append([]string(nil), brokers...),
@@ -193,8 +165,9 @@ func (b *Bus) produce(ctx context.Context, rec *kgo.Record) error {
 // PublishDLQ preserves the original bytes and confirms the write before the source can advance.
 func (b *Bus) PublishDLQ(ctx context.Context, group string, rec *kgo.Record, reason string) error {
 	err := b.produce(bus.Extract(ctx, rec), &kgo.Record{
-		Topic: DLQTopic, Partition: hashPartition(string(rec.Key), 4),
-		Key: rec.Key, Value: rec.Value,
+		Topic: DLQTopic,
+		Key:   rec.Key,
+		Value: rec.Value,
 		Headers: []kgo.RecordHeader{
 			{Key: "dlq_source_topic", Value: []byte(rec.Topic)},
 			{Key: "dlq_source_partition", Value: []byte(strconv.Itoa(int(rec.Partition)))},
@@ -211,26 +184,27 @@ func (b *Bus) PublishDLQ(ctx context.Context, group string, rec *kgo.Record, rea
 	return nil
 }
 
-func (b *Bus) send(ctx context.Context, topic, key string, part int32, value any) error {
+func (b *Bus) send(ctx context.Context, topic, key string, value any) error {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
 	return b.produce(ctx, &kgo.Record{
-		Topic:     topic,
-		Partition: part,
-		Key:       []byte(key),
-		Value:     payload,
+		Topic: topic,
+		Key:   []byte(key),
+		Value: payload,
 	})
 }
 
 func (b *Bus) respond(ctx context.Context, reply protocol.InferenceReply) error {
 	key := cmp.Or(reply.TaskID(), reply.RequestID)
+	topic := evalRepliesTopic
 	if reply.ReplyTarget != "" {
+		topic = syncRepliesTopic
 		key = cmp.Or(reply.SessionKey, key)
 	}
 	reply.Input = model.Request{}
-	return b.send(ctx, repliesTopic, key, b.replyPartition(reply.ReplyTarget, key), reply)
+	return b.send(ctx, topic, key, reply)
 }
 
 // PublishEval sends a single evaluation request to its model topic.
@@ -243,7 +217,7 @@ func (b *Bus) PublishEval(ctx context.Context, req protocol.InferenceRequest) er
 	if key == "" {
 		key = req.RequestID
 	}
-	return b.send(ctx, evalTopicPrefix+req.ModelID, key, hashPartition(key, 4), req)
+	return b.send(ctx, evalTopicPrefix+req.ModelID, key, req)
 }
 
 // SubmitSync publishes on the requested lane and waits for the cached reply.
@@ -294,7 +268,7 @@ func (b *Bus) SubmitSync(ctx context.Context, lane, sessionKey string, input mod
 	key := cmp.Or(sessionKey, req.RequestID)
 	pubCtx, span := otel.Tracer("inference-proxy").Start(ctx, "inference.sync_publish")
 	span.SetAttributes(attribute.String("request", req.RequestID), attribute.String("model", spec.ID), attribute.String("lane", lane))
-	err := b.send(pubCtx, topic, key, hashPartition(key, 4), req)
+	err := b.send(pubCtx, topic, key, req)
 	span.SetAttributes(attribute.Bool("confirmed", err == nil))
 	span.End()
 	if err != nil {
@@ -333,8 +307,8 @@ func (b *Bus) SubmitSync(ctx context.Context, lane, sessionKey string, input mod
 	}
 }
 
-func (b *Bus) consumeReplies(ctx context.Context, group string, wantSync bool, process func(context.Context, protocol.InferenceReply) error) error {
-	client, err := bus.Consumer(b.brokers, group, []string{repliesTopic})
+func (b *Bus) consumeReplies(ctx context.Context, group, topic string, process func(context.Context, protocol.InferenceReply) error) error {
+	client, err := bus.Consumer(b.brokers, group, []string{topic})
 	if err != nil {
 		return err
 	}
@@ -347,7 +321,7 @@ func (b *Bus) consumeReplies(ctx context.Context, group string, wantSync bool, p
 		}
 		records := fetches.Records()
 		if len(records) > 0 {
-			if err := b.consumeReplyBatch(ctx, group, wantSync, records, process, client.CommitRecords); err != nil {
+			if err := b.consumeReplyBatch(ctx, group, records, process, client.CommitRecords); err != nil {
 				return err
 			}
 		}
@@ -356,7 +330,7 @@ func (b *Bus) consumeReplies(ctx context.Context, group string, wantSync bool, p
 	return ctx.Err()
 }
 
-func (b *Bus) consumeReplyBatch(ctx context.Context, group string, wantSync bool, records []*kgo.Record,
+func (b *Bus) consumeReplyBatch(ctx context.Context, group string, records []*kgo.Record,
 	process func(context.Context, protocol.InferenceReply) error, commit func(context.Context, ...*kgo.Record) error) error {
 	for _, rec := range records {
 		var reply protocol.InferenceReply
@@ -364,9 +338,6 @@ func (b *Bus) consumeReplyBatch(ctx context.Context, group string, wantSync bool
 			if err := b.PublishDLQ(ctx, group, rec, err.Error()); err != nil {
 				return err
 			}
-			continue
-		}
-		if (reply.ReplyTarget != "") != wantSync {
 			continue
 		}
 		if err := process(bus.Extract(ctx, rec), reply); err != nil {
@@ -378,7 +349,7 @@ func (b *Bus) consumeReplyBatch(ctx context.Context, group string, wantSync bool
 
 // SyncReplies wakes HTTP waiters on both request lanes.
 func (b *Bus) SyncReplies(ctx context.Context) error {
-	return b.consumeReplies(ctx, "inference-sync-replies", true, b.cacheSyncReply)
+	return b.consumeReplies(ctx, "inference-sync-replies", syncRepliesTopic, b.cacheSyncReply)
 }
 
 func (b *Bus) cacheSyncReply(ctx context.Context, r protocol.InferenceReply) error {
@@ -399,5 +370,5 @@ func (b *Bus) cacheSyncReply(ctx context.Context, r protocol.InferenceReply) err
 
 // EvalReplies delivers evaluation replies to workers with manual commit after PG durability.
 func (b *Bus) EvalReplies(ctx context.Context, process func(context.Context, protocol.InferenceReply) error) error {
-	return b.consumeReplies(ctx, "eval-workers", false, process)
+	return b.consumeReplies(ctx, "eval-workers", evalRepliesTopic, process)
 }

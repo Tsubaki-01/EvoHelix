@@ -23,21 +23,22 @@ func (c Cohort) SemanticAvg() float64 { return rate(c.SemanticScoreSum, c.Semant
 
 type Observation struct{ Control, Candidate Cohort }
 type Options struct {
-	SignificanceAlpha      float64 `json:"significance_alpha,omitempty"`
-	MinStatCases           int     `json:"min_stat_cases,omitempty"`
-	LowPowerPolicy         string  `json:"low_power_policy,omitempty"`
-	NonInferiorityMargin   float64 `json:"non_inferiority_margin,omitempty"`
-	ObserveSeconds         int     `json:"observe_seconds"`
-	MinSamples             int     `json:"min_samples"`
-	ErrorTolerance         float64 `json:"error_tolerance"`
-	LatencyTolerance       float64 `json:"latency_tolerance"`
-	Consecutive            int     `json:"consecutive"`
-	ManualAt               int     `json:"manual_at"`
-	TrialsPerCase          int     `json:"trials_per_case,omitempty"`
-	MaxOverfitGap          float64 `json:"max_overfit_gap,omitempty"`
-	SemanticMinSamples     int     `json:"semantic_min_samples,omitempty"`
-	SemanticScoreTolerance float64 `json:"semantic_score_tolerance,omitempty"`
-	SemanticScoreFloor     float64 `json:"semantic_score_floor,omitempty"`
+	EarlyAbort             *protocol.EarlyAbortPolicy `json:"early_abort,omitempty"`
+	SignificanceAlpha      float64                    `json:"significance_alpha,omitempty"`
+	MinStatCases           int                        `json:"min_stat_cases,omitempty"`
+	LowPowerPolicy         string                     `json:"low_power_policy,omitempty"`
+	NonInferiorityMargin   float64                    `json:"non_inferiority_margin,omitempty"`
+	ObserveSeconds         int                        `json:"observe_seconds"`
+	MinSamples             int                        `json:"min_samples"`
+	ErrorTolerance         float64                    `json:"error_tolerance"`
+	LatencyTolerance       float64                    `json:"latency_tolerance"`
+	Consecutive            int                        `json:"consecutive"`
+	ManualAt               int                        `json:"manual_at"`
+	TrialsPerCase          int                        `json:"trials_per_case,omitempty"`
+	MaxOverfitGap          float64                    `json:"max_overfit_gap,omitempty"`
+	SemanticMinSamples     int                        `json:"semantic_min_samples,omitempty"`
+	SemanticScoreTolerance float64                    `json:"semantic_score_tolerance,omitempty"`
+	SemanticScoreFloor     float64                    `json:"semantic_score_floor,omitempty"`
 }
 
 func Defaults() Options {

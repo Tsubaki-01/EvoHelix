@@ -100,7 +100,7 @@ docker compose -p evohelix `
 
 - **Tasks stay in `PENDING`:** No healthy `worker` replicas are running (or KEDA `ScaledObject` cannot reach PostgreSQL/Kafka), or `scheduler` has not acquired etcd leader lock (`/evohelix/scheduler/leader`). Check `docker compose ps` / `kubectl -n evohelix get pods`.
 - **Tasks stuck in `WAITING_LLM` with `published = false`:** `scheduler` leader is unable to produce to Kafka (`llm.req.eval.<model>`) or the model ID is missing from `MODELS_CONFIG` / Kafka topic does not exist. Because `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`, custom model IDs require explicitly creating `llm.req.eval.<model>`.
-- **Tasks stuck in `WAITING_LLM` with `published = true`:** `model-consumer` is not consuming `llm.req.eval.<model>`, upstream LLM is timing out beyond `MODEL_STEP_TIMEOUT`, or `worker` is not consuming `llm.reply.events`. Check `kafka_consumergroup_lag` and `inference_inflight`.
+- **Tasks stuck in `WAITING_LLM` with `published = true`:** `model-consumer` is not consuming `llm.req.eval.<model>`, upstream LLM is timing out beyond `MODEL_STEP_TIMEOUT`, or `worker` is not consuming `llm.reply.eval`. Check `kafka_consumergroup_lag` and `inference_inflight`.
 - **`evohelix_scheduler_fencing_rejected_total` incrementing:** A slow/partitioned worker attempted to commit (`advance`, `renew`, `wait`, `finish`, `retry`) or a late reply attempted `resume` after the 30s PG lease or 6s etcd node lease was reclaimed. This proves the fencing token prevented data corruption (and `RunWithLease` cancels the stale `TargetAgent` HTTP request immediately); investigate worker GC pauses, slow agent turns, or network partitions.
 
 ---
@@ -119,7 +119,7 @@ inference_inflight
 
 - **Quota mismatch between `model-consumer` and upstream provider:** `RedisQuotaLimiter` uses `model.Spec.RPM` and `model.Spec.TPM` (configured via `MODELS_CONFIG` or `deploy/model-quotas.env`). Ensure configured limits do not exceed the actual upstream provider quota.
 - **Evaluation lane starved or slow:** Check `MODEL_TOTAL_SLOTS` vs `MODEL_ONLINE_MAX_SLOTS`. Ensure `MODEL_ONLINE_MAX_SLOTS < MODEL_TOTAL_SLOTS` so the `eval` lane keeps its reserved floor (default `10` slots out of `100`).
-- **`inference-proxy` (`POST /v1/chat/completions`) requests timing out or returning `429 budget_exceeded`:** For timeouts, verify `inference-proxy` (`:8089`) Redis Pub/Sub connectivity (`inference:notify:gw:<id>`), Kafka connectivity, and that consumer group `inference-sync-replies` is actively consuming `llm.reply.events` partitions `[0,1]`. For `429` (`code: "budget_exceeded"`), inspect accumulated execution cost via `GET /internal/executions/{id}/usage` and raise `X-EvoHelix-Max-Cost-Micros` / case `budget.max_cost_micros` if intentional.
+- **`inference-proxy` (`POST /v1/chat/completions`) requests timing out or returning `429 budget_exceeded`:** For timeouts, verify `inference-proxy` (`:8089`) Redis Pub/Sub connectivity (`inference:notify:gw:<id>`), Kafka connectivity, and that consumer group `inference-sync-replies` is actively consuming `llm.reply.sync`. For `429` (`code: "budget_exceeded"`), inspect accumulated execution cost via `GET /internal/executions/{id}/usage` and raise `X-EvoHelix-Max-Cost-Micros` / case `budget.max_cost_micros` if intentional.
 
 ---
 
@@ -127,7 +127,7 @@ inference_inflight
 
 Inspect the full release record (`GET /releases/{id}`):
 
-- **`status = "GATE_PENDING"` or `"SEALED_GATE_PENDING"`:** Wait for the active baseline and candidate evaluation jobs to reach `COMPLETED`. When `sealed_dataset_version` is set, visible jobs run first (`GATE_PENDING`); only passing candidates advance to `SEALED_GATE_PENDING` (note that `GET /v2/jobs/{id}` intentionally returns `403 Forbidden` for sealed jobs). If `gate_result.reason` is populated, check for case execution errors, missing judge scores, or zero baseline denominators (`internal/release/gate.go`).
+- **`status = "GATE_PENDING"` or `"SEALED_GATE_PENDING"`:** Wait for the active baseline and candidate evaluation jobs to reach `COMPLETED`. When `sealed_dataset_version` is set, visible jobs run first (`GATE_PENDING`); only passing candidates advance to `SEALED_GATE_PENDING` (note that `GET /v2/jobs/{id}` intentionally returns `403 Forbidden` for sealed jobs). Candidate execution errors or invalid judge scores on completed jobs transition directly to `GATE_REJECTED`; if a release remains pending with `gate_result.reason` populated, check for missing result rows or zero baseline denominators (`internal/release/gate.go`).
 - **`status = "GATE_REJECTED"`, `"REJECTED_OVERFIT"`, or `"REJECTED_SAFETY"`:**
   - `GATE_REJECTED`: Inspect `gate_result.checks` across the 5-dimensional Pareto gate (`pass_rate`/`pass_pow_k`/`pass_at_k`, paired Win/Loss, `tool_error_rate`, `cost_micros` ROI / `avg_agent_tokens`, `p99_latency_ms`). Every guardrail must hold and the chosen `primary_metric` must strictly improve.
   - `REJECTED_OVERFIT`: The candidate generalized poorly onto L3 sealed holdout (`visible_pass_rate - sealed_pass_rate > options.max_overfit_gap`, default `0.15`).

@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	maxStepRetries = 2 // 1 initial run + 2 retries = 3 executions per logical step.
+	recoverBatchLimit = 100
+	maxStepRetries    = 2 // 1 initial run + 2 retries = 3 executions per logical step.
 
 	taskColumns = `
 		t.task_id, t.job_id, t.case_id, j.config_version,
@@ -177,9 +178,9 @@ func (s Store) Wait(ctx context.Context, task Task, req protocol.InferenceReques
 		    wait_deadline   = $7,
 		    step_context_json = $8,
 		    published       = false,
-		    lease_expire_at = least(now() + make_interval(secs => $9), $7)
+		    lease_expire_at = $7
 		WHERE ` + ownerGuard
-	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, req.RequestID, req, req.Deadline, task.StateJSON, s.LeaseDuration().Seconds())
+	cmd, err := s.DB.Exec(ctx, query, task.ID, task.Attempt, task.Step, task.WorkerID, req.RequestID, req, req.Deadline, task.StateJSON)
 	if err == nil && cmd.RowsAffected() == 0 {
 		s.recordFencingRejected("wait")
 	}
@@ -354,69 +355,67 @@ func (s Store) Release(ctx context.Context, workerID string) error {
 	return err
 }
 
-// RecoverExpired extends valid WAITING_LLM leases and re-queues expired RUNNING/WAITING_LLM tasks.
+// RecoverExpired re-queues a batch of expired RUNNING/WAITING_LLM tasks.
 func (s Store) RecoverExpired(ctx context.Context) error {
 	return s.recover(ctx, "")
 }
 
-// RecoverDeadWorker immediately reclaims all RUNNING tasks held by a dead worker.
+// RecoverDeadWorker reclaims a batch of RUNNING tasks held by a dead worker.
 func (s Store) RecoverDeadWorker(ctx context.Context, workerID string) error {
 	return s.recover(ctx, workerID)
 }
 
 func (s Store) recover(ctx context.Context, deadWorker string) error {
 	condition := `t.status IN ('RUNNING', 'WAITING_LLM') AND t.lease_expire_at <= now()`
-	reason := "step lease expired"
-	var args []any
+	reason, label := "step lease expired", "step_timeout"
+	args := []any{recoverBatchLimit}
 	if deadWorker != "" {
-		condition = `t.status = 'RUNNING' AND t.worker_id = $1`
-		args = []any{deadWorker}
-		reason = "worker registration expired"
+		condition = `t.status = 'RUNNING' AND t.worker_id = $2`
+		args = append(args, deadWorker)
+		reason, label = "worker registration expired", "dead_worker"
 	}
 
-	for {
-		var reclaimed string
-		stepErr := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-			row := tx.QueryRow(ctx, `
-				SELECT `+taskColumns+`, t.status`+taskFrom+`
-				WHERE `+condition+`
-				LIMIT 1
-				FOR UPDATE OF t SKIP LOCKED`, args...)
+	var statuses []string
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+taskColumns+`, t.status`+taskFrom+`
+			WHERE `+condition+`
+			LIMIT $1 FOR UPDATE OF t SKIP LOCKED`, args...)
+		if err != nil {
+			return err
+		}
+		tasks, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Task, error) {
 			var task Task
 			var status string
-			if err := scanTaskRow(row, &task, &status); err != nil {
-				return err
-			}
+			err := scanTaskRow(row, &task, &status)
+			statuses = append(statuses, status)
+			return task, err
+		})
+		if err != nil {
+			return err
+		}
+		for i, task := range tasks {
 			taskReason := reason
-			if status == TaskWaitingLLM {
-				cmd, err := tx.Exec(ctx, `
-					UPDATE eval_tasks
-					SET lease_expire_at = least(now() + make_interval(secs => $2), wait_deadline)
-					WHERE task_id = $1 AND wait_deadline > now()`, task.ID, s.LeaseDuration().Seconds())
-				if err != nil {
-					return err
-				}
-				if cmd.RowsAffected() == 1 {
-					return nil
-				}
+			if statuses[i] == TaskWaitingLLM {
 				taskReason = "model reply deadline exceeded"
 			}
-			reclaimed = "step_timeout"
-			if deadWorker != "" {
-				reclaimed = "dead_worker"
-			} else if status == TaskWaitingLLM {
-				reclaimed = "wait_timeout"
+			if err := s.retryLocked(ctx, tx, task, taskReason); err != nil {
+				return err
 			}
-			return s.retryLocked(ctx, tx, task, taskReason)
-		})
-		if errors.Is(stepErr, pgx.ErrNoRows) {
-			return nil
 		}
-		if stepErr != nil {
-			return fmt.Errorf("recover tasks (%s): %w", deadWorker, stepErr)
-		}
-		if s.Metrics != nil && reclaimed != "" {
-			s.Metrics.leaseReclaimed.WithLabelValues(reclaimed).Inc()
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("recover tasks (%s): %w", deadWorker, err)
+	}
+	if s.Metrics != nil {
+		for _, status := range statuses {
+			taskLabel := label
+			if status == TaskWaitingLLM {
+				taskLabel = "wait_timeout"
+			}
+			s.Metrics.leaseReclaimed.WithLabelValues(taskLabel).Inc()
 		}
 	}
+	return nil
 }

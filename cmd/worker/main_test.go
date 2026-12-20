@@ -37,7 +37,19 @@ func TestSessionServerDuringDrain(t *testing.T) {
 	defer cancel()
 	group, ctx := errgroup.WithContext(ctx)
 	ready := make(chan string)
-	runWorkerWithSessions(group, ctx, func(ctx context.Context) error {
+	sessionCtx, stopDrain := context.WithCancel(context.Background())
+	group.Go(func() error {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if sessionCtx.Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}))
+		defer server.Close()
+		ready <- server.URL
+		<-sessionCtx.Done()
+		return nil
+	})
+	if err := runWorkerWithSessions(group, ctx, func(ctx context.Context) error {
 		url := <-ready
 		cancel()
 		<-ctx.Done()
@@ -50,18 +62,7 @@ func TestSessionServerDuringDrain(t *testing.T) {
 			t.Errorf("session status %d", resp.StatusCode)
 		}
 		return nil
-	}, func(sessionCtx context.Context) error {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if sessionCtx.Err() != nil {
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}
-		}))
-		defer server.Close()
-		ready <- server.URL
-		<-sessionCtx.Done()
-		return nil
-	})
-	if err := group.Wait(); err != nil {
+	}, stopDrain); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -69,11 +70,12 @@ func TestSessionServerDuringDrain(t *testing.T) {
 func TestSessionListenFailureStopsWorker(t *testing.T) {
 	group, ctx := errgroup.WithContext(context.Background())
 	bindErr := errors.New("listen failed")
-	runWorkerWithSessions(group, ctx, func(ctx context.Context) error {
+	_, stopDrain := context.WithCancel(context.Background())
+	group.Go(func() error { return bindErr })
+	if err := runWorkerWithSessions(group, ctx, func(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
-	}, func(context.Context) error { return bindErr })
-	if err := group.Wait(); err != bindErr {
+	}, stopDrain); err != bindErr {
 		t.Fatal(err)
 	}
 }

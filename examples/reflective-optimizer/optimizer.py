@@ -2,6 +2,7 @@
 
 import json
 import os
+import threading
 from urllib.request import Request, urlopen
 
 from evohelix_sdk import EvoHelixOptimizerServer, PlatformClient
@@ -134,6 +135,8 @@ def optimize(req: dict, client: PlatformClient) -> dict:
         "parent_version": baseline,
         "config_version": candidate,
         "primary_metric": "pass_rate",
+        "baseline_job_id": jobs["baseline_job_id"],
+        "candidate_job_id": jobs["candidate_job_id"],
     }
     if req.get("sealed_dataset_ref"):
         release["sealed_dataset_version"] = req["sealed_dataset_ref"]
@@ -141,10 +144,12 @@ def optimize(req: dict, client: PlatformClient) -> dict:
     release_id = submitted["release_id"]
     result.update(release_id=release_id, message=f"Submitted release {release_id}, Pareto entries: {len(frontier)}")
     if os.getenv("OPTIMIZER_WAIT_RELEASE", "").lower() in ("1", "true", "yes"):
-        settled = client.wait_release(release_id, **polling)
+        terminal = os.getenv("OPTIMIZER_WAIT_TERMINAL", "").lower() in ("1", "true", "yes")
+        settled = client.wait_release(release_id, terminal=terminal, **polling)
         result["release_status"] = settled["status"]
         mapped = {
-            "PROMOTED": "promoted",
+            "ACTIVE": "promoted",
+            "SUPERSEDED": "rejected_gate",
             "REJECTED_OVERFIT": "rejected_overfit",
             "REJECTED_SAFETY": "rejected_safety",
             "GATE_REJECTED": "rejected_gate",
@@ -155,7 +160,14 @@ def optimize(req: dict, client: PlatformClient) -> dict:
     return result
 
 
+def handle(req, client):
+    if os.getenv("OPTIMIZER_ASYNC", "").lower() in ("1", "true", "yes"):
+        threading.Thread(target=optimize, args=(req, client)).start()
+        return dict(accepted=True, run_id=req["trigger_id"], message="queued")
+    return optimize(req, client)
+
+
 if __name__ == "__main__":
     EvoHelixOptimizerServer(
-        optimize, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8091"))
+        handle, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8091"))
     ).serve()

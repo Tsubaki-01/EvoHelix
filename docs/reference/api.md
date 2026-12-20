@@ -98,7 +98,7 @@ Exposes Prometheus metrics for gateway traffic, Go runtime/GC stats (`runtime/me
 
 ## 1.5 Inference Proxy (`cmd/inference-proxy` — `:8089`)
 
-Standalone OpenAI-compatible metering proxy submitting synchronous inference over Kafka (`Bus.SubmitSync`, replies routed to `llm.reply.events` sync partitions `[0, REPLY_SYNC_PARTITIONS)`—default `[0, 1]`—via `inference-sync-replies`).
+Standalone OpenAI-compatible metering proxy submitting synchronous inference over Kafka (`Bus.SubmitSync`, replies routed to `llm.reply.sync` via `inference-sync-replies`).
 
 ### `POST /v1/chat/completions`
 
@@ -307,6 +307,7 @@ Creates a paired cross-model-capable release with optional two-stage L3 sealed g
 ```
 
 - `primary_metric`: One of `pass_rate` (default), `pass_pow_k`, `pass_at_k`, `tool_error_rate`, `avg_agent_tokens`, `cost_micros`, `p99_latency_ms`.
+- `baseline_job_id` / `candidate_job_id` *(optional pair)*: Reuse an existing non-sealed visible A/B job pair matching `(dataset_version, parent_version, config_version, trials_per_case)` instead of running duplicate visible jobs; `options.early_abort` optionally propagates Funnel early-abort thresholds onto newly created gate jobs.
 - **Statistical Gating:** `GateResult.significance` is always computed (`exact_mcnemar` for single-trial `pass_rate`, deterministic paired sign-flip permutation p-values + 2,000-resample `paired_cluster_bootstrap` confidence intervals at `alpha/2`..`1-alpha/2` for multi-trial and continuous metrics, and `ratio_bound` fallback for `p99_latency_ms` below `100` cases). `significance_alpha` defaults to `0.05` on `POST /releases` (set explicitly to `0` to disable statistical enforcement), with `low_power_policy` controlling `"fallback_deterministic"` (default, falling back smoothly when `cases < 20` or discordant pairs lack power) vs. `"reject"`. When `REQUIRE_JUDGE_CALIBRATION=true` and `summary.uses_judge` is true, uncalibrated, model-mismatched (`report.judge_model` vs. `summary.judge_models`), failed, or expired `judge_version` reports are rejected fail-fast (`400`) on creation and (`GATE_REJECTED`, `uncalibrated_judge`) at both visible and sealed gate evaluation.
 - **Two-Stage Gate Flow:** `GATE_PENDING` (visible jobs) → if failed, immediate `GATE_REJECTED` / `REJECTED_SAFETY` (zero sealed jobs created); if passed and `sealed_dataset_version` is set, expands `is_sealed=true` jobs (`SEALED_GATE_PENDING`) → `READY_FOR_CANARY` / `REJECTED_OVERFIT` / `REJECTED_SAFETY` / `GATE_REJECTED` (returning aggregate `generalization_gap_ci_low`/`generalization_gap_ci_high` and `sealed_significance` with zero case IDs).
 - **Response (`200 OK`):** `{"release_id": "<uuid>"}`.

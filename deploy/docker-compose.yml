@@ -80,8 +80,6 @@ services:
     volumes: ["./config:/etc/evohelix:ro"]
     environment:
       MODELS_CONFIG_FILE: ${MODELS_CONFIG_FILE:-/etc/evohelix/models.local.json}
-      REPLY_SYNC_PARTITIONS: ${REPLY_SYNC_PARTITIONS:-2}
-      REPLY_EVAL_PARTITIONS: ${REPLY_EVAL_PARTITIONS:-2}
     image: *kafka-image
     depends_on:
       kafka: {condition: service_healthy}
@@ -102,7 +100,8 @@ services:
         for id in $$ids; do
           create_topic "llm.req.eval.$$id" 4
         done
-        create_topic llm.reply.events "$$((REPLY_SYNC_PARTITIONS + REPLY_EVAL_PARTITIONS))"
+        create_topic llm.reply.sync 2
+        create_topic llm.reply.eval 2
 
   redis:
     image: redis:7.4-alpine

@@ -164,35 +164,3 @@ func TestUpstreamBackoff(t *testing.T) {
 		t.Fatal("retry limit exceeded")
 	}
 }
-
-func TestReplyPartitions(t *testing.T) {
-	for _, tc := range []struct {
-		syncCount, evalCount string
-		syncN, evalN         int32
-	}{{"", "", 2, 2}, {"3", "5", 3, 5}} {
-		t.Setenv("REPLY_SYNC_PARTITIONS", tc.syncCount)
-		t.Setenv("REPLY_EVAL_PARTITIONS", tc.evalCount)
-		b, err := Open([]string{"localhost:9092"}, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(b.Close)
-		for _, key := range []string{"a", "b", "c", "d"} {
-			if b.replyPartition("gw", key) != hashPartition(key, tc.syncN) || b.replyPartition("", key) != tc.syncN+hashPartition(key, tc.evalN) {
-				t.Fatal(tc, key)
-			}
-		}
-	}
-}
-
-func TestInvalidReplyPartitions(t *testing.T) {
-	for _, name := range []string{"REPLY_SYNC_PARTITIONS", "REPLY_EVAL_PARTITIONS"} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(name, "0")
-			if b, err := Open([]string{"localhost:9092"}, nil, nil); err == nil {
-				b.Close()
-				t.Fatal("accepted zero partitions")
-			}
-		})
-	}
-}

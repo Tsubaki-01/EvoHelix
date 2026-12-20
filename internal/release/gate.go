@@ -3,6 +3,7 @@
 package release
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,6 +16,16 @@ const DefaultMetric = "pass_rate"
 var gateMetrics = []string{"pass_rate", "pass_pow_k", "pass_at_k", "tool_error_rate", "avg_agent_tokens", "cost_micros", "p99_latency_ms"}
 
 func validMetric(metric string) bool { return slices.Contains(gateMetrics, metric) }
+
+func secondaryMetrics(primary string, checks map[string]bool) []string {
+	var secondary []string
+	for _, m := range gateMetrics {
+		if _, ok := checks[m]; ok && m != primary {
+			secondary = append(secondary, m)
+		}
+	}
+	return secondary
+}
 
 func gateTotals(stats protocol.RunStats) protocol.GateTotals {
 	return protocol.GateTotals{
@@ -32,9 +43,6 @@ func evidenceReason(err error, rows []protocol.EvalResult, expectedIDs []string,
 	}
 	seen := make(map[string]bool, len(rows))
 	for _, r := range rows {
-		if r.ExecutionError != "" {
-			return "execution error: " + err.Error()
-		}
 		if seen[r.CaseID] {
 			return "duplicate case " + r.CaseID
 		}
@@ -67,12 +75,18 @@ func EvaluateGateWithOptions(primary string, baseline, candidate []protocol.Eval
 	res := protocol.GateResult{Status: "GATE_PENDING", Checks: make(map[string]bool)}
 	base, err := protocol.SummarizeResults(baseline, expectedIDs, trialsPerCase)
 	if err != nil {
+		if errors.Is(err, protocol.ErrExecutionFailed) {
+			res.Status = "GATE_REJECTED"
+		}
 		res.Reason = evidenceReason(err, baseline, expectedIDs, trialsPerCase)
 		return res
 	}
 	res.Baseline = gateTotals(base)
 	cand, err := protocol.SummarizeResults(candidate, expectedIDs, trialsPerCase)
 	if err != nil {
+		if errors.Is(err, protocol.ErrExecutionFailed) {
+			res.Status = "GATE_REJECTED"
+		}
 		res.Reason = evidenceReason(err, candidate, expectedIDs, trialsPerCase)
 		return res
 	}
@@ -118,7 +132,7 @@ func EvaluateGateWithOptions(primary string, baseline, candidate []protocol.Eval
 	if trialsPerCase > 1 || primary == "pass_at_k" {
 		res.Checks["pass_at_k"] = cand.PassAtK > base.PassAtK || (primary != "pass_at_k" && cand.PassAtK == base.PassAtK)
 	}
-	res.Checks["p99_latency_ms"] = cand.P99 < base.P99 || (primary != "p99_latency_ms" && cand.P99 == base.P99)
+	res.Checks["p99_latency_ms"] = cand.P99 < base.P99 || (primary != "p99_latency_ms" && float64(cand.P99) <= float64(base.P99)*(1+opts.LatencyTolerance))
 	switch {
 	case primary == "cost_micros":
 		res.Checks["cost_micros"] = cand.CostMicros < base.CostMicros
@@ -133,13 +147,7 @@ func EvaluateGateWithOptions(primary string, baseline, candidate []protocol.Eval
 		res.Checks["avg_agent_tokens"] = 10*cand.Tokens < 11*base.Tokens
 	}
 
-	var secondary []string
-	for _, metric := range gateMetrics {
-		if _, checked := res.Checks[metric]; checked && metric != primary {
-			secondary = append(secondary, metric)
-		}
-	}
-	res.Significance = paired.Significance(primary, secondary...)
+	res.Significance = paired.Significance(primary, secondaryMetrics(primary, res.Checks)...)
 	if opts.SignificanceAlpha > 0 {
 		s := res.Significance
 		switch {
@@ -170,10 +178,10 @@ func EvaluateGateWithOptions(primary string, baseline, candidate []protocol.Eval
 }
 
 func EvaluateSealedGate(visibleGate protocol.GateResult, baseSealed, candSealed []protocol.EvalResult, expectedSealedIDs []string, trialsPerCase int, maxOverfitGap float64) protocol.SealedGateResult {
-	return EvaluateSealedGateWithOptions(visibleGate, baseSealed, candSealed, expectedSealedIDs, Options{TrialsPerCase: trialsPerCase, MaxOverfitGap: maxOverfitGap})
+	return EvaluateSealedGateWithOptions(DefaultMetric, visibleGate, nil, baseSealed, candSealed, expectedSealedIDs, Options{TrialsPerCase: trialsPerCase, MaxOverfitGap: maxOverfitGap})
 }
 
-func EvaluateSealedGateWithOptions(visibleGate protocol.GateResult, baseSealed, candSealed []protocol.EvalResult, expectedSealedIDs []string, opts Options) protocol.SealedGateResult {
+func EvaluateSealedGateWithOptions(primary string, visibleGate protocol.GateResult, candVisible, baseSealed, candSealed []protocol.EvalResult, expectedSealedIDs []string, opts Options) protocol.SealedGateResult {
 	opts = opts.withDefaults()
 	res := protocol.SealedGateResult{VisiblePassRate: visibleGate.Candidate.PassRate}
 	base, err := protocol.SummarizeResults(baseSealed, expectedSealedIDs, opts.TrialsPerCase)
@@ -186,7 +194,9 @@ func EvaluateSealedGateWithOptions(visibleGate protocol.GateResult, baseSealed, 
 		// Only count diagnostics are free of case IDs and raw execution errors.
 		res.Reason = "sealed evaluation evidence incomplete or invalid"
 		var mismatch *protocol.ResultCountMismatch
-		if errors.As(err, &mismatch) {
+		if errors.Is(err, protocol.ErrExecutionFailed) {
+			res.Status, res.Reason = "GATE_REJECTED", "sealed evaluation execution failed"
+		} else if errors.As(err, &mismatch) {
 			res.Reason = err.Error()
 		}
 		return res
@@ -195,27 +205,60 @@ func EvaluateSealedGateWithOptions(visibleGate protocol.GateResult, baseSealed, 
 	res.SealedPassPowK = cand.PassPowK
 	res.CandidateSafetyVetos = cand.SafetyVetos
 	res.GeneralizationGap = res.VisiblePassRate - cand.PassRate
-	res.GeneralizationGapCILow, res.GeneralizationGapCIHigh = protocol.SealedGeneralizationCI(res.VisiblePassRate, candSealed, expectedSealedIDs, opts.TrialsPerCase)
-	res.SealedSignificance = protocol.PairRuns(baseSealed, candSealed, expectedSealedIDs, opts.statConfig()).Significance(DefaultMetric)
+	visibleIDs := make([]string, len(candVisible))
+	for i, r := range candVisible {
+		visibleIDs[i] = r.CaseID
+	}
+	slices.Sort(visibleIDs)
+	res.GeneralizationGapCILow, res.GeneralizationGapCIHigh = protocol.SealedGeneralizationCI(res.VisiblePassRate, candVisible, slices.Compact(visibleIDs), candSealed, expectedSealedIDs, opts.TrialsPerCase, opts.SignificanceAlpha)
+	primary = cmp.Or(primary, DefaultMetric)
+	checks := map[string]bool{
+		"pass_rate":      cand.PassedTrials >= base.PassedTrials,
+		"p99_latency_ms": float64(cand.P99) <= float64(base.P99)*(1+opts.LatencyTolerance),
+	}
+	if opts.TrialsPerCase > 1 || primary == "pass_pow_k" {
+		checks["pass_pow_k"] = cand.PassPowK >= base.PassPowK
+	}
+	if base.CostMicros > 0 {
+		checks["cost_micros"] = 10*cand.CostMicros < 11*base.CostMicros
+	}
+	sig := protocol.PairRuns(baseSealed, candSealed, expectedSealedIDs, opts.statConfig()).Significance(primary, secondaryMetrics(primary, checks)...)
+	res.SealedSignificance = sig
+	if _, ok := checks[primary]; !ok {
+		checks[primary] = sig.Gain >= 0
+	}
+	lowPower := sig.LowPower || len(expectedSealedIDs) < opts.MinStatCases
 	gap := res.GeneralizationGap
-	regressed := cand.PassedTrials < base.PassedTrials
-	lowPower := len(expectedSealedIDs) < opts.MinStatCases
 	if opts.SignificanceAlpha > 0 && !lowPower {
 		gap = res.GeneralizationGapCILow
-		regressed = res.SealedSignificance.CILow < -opts.NonInferiorityMargin
+		margin := opts.NonInferiorityMargin
+		switch primary {
+		case "cost_micros", "avg_agent_tokens":
+			margin = .10
+		case "p99_latency_ms":
+			margin = opts.LatencyTolerance
+		}
+		checks[primary] = sig.CILow >= -margin
+		for m, c := range sig.SecondaryChecks {
+			checks[m] = c.Passed
+		}
 	}
 	switch {
 	case cand.SafetyVetos > 0:
 		res.Status, res.Reason = "REJECTED_SAFETY", "sealed safety veto triggered"
-	case opts.SignificanceAlpha > 0 && lowPower && opts.LowPowerPolicy == "reject":
-		res.Status, res.Reason = "GATE_REJECTED", "sealed evaluation insufficient statistical power"
 	case gap > opts.MaxOverfitGap:
 		res.Status = "REJECTED_OVERFIT"
 		res.Reason = fmt.Sprintf("generalization gap %.3f exceeds limit %.3f", gap, opts.MaxOverfitGap)
-	case regressed:
-		res.Status, res.Reason = "GATE_REJECTED", "sealed pass_rate regressed below baseline"
+	case opts.SignificanceAlpha > 0 && lowPower && opts.LowPowerPolicy == "reject":
+		res.Status, res.Reason = "GATE_REJECTED", "sealed evaluation insufficient statistical power"
 	default:
 		res.Status = "READY_FOR_CANARY"
+		for _, m := range gateMetrics {
+			if passed, ok := checks[m]; ok && !passed {
+				res.Status, res.Reason = "GATE_REJECTED", m+" regressed on sealed dataset"
+				break
+			}
+		}
 	}
 	return res
 }

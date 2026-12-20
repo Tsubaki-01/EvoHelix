@@ -182,41 +182,40 @@ func onlineCall(ctx context.Context, b *Bus, id string, results chan<- error) {
 
 func TestReplyRouting(t *testing.T) {
 	ctx := context.Background()
-	var records []*kgo.Record
+	records := map[string][]*kgo.Record{}
 	b := testBus(t, nil, func(rec *kgo.Record) error {
-		records = append(records, rec)
+		records[rec.Topic] = append(records[rec.Topic], rec)
 		return nil
 	})
 	for _, tc := range []struct {
-		id, lane, target, session, task, key string
-		offset                               int32
+		id, lane, target, session, task, key, topic string
 	}{
-		{"sync-eval", "eval", "proxy", "session", "task", "session", 0},
-		{"sync-online", "online", "proxy", "", "task", "task", 0},
-		{"sync-no-key", "eval", "proxy", "", "", "sync-no-key", 0},
-		{"async-eval", "eval", "", "session", "task", "task", 2},
-		{"async-no-key", "eval", "", "session", "", "async-no-key", 2},
+		{"sync-eval", "eval", "proxy", "session", "task", "session", syncRepliesTopic},
+		{"sync-online", "online", "proxy", "", "task", "task", syncRepliesTopic},
+		{"sync-no-key", "eval", "proxy", "", "", "sync-no-key", syncRepliesTopic},
+		{"async-eval", "eval", "", "session", "task", "task", evalRepliesTopic},
+		{"async-no-key", "eval", "", "session", "", "async-no-key", evalRepliesTopic},
 	} {
 		req := protocol.InferenceRequest{RequestID: tc.id, Lane: tc.lane, ReplyTarget: tc.target, SessionKey: tc.session}
 		req.SetTaskMeta(tc.task, 1, 0, "test")
 		if err := b.respond(ctx, protocol.InferenceReply{InferenceRequest: req}); err != nil {
 			t.Fatal(err)
 		}
-		rec := records[len(records)-1]
-		if rec.Topic != repliesTopic || string(rec.Key) != tc.key || rec.Partition != tc.offset+hashPartition(tc.key, 2) {
-			t.Errorf("%s: topic=%s key=%s partition=%d", tc.id, rec.Topic, rec.Key, rec.Partition)
+		batch := records[tc.topic]
+		if len(batch) == 0 || string(batch[len(batch)-1].Key) != tc.key {
+			t.Fatalf("%s: expected %s key %s, got %v", tc.id, tc.topic, tc.key, records)
 		}
 	}
 	for _, tc := range []struct {
 		group string
-		sync  bool
+		topic string
 		want  string
 	}{
-		{"inference-sync-replies", true, "sync-eval,sync-online,sync-no-key"},
-		{"eval-workers", false, "async-eval,async-no-key"},
+		{"inference-sync-replies", syncRepliesTopic, "sync-eval,sync-online,sync-no-key"},
+		{"eval-workers", evalRepliesTopic, "async-eval,async-no-key"},
 	} {
 		var ids []string
-		err := b.consumeReplyBatch(ctx, tc.group, tc.sync, records, func(_ context.Context, r protocol.InferenceReply) error {
+		err := b.consumeReplyBatch(ctx, tc.group, records[tc.topic], func(_ context.Context, r protocol.InferenceReply) error {
 			ids = append(ids, r.RequestID)
 			return nil
 		}, func(context.Context, ...*kgo.Record) error { return nil })
@@ -251,11 +250,8 @@ func TestSubmitSyncToolCalls(t *testing.T) {
 			_, cache := newMuxRedis(t)
 			var b *Bus
 			b = testBus(t, cache, func(rec *kgo.Record) error {
-				if rec.Topic == repliesTopic {
-					if rec.Partition < 0 || rec.Partition > 1 {
-						return fmt.Errorf("sync reply partition %d", rec.Partition)
-					}
-					return b.consumeReplyBatch(ctx, "inference-sync-replies", true, []*kgo.Record{rec}, b.cacheSyncReply,
+				if rec.Topic == syncRepliesTopic {
+					return b.consumeReplyBatch(ctx, "inference-sync-replies", []*kgo.Record{rec}, b.cacheSyncReply,
 						func(context.Context, ...*kgo.Record) error { return nil })
 				}
 				var req protocol.InferenceRequest
@@ -266,7 +262,7 @@ func TestSubmitSyncToolCalls(t *testing.T) {
 				if key == "" {
 					key = req.RequestID
 				}
-				if rec.Topic != tc.topic || string(rec.Key) != key || rec.Partition != hashPartition(key, 4) ||
+				if rec.Topic != tc.topic || string(rec.Key) != key ||
 					req.Lane != tc.lane || req.ReplyTarget != b.gatewayID || req.Provider != "test" || req.SessionKey != tc.session {
 					return fmt.Errorf("wrong routing: %s/%d %s %+v", rec.Topic, rec.Partition, rec.Key, req)
 				}

@@ -23,7 +23,7 @@ data:
   PROMETHEUS_URL: http://prometheus:9090
   REPLAY_PROXY_URL: http://replay-proxy.evohelix.svc.cluster.local:8084
   SANDBOX_ENABLED: "1"
-  SANDBOX_CAPACITY: "4"
+  SANDBOX_CAPACITY: "8"
   SANDBOX_IMAGE: evohelix/sandbox:local
   WORKER_SLOTS: "4"
 ---

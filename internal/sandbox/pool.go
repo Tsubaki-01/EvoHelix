@@ -38,6 +38,7 @@ const (
 	leaseTaskKey   = "evohelix.io/task"
 	leaseUntilKey  = "evohelix.io/lease-until"
 
+	stuckPodTimeout          = 2 * time.Minute
 	defaultMaxTimeoutSeconds = 600
 )
 
@@ -327,12 +328,19 @@ func (p *Pool) Reconcile(ctx context.Context) error {
 			deleting++
 			slog.Info("sandbox.lease_expired", "pod_uid", pod.UID, "task_id", pod.Annotations[leaseTaskKey])
 		default:
-			idle[pod.Labels[profileLabel]]++
 			if isPodReady(pod) {
 				ready++
+			} else if !pod.CreationTimestamp.IsZero() && now.Sub(pod.CreationTimestamp.Time) > stuckPodTimeout {
+				if err := p.deletePod(ctx, pod); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				deleting++
+				continue
 			} else {
 				starting++
 			}
+			idle[pod.Labels[profileLabel]]++
 		}
 	}
 

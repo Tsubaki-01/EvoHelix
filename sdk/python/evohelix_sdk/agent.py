@@ -133,9 +133,12 @@ class ExecutionContext:
                    endpoints=dict(llm_base_url=llm_base_url, tool_proxy_url=tool_proxy_url))
         return cls(req, api_key=api_key or "evohelix")
 
-    def gateway_headers(self, *, error_type: str = "", error_tool: str = "") -> dict[str, str]:
+    def gateway_headers(self, *, error_type: str = "", error_tool: str = "",
+                        loop_detected: bool = False) -> dict[str, str]:
         client = self.tool_client
         headers = {"X-Tool-Calls": str(client.tool_calls), "X-Tool-Errors": str(client.tool_errors)}
+        if loop_detected:
+            headers["X-Loop-Detected"] = "true"
         if error_type:
             headers["X-Error-Type"] = error_type
         if error_tool:
@@ -218,7 +221,9 @@ class _Handler(BaseHTTPRequestHandler):
                                   ctx.gateway_headers(error_type="error"))
             status = result["status"]
             code = {"ok": 200, "budget_exceeded": 429, "timeout": 504}.get(status, 502)
-            return self.reply(code, result, ctx.gateway_headers(error_type="" if code == 200 else status))
+            headers = ctx.gateway_headers(error_type="" if code == 200 else status,
+                                          loop_detected=bool(result.get("loop_detected")))
+            return self.reply(code, result, headers)
         key = self.server.required
         if not isinstance(req, dict) or not isinstance(req.get(key), str) or not req[key].strip():
             return self.reply(400, {"error": "missing " + key})

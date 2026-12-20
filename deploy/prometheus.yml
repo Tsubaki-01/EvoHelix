@@ -23,6 +23,9 @@ scrape_configs:
   - job_name: kafka
     static_configs:
       - targets: ["kafka-exporter:9308"]
+  - job_name: worker
+    static_configs:
+      - targets: ["worker:8090"]
   - job_name: scheduler
     static_configs:
       - targets: ["scheduler:8081"]

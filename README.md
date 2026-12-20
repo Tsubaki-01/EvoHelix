@@ -29,7 +29,7 @@
 flowchart LR
     Client["Online Clients (SSE / HTTP)"] --> GW["Gateway (x2+)<br/>Pure Edge Proxy + X-Config-Ref<br/>Vyukov MPMC + Concurrent Offload + WAL"]
     GW -->|"Forwarded + X-Config-*"| ExtAgent["External TargetAgent<br/>(TargetAgent SPI: /v1/invoke)"]
-    GW -->|Non-blocking Traces| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.events / llm.dlq")]
+    GW -->|Non-blocking Traces| Kafka[("Kafka<br/>prod.traces / llm.req.* / llm.reply.* / llm.dlq")]
     GW -.->|"Watch + 6s Lease + Snapshot"| Etcd[("etcd<br/>Routes, ConfigEnvelope & Live Gateways")]
     GW -.->|1s Fast Buckets| Rel["Release Controller<br/>5-Dim Pareto & Two-Stage Sealed Gate"]
 

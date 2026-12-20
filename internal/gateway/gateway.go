@@ -172,6 +172,11 @@ func (g *Gateway) serveAgent(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(upstream.StatusCode)
 	stream := in.Stream || strings.HasPrefix(upstream.Header.Get("Content-Type"), "text/event-stream")
 	g.streamUpstream(w, upstream.Body, stream, route, start, &event, spanCap)
+	if len(upstream.Trailer) > 0 {
+		tc, te := readToolHeaders(upstream.Trailer, &event)
+		calls += tc
+		toolErrors += te
+	}
 }
 
 func (g *Gateway) forward(r *http.Request, raw []byte, route http.Header, sessionID string, cfg protocol.ConfigEnvelope) (*http.Response, error) {
@@ -200,8 +205,15 @@ func (g *Gateway) forward(r *http.Request, raw []byte, route http.Header, sessio
 func readToolHeaders(h http.Header, event *collector.Event) (calls, failures int) {
 	calls, _ = strconv.Atoi(h.Get("X-Tool-Calls"))
 	failures, _ = strconv.Atoi(h.Get("X-Tool-Errors"))
-	event.ErrorType = h.Get("X-Error-Type")
-	event.ToolName = h.Get("X-Error-Tool")
+	if h.Get("X-Loop-Detected") == "true" {
+		event.LoopDetected = true
+	}
+	if v := h.Get("X-Error-Type"); v != "" {
+		event.ErrorType = v
+	}
+	if v := h.Get("X-Error-Tool"); v != "" {
+		event.ToolName = v
+	}
 	if encoded := h.Get("X-Tool-Records"); encoded != "" {
 		if raw, err := base64.StdEncoding.DecodeString(encoded); err == nil {
 			_ = json.Unmarshal(raw, &event.Tools)

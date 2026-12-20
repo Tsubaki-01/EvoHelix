@@ -108,10 +108,14 @@ class PlatformClient:
         return self._wait(self.get_job, job_id, lambda s: s in ("COMPLETED", "ABORTED", "FAILED"),
                           timeout, poll_interval)
 
-    def wait_release(self, release_id, *, timeout=300.0, poll_interval=0.5):
-        return self._wait(self.get_release, release_id,
-                          lambda s: s not in ("GATE_PENDING", "SEALED_GATE_PENDING"),
-                          timeout, poll_interval)
+    def wait_release(self, release_id, *, timeout=300.0, poll_interval=0.5, terminal=False):
+        def done(status):
+            if terminal:
+                return status in ("ACTIVE", "ROLLED_BACK", "GATE_REJECTED", "REJECTED_OVERFIT",
+                                  "REJECTED_SAFETY", "SUPERSEDED")
+            return status not in ("GATE_PENDING", "SEALED_GATE_PENDING")
+
+        return self._wait(self.get_release, release_id, done, timeout, poll_interval)
 
     def promote_release(self, release_id, expected_stage: int):
         return self._request(f"{self.release}/releases/{_segment(release_id)}/promote",

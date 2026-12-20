@@ -107,3 +107,13 @@ func TestDecodeJSONLimits(t *testing.T) {
 	}
 	t.Logf("default=%d bulk=%d 5MiB=oversize/accepted", DefaultMaxBodyBytes, LargeMaxBodyBytes)
 }
+
+func TestClientHeaderTimeout(t *testing.T) {
+	transport, base := pooledTransport()
+	if Client(0).Transport != transport {
+		t.Fatal("client does not use pooled transport")
+	}
+	if got := base.ResponseHeaderTimeout; got != 0 {
+		t.Fatalf("ResponseHeaderTimeout = %v", got)
+	}
+}

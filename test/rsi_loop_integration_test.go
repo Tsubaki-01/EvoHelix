@@ -127,14 +127,10 @@ func rsiRedis(t *testing.T) *redis.Client {
 						io.WriteString(s, ":0\r\n")
 						continue
 					} // quota granted
-					hash[a[3]] = map[string]string{a[5]: a[6]}
-					lists[a[4]] = append(lists[a[4]], a[7])
+					lists[a[3]] = append(lists[a[3]], a[5])
+					lists[a[4]] = append(lists[a[4]], a[6])
 					io.WriteString(s, ":1\r\n")
 					continue
-				case "hmget":
-					for _, key := range a[2:] {
-						rows = append(rows, hash[a[1]][key])
-					}
 				case "lrange":
 					rows = lists[a[1]]
 				case "hincrby":
@@ -546,7 +542,8 @@ func rsiRounds(t *testing.T, url, parent string) {
 		{"v3-unsafe", 19, 18, "REJECTED_SAFETY", "rejected_safety"},
 		{"v4-generalized", 17, 16, "READY_FOR_CANARY", "recorded"},
 	} {
-		g := release.EvaluateGateWithOptions("pass_pow_k", base, trials(visible, tc.vis), visible, false, opts)
+		candidate := trials(visible, tc.vis)
+		g := release.EvaluateGateWithOptions("pass_pow_k", base, candidate, visible, false, opts)
 		if g.Baseline.PassPowK != .25 || g.Candidate.PassPowK != float64(tc.vis)/20 || g.Significance == nil || g.Significance.LowPower != (tc.name == "v1-noisy") {
 			t.Fatalf("%s %+v", tc.name, g)
 		}
@@ -567,7 +564,7 @@ func rsiRounds(t *testing.T, url, parent string) {
 				rows[len(rows)-1].SafetyVeto = true
 				veto = 1
 			}
-			s := release.EvaluateSealedGateWithOptions(g, holdout, rows, sealed, opts)
+			s := release.EvaluateSealedGateWithOptions("pass_pow_k", g, candidate, holdout, rows, sealed, opts)
 			status = s.Status
 			raw, err := json.Marshal(s)
 			if err != nil || bytes.Contains(raw, []byte("case_id")) || bytes.Contains(raw, []byte("hidden-")) || s.CandidateSafetyVetos != veto || s.SealedPassPowK != float64(tc.hid)/20 || math.Abs(s.GeneralizationGap-float64(tc.vis-tc.hid)/20) > 1e-9 {

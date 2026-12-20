@@ -19,6 +19,13 @@ func NewSessionOverlay(capacity int) *SessionOverlay {
 	return &SessionOverlay{sessions: fifoMap[string, map[string]patch]{capacity: capacity}}
 }
 
+func scopedKey(namespace, key string) string {
+	if namespace == "" {
+		return key
+	}
+	return namespace + ":" + key
+}
+
 func entityKey(fields patch) string {
 	for _, name := range []string{"id", "key", "order_id", "ticket_id", "resource_id"} {
 		raw := fields[name]
@@ -36,12 +43,12 @@ func entityKey(fields patch) string {
 	return "*"
 }
 
-func (o *SessionOverlay) ApplyWrite(_ context.Context, executionID, tool string, args json.RawMessage) error {
+func (o *SessionOverlay) ApplyWrite(_ context.Context, executionID, namespace string, args json.RawMessage) error {
 	var fields patch
 	if json.Unmarshal(args, &fields) != nil || len(fields) == 0 {
 		return nil
 	}
-	key := entityKey(fields)
+	key := scopedKey(namespace, entityKey(fields))
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	session := o.sessions.values[executionID]
@@ -59,7 +66,7 @@ func (o *SessionOverlay) ApplyWrite(_ context.Context, executionID, tool string,
 	return nil
 }
 
-func (o *SessionOverlay) OverlayRead(_ context.Context, executionID, tool string, args json.RawMessage, base []byte) ([]byte, bool, error) {
+func (o *SessionOverlay) OverlayRead(_ context.Context, executionID, namespace string, args json.RawMessage, base []byte) ([]byte, bool, error) {
 	o.mu.RLock()
 	session := o.sessions.values[executionID]
 	o.mu.RUnlock()
@@ -72,10 +79,10 @@ func (o *SessionOverlay) OverlayRead(_ context.Context, executionID, tool string
 	}
 	key := entityKey(fields)
 	o.mu.RLock()
-	common := session["*"]
+	common := session[scopedKey(namespace, "*")]
 	var specific patch
 	if key != "*" {
-		specific = session[key]
+		specific = session[scopedKey(namespace, key)]
 	}
 	o.mu.RUnlock()
 	body, ok := mergeOverlay(base, common, specific)

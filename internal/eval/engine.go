@@ -282,6 +282,39 @@ func (e *Engine) invokeAgent(ctx context.Context, task execution) (CaseState, er
 	return state, nil
 }
 
+func writeUnifiedDiff(diff *strings.Builder, from, to, old, updated string) {
+	fmt.Fprintf(diff, "--- %s\n+++ %s\n", from, to)
+	lines := func(s string) []string {
+		parts := strings.SplitAfter(s, "\n")
+		if parts[len(parts)-1] == "" {
+			parts = parts[:len(parts)-1]
+		}
+		return parts
+	}
+	a, b := lines(old), lines(updated)
+	prefix := 0
+	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
+		prefix++
+		a, b = a[1:], b[1:]
+	}
+	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
+		a, b = a[:len(a)-1], b[:len(b)-1]
+	}
+	if len(a)+len(b) == 0 {
+		return
+	}
+	fmt.Fprintf(diff, "@@ -%d,%d +%d,%d @@\n", prefix+min(1, len(a)), len(a), prefix+min(1, len(b)), len(b))
+	for i, lines := range [][]string{a, b} {
+		for _, line := range lines {
+			diff.WriteByte("-+"[i])
+			diff.WriteString(line)
+			if !strings.HasSuffix(line, "\n") {
+				diff.WriteString("\n\\ No newline at end of file\n")
+			}
+		}
+	}
+}
+
 func mergeWorkspace(a *protocol.InvokeArtifacts, original, files map[string]string, protected []string) {
 	var diff strings.Builder
 	for _, name := range slices.Sorted(maps.Keys(files)) {
@@ -301,7 +334,7 @@ func mergeWorkspace(a *protocol.InvokeArtifacts, original, files map[string]stri
 			if exists {
 				from = "a/" + name
 			}
-			fmt.Fprintf(&diff, "--- %s\n+++ b/%s\n@@ %d -> %d bytes @@\n", from, name, len(old), len(a.PatchFiles[name]))
+			writeUnifiedDiff(&diff, from, "b/"+name, old, a.PatchFiles[name])
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(sandbox.SanitizeFiles(original, protected))) {
@@ -315,7 +348,7 @@ func mergeWorkspace(a *protocol.InvokeArtifacts, original, files map[string]stri
 			a.DeletedFiles = append(a.DeletedFiles, name)
 		}
 		if a.GitDiff == "" {
-			fmt.Fprintf(&diff, "--- a/%s\n+++ /dev/null\n", name)
+			writeUnifiedDiff(&diff, "a/"+name, "/dev/null", original[name], "")
 		}
 	}
 	if a.GitDiff == "" {

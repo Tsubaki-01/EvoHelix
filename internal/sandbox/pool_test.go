@@ -66,6 +66,7 @@ type claimAPI struct {
 	claimed   map[string]bool
 	conflicts int
 	created   []*v1.Pod
+	deleted   string
 	createErr error
 }
 
@@ -251,4 +252,23 @@ func TestSandboxProfiles(t *testing.T) {
 		t.Fatalf("unknown warm profile: %v", err)
 	}
 	t.Logf("runtime=gvisor profiles=%v replenished=%v cross_profile_claims=0", cfg.Profiles, counts)
+}
+
+func (a *claimAPI) Delete(_ context.Context, name string, _ metav1.DeleteOptions) error {
+	a.deleted = name
+	return nil
+}
+
+func TestReconcileReplacesStuckPod(t *testing.T) {
+	pod := readyPod("stuck", "python")
+	pod.Status = v1.PodStatus{Phase: v1.PodPending}
+	pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-3 * time.Minute))
+	api := &claimAPI{}
+	p := &Pool{cfg: Config{Capacity: 1, Profiles: map[string]string{"python": "image"}}, pods: api, lister: &podSnapshot{items: []*v1.Pod{pod}}}
+	if err := p.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if api.deleted != pod.Name || len(api.created) != 1 || p.del.Load() != 1 {
+		t.Fatalf("deleted=%q created=%d deleting=%d", api.deleted, len(api.created), p.del.Load())
+	}
 }

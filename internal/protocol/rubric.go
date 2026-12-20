@@ -317,6 +317,8 @@ func CheckWriteIntents(assertions []WriteIntentAssertion, writes []WriteIntent) 
 	return all, checks
 }
 
+var ErrExecutionFailed = errors.New("execution error")
+
 type ResultCountMismatch struct{ Got, Cases, Trials int }
 
 func (e *ResultCountMismatch) Error() string {
@@ -343,10 +345,10 @@ func SummarizeResults(rows []EvalResult, expectedCaseIDs []string, trialsPerCase
 		}
 		trials[r.TrialIdx] = true
 		if r.ExecutionError != "" {
-			return RunStats{}, fmt.Errorf("case %s: %s", r.CaseID, r.ExecutionError)
+			return RunStats{}, fmt.Errorf("%w: case %s: %s", ErrExecutionFailed, r.CaseID, r.ExecutionError)
 		}
 		if r.JudgeRequired && r.JudgeScore == nil || r.JudgeScore != nil && (math.IsNaN(*r.JudgeScore) || *r.JudgeScore < 0 || *r.JudgeScore > 1) {
-			return RunStats{}, fmt.Errorf("case %s: missing or invalid judge score", r.CaseID)
+			return RunStats{}, fmt.Errorf("%w: case %s: missing or invalid judge score", ErrExecutionFailed, r.CaseID)
 		}
 	}
 	return SummarizeJobResults(rows, k), nil

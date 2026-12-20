@@ -147,3 +147,16 @@ func TestAlphaAndP99Fallback(t *testing.T) {
 		t.Fatal(c)
 	}
 }
+
+func TestSealedGeneralizationVisibleVariance(t *testing.T) {
+	visible := []EvalResult{{CaseID: "a", Passed: true}, {CaseID: "b"}}
+	sealed := []EvalResult{{CaseID: "c"}}
+	low, high := SealedGeneralizationCI(.5, visible, []string{"a", "b"}, sealed, []string{"c"}, 1, 0)
+	if low != 0 || high != 1 {
+		t.Fatal(low, high)
+	}
+	low, high = SealedGeneralizationCI(.5, nil, nil, sealed, []string{"c"}, 1, .05)
+	if low != .5 || high != .5 {
+		t.Fatal(low, high)
+	}
+}

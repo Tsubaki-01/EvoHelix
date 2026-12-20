@@ -176,9 +176,13 @@ func (s *Service) Handler() http.Handler {
 	return mux
 }
 
+func periodicMineRequest(interval time.Duration, parentVersion, sealedRef string) protocol.MineRequest {
+	return protocol.MineRequest{DatasetVersion: "auto-" + time.Now().UTC().Format("20060102T150405Z"), WindowSeconds: max(1, int(interval.Seconds())), ParentVersion: parentVersion, SealedDatasetRef: sealedRef}
+}
+
 func (s *Service) RunPeriodicScan(ctx context.Context, interval time.Duration, parentVersion, sealedRef string) {
 	platform.RunPeriodic(ctx, interval, "benchmark.mine", func(ctx context.Context) error {
-		req := protocol.MineRequest{WindowSeconds: max(1, int(interval.Seconds())), ParentVersion: parentVersion, SealedDatasetRef: sealedRef}
+		req := periodicMineRequest(interval, parentVersion, sealedRef)
 		if s.Release != nil {
 			if stable, err := s.Release.CurrentStable(ctx); err == nil && stable != "" {
 				req.ParentVersion = stable

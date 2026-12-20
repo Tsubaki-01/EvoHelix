@@ -59,7 +59,7 @@ func TestPoisonPillDLQ(t *testing.T) {
 		t.Fatalf("revoked partition published to DLQ: %v %v", dlq, err)
 	}
 	const replyGroup = "inference-sync-replies"
-	for _, topic := range []string{onlineTopic, repliesTopic} {
+	for _, topic := range []string{onlineTopic, syncRepliesTopic, evalRepliesTopic} {
 		dlq = nil
 		var records []*kgo.Record
 		for i := 0; i < 20; i++ {
@@ -97,7 +97,10 @@ func TestPoisonPillDLQ(t *testing.T) {
 			next = reader.client.MarkedOffsets()[topic][2].Offset
 		} else {
 			group = replyGroup
-			err := b.consumeReplyBatch(ctx, group, true, records, func(_ context.Context, reply protocol.InferenceReply) error {
+			if topic == evalRepliesTopic {
+				group = "eval-workers"
+			}
+			err := b.consumeReplyBatch(ctx, group, records, func(_ context.Context, reply protocol.InferenceReply) error {
 				delivered = append(delivered, reply.RequestID)
 				return nil
 			}, func(_ context.Context, batch ...*kgo.Record) error {
@@ -120,7 +123,7 @@ func TestPoisonPillDLQ(t *testing.T) {
 			for _, h := range rec.Headers {
 				headers[h.Key] = string(h.Value)
 			}
-			if rec.Topic != "llm.dlq" || rec.Partition != hashPartition(string(src.Key), 4) || !bytes.Equal(rec.Key, src.Key) || !bytes.Equal(rec.Value, src.Value) ||
+			if rec.Topic != "llm.dlq" || !bytes.Equal(rec.Key, src.Key) || !bytes.Equal(rec.Value, src.Value) ||
 				headers["dlq_source_topic"] != topic || headers["dlq_source_partition"] != "2" || headers["dlq_source_offset"] != strconv.FormatInt(src.Offset, 10) ||
 				headers["dlq_consumer_group"] != group || headers["dlq_error"] == "" || delivered[i] != strconv.Itoa(2*i) {
 				t.Fatalf("index %d: DLQ=%+v healthy=%v", i, rec, delivered)
@@ -145,7 +148,7 @@ func TestPoisonPillDLQ(t *testing.T) {
 			counts[labels["topic"]+"/"+labels["group"]] = m.GetCounter().GetValue()
 		}
 	}
-	if counts[onlineTopic+"/"+reader.group] != 10 || counts[repliesTopic+"/"+replyGroup] != 10 {
+	if counts[onlineTopic+"/"+reader.group] != 10 || counts[syncRepliesTopic+"/"+replyGroup] != 10 || counts[evalRepliesTopic+"/eval-workers"] != 10 {
 		t.Fatal(counts)
 	}
 	t.Logf("inference_poison_pill_total=%v", counts)
@@ -156,8 +159,8 @@ func TestPoisonPillDLQ(t *testing.T) {
 	if err := reader.enqueue(ctx, stop, p, bad, out); !errors.Is(err, failure) || reader.client.MarkedOffsets()[onlineTopic][2].Offset != 20 {
 		t.Fatalf("failed DLQ publish advanced request offset or lost error: %v", err)
 	}
-	bad.Topic = repliesTopic
-	if err := b.consumeReplyBatch(ctx, replyGroup, true, []*kgo.Record{bad}, nil, func(context.Context, ...*kgo.Record) error {
+	bad.Topic = syncRepliesTopic
+	if err := b.consumeReplyBatch(ctx, replyGroup, []*kgo.Record{bad}, nil, func(context.Context, ...*kgo.Record) error {
 		t.Fatal("committed reply after failed DLQ publish")
 		return nil
 	}); !errors.Is(err, failure) {

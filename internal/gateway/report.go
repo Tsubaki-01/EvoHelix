@@ -16,31 +16,41 @@ import (
 
 // ReportLoop sends completed 1-second buckets to canary-controller for fast-path circuit breaking.
 func (g *Gateway) ReportLoop(ctx context.Context, controllerURL, instanceID string) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	g.reportLoop(ctx, controllerURL, instanceID, ticker.C)
+}
+
+func (g *Gateway) reportLoop(ctx context.Context, controllerURL, instanceID string, ticks <-chan time.Time) {
 	client := &http.Client{Timeout: 900 * time.Millisecond}
 	endpoint := strings.TrimRight(controllerURL, "/") + "/gateway-seconds"
 	incarnation := uuid.NewString()
-
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
 
 	var lastReported int64
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
+		case now := <-ticks:
 			sec := now.Unix() - 1
-			if sec == lastReported {
+			if sec <= lastReported {
 				continue
 			}
 			snap := g.Router.Current()
 			if snap == nil {
 				continue
 			}
-			rows := g.Metrics.Seconds(sec)
+			from := sec
+			if lastReported != 0 {
+				from = max(lastReported+1, sec-5)
+			}
+			var rows []protocol.GatewaySecond
+			for s := from; s <= sec; s++ {
+				rows = append(rows, g.Metrics.Seconds(s)...)
+			}
 			hasCandidate := false
 			for _, row := range rows {
-				if row.Release == snap.Release && row.Stage == snap.Ratio && row.Cohort == "candidate" {
+				if row.Unix == sec && row.Release == snap.Release && row.Stage == snap.Ratio && row.Cohort == "candidate" {
 					hasCandidate = true
 					break
 				}

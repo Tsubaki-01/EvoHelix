@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/configcenter"
@@ -51,6 +52,7 @@ type SealedStore interface {
 // Controller drives offline regression gates, stepped canary promotion (5/25/50/100%),
 // etcd route synchronization, and fast/slow automatic circuit-breaking rollback.
 type Controller struct {
+	RouteCache              *atomic.Pointer[protocol.RouteConfig]
 	DB                      *pgxpool.Pool
 	Etcd                    *clientv3.Client
 	Datasets                DatasetClient
@@ -133,7 +135,7 @@ func (c Controller) sealedDataset(ctx context.Context, version string) (protocol
 }
 
 func (c Controller) Create(ctx context.Context, dataset, parent, candidate, metric string, opts Options) (string, error) {
-	return c.CreateWithSealed(ctx, dataset, "", parent, candidate, metric, opts)
+	return c.CreateWithSealed(ctx, dataset, "", parent, candidate, metric, "", "", opts)
 }
 
 func (c Controller) checkJudgeCalibration(ctx context.Context, usesJudge bool, judgeVersion string, judgeModels []string) (bool, string, error) {
@@ -172,7 +174,10 @@ func (c Controller) checkJudgeCalibration(ctx context.Context, usesJudge bool, j
 	return true, "", nil
 }
 
-func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset, parent, candidate, metric string, opts Options) (string, error) {
+func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset, parent, candidate, metric, baseJobID, candJobID string, opts Options) (string, error) {
+	if (baseJobID == "") != (candJobID == "") {
+		return "", invalidInput("baseline_job_id and candidate_job_id must be provided together")
+	}
 	if metric == "" {
 		metric = DefaultMetric
 	}
@@ -219,7 +224,7 @@ func (c Controller) CreateWithSealed(ctx context.Context, dataset, sealedDataset
 	if c.Discovery != nil {
 		instances = nil // The first routing decision will observe the live membership.
 	}
-	return c.store().createReleaseWithJobs(ctx, dataset, sealedDataset, parent, candidate, metric, summary.CaseCount, opts, instances)
+	return c.store().createReleaseWithJobs(ctx, dataset, sealedDataset, parent, candidate, metric, baseJobID, candJobID, summary.CaseCount, opts, instances)
 }
 
 func (c Controller) CheckGates(ctx context.Context) error {
@@ -313,7 +318,11 @@ func (c Controller) checkSealedGate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		gate := EvaluateSealedGateWithOptions(visible, base, cand, summary.CaseIDs, rel.Options)
+		candVisible, err := c.store().loadJobResults(ctx, tx, rel.CandidateJob)
+		if err != nil {
+			return err
+		}
+		gate := EvaluateSealedGateWithOptions(rel.Primary, visible, candVisible, base, cand, summary.CaseIDs, rel.Options)
 		return saveSealedGate(ctx, tx, rel.ID, gate)
 	})
 }
@@ -327,6 +336,9 @@ func (c Controller) currentRoute(ctx context.Context) (protocol.RouteConfig, err
 	if len(resp.Kvs) > 0 {
 		err = json.Unmarshal(resp.Kvs[0].Value, &route)
 	}
+	if err == nil && c.RouteCache != nil {
+		c.RouteCache.Store(&route)
+	}
 	return route, err
 }
 
@@ -338,6 +350,10 @@ func (c Controller) syncPendingRoute(ctx context.Context) error {
 	rev, err := configcenter.ApplyRoute(ctx, c.Etcd, *pending)
 	if err != nil {
 		return err
+	}
+	if c.RouteCache != nil {
+		route := *pending
+		c.RouteCache.Store(&route)
 	}
 	return c.store().markRouteApplied(ctx, pending.Generation, rev)
 }
@@ -508,13 +524,15 @@ func (c Controller) createRelease(w http.ResponseWriter, r *http.Request) {
 		Parent        string  `json:"parent_version"`
 		Candidate     string  `json:"config_version"`
 		Primary       string  `json:"primary_metric"`
+		BaselineJob   string  `json:"baseline_job_id"`
+		CandidateJob  string  `json:"candidate_job_id"`
 		Options       Options `json:"options"`
 	}{Options: Defaults()}
 	if err := platform.DecodeJSON(r, &req); err != nil {
 		platform.WriteDecodeError(w, err, err.Error())
 		return
 	}
-	id, err := c.CreateWithSealed(r.Context(), req.Dataset, req.SealedDataset, req.Parent, req.Candidate, req.Primary, req.Options)
+	id, err := c.CreateWithSealed(r.Context(), req.Dataset, req.SealedDataset, req.Parent, req.Candidate, req.Primary, req.BaselineJob, req.CandidateJob, req.Options)
 	writeResult(w, map[string]string{"release_id": id}, err)
 }
 
@@ -600,10 +618,18 @@ func (c Controller) getRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c Controller) metrics(w http.ResponseWriter, r *http.Request) {
-	route, err := c.currentRoute(r.Context())
-	if err != nil {
-		writeResult(w, nil, err)
-		return
+	route := protocol.RouteConfig{Stable: "stable"}
+	if c.RouteCache != nil {
+		if cached := c.RouteCache.Load(); cached != nil {
+			route = *cached
+		}
+	} else {
+		var err error
+		route, err = c.currentRoute(r.Context())
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	_, _ = fmt.Fprintf(w, "# HELP evohelix_release_active_gateways Gateways participating in the current release quorum.\n# TYPE evohelix_release_active_gateways gauge\nevohelix_release_active_gateways %d\n", len(c.activeParticipants()))

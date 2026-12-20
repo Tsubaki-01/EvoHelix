@@ -22,8 +22,7 @@ spec:
       metadata:
         bootstrapServers: kafka.evohelix.svc.cluster.local:9092
         consumerGroup: eval-workers
-        topic: llm.reply.events
-        partitionLimitation: "2,3"
+        topic: llm.reply.eval
         offsetResetPolicy: earliest
         lagThreshold: "4"
         activationLagThreshold: "0"

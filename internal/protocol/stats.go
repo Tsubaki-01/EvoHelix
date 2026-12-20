@@ -365,18 +365,29 @@ func (pairs PairedSample) Significance(primary string, secondary ...string) *Sta
 	return s
 }
 
-func SealedGeneralizationCI(visiblePassRate float64, candSealed []EvalResult, expectedSealedIDs []string, trialsPerCase int) (ciLow, ciHigh float64) {
+func SealedGeneralizationCI(visiblePassRate float64, candVisible []EvalResult, expectedVisibleIDs []string, candSealed []EvalResult, expectedSealedIDs []string, trialsPerCase int, alpha float64) (float64, float64) {
+	if alpha <= 0 {
+		alpha = DefaultStatAlpha
+	}
+	visible := clusters(candVisible, sortedCases(expectedVisibleIDs), trialsPerCase)
 	ids := sortedCases(expectedSealedIDs)
-	rows := clusters(candSealed, ids, trialsPerCase)
-	rates := make([]float64, 0, DefaultBootstrapResamples)
-	bootstrap(ids, func(sample []int, observed bool) {
-		if observed {
-			return
+	sealed := clusters(candSealed, ids, trialsPerCase)
+	rng := pairedRNG(ids)
+	sampleRate := func(rows []cluster) float64 {
+		var passed, trials int64
+		for range rows {
+			c := &rows[rng.IntN(len(rows))]
+			passed += c.passed
+			trials += c.trials
 		}
-		var c cluster
-		c.sum(rows, sample, false)
-		rates = append(rates, fraction(c.passed, c.trials))
-	})
-	low, high := interval(rates, DefaultStatAlpha)
-	return visiblePassRate - high, visiblePassRate - low
+		return fraction(passed, trials)
+	}
+	gaps := make([]float64, DefaultBootstrapResamples)
+	for i := range gaps {
+		if len(candVisible) > 0 && len(visible) > 0 {
+			visiblePassRate = sampleRate(visible)
+		}
+		gaps[i] = visiblePassRate - sampleRate(sealed)
+	}
+	return interval(gaps, alpha)
 }

@@ -62,7 +62,7 @@ class SDKTests(unittest.TestCase):
     def test_online(self):
         def handler(ctx):
             ctx.tool_client.call("read", {})
-            return ctx.build_response([ctx.config_payload, ctx.config_model, ctx.input, ctx.prefix_history])
+            return ctx.build_response([ctx.config_payload, ctx.config_model, ctx.input, ctx.prefix_history], loop_detected=True)
 
         server = EvoHelixAgentServer(handler, port=0, online_llm_base_url=self.url,
                                     online_tool_proxy_url=self.url).start_background()
@@ -75,6 +75,7 @@ class SDKTests(unittest.TestCase):
             self.assertEqual(json.load(response)["output"], [{"system": "s"}, "m", "b", [{"content": "a"}]])
             self.assertEqual(response.headers["X-Tool-Calls"], "1")
             self.assertEqual(response.headers["X-Tool-Errors"], "0")
+            self.assertEqual(response.headers["X-Loop-Detected"], "true")
             self.assertEqual(json.loads(base64.b64decode(response.headers["X-Tool-Records"])),
                              [dict(name="read", status=200, error_type="")])
         self.assertEqual(self.requests[0][3]["X-Replay-Mode"], "record")
@@ -124,13 +125,18 @@ class SDKTests(unittest.TestCase):
         self.assertEqual(self.requests[1][:2], ("GET", "/route"))
         for wait, getter, pending, end in [
             (client.wait_job, "get_job", "RUNNING", "COMPLETED"),
-            (client.wait_release, "get_release", "SEALED_GATE_PENDING", "PROMOTED"),
+            (client.wait_release, "get_release", "SEALED_GATE_PENDING", "ACTIVE"),
         ]:
             with patch.object(client, getter, side_effect=[dict(status=pending), dict(status=end)]):
                 self.assertEqual(wait("id", poll_interval=0)["status"], end)
             with patch.object(client, getter, return_value=dict(status=pending)):
                 with self.assertRaises(TimeoutError):
                     wait("id", timeout=0)
+
+        for terminal, expected in [(False, "READY_FOR_CANARY"), (True, "ACTIVE")]:
+            statuses = ["GATE_PENDING", "READY_FOR_CANARY", "CANARY", "ACTIVE"]
+            with patch.object(client, "get_release", side_effect=[dict(status=s) for s in statuses]):
+                self.assertEqual(client.wait_release("id", terminal=terminal, poll_interval=0)["status"], expected)
 
     def test_servers(self):
         for cls, path, key, handler in [

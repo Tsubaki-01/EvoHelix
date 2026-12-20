@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/Tsubaki-01/EvoHelix/internal/protocol"
@@ -26,44 +27,36 @@ func overlayKey(id string) string { return "replay:overlay:{" + id + "}" }
 func auditKey(id string) string { return "replay:audit:{" + id + "}" }
 
 var writeStateScript = redis.NewScript(`
-if ARGV[2] ~= '' then
-  local previous = redis.call('HGET', KEYS[1], ARGV[1])
-  local value = ARGV[2]
-  if previous then
-    local merged = cjson.decode(previous)
-    local patch = cjson.decode(value)
-    for k, v in pairs(patch) do merged[k] = v end
-    value = cjson.encode(merged)
-  end
-  redis.call('HSET', KEYS[1], ARGV[1], value)
-  redis.call('EXPIRE', KEYS[1], ARGV[4])
+if ARGV[1] ~= '' then
+  redis.call('RPUSH', KEYS[1], ARGV[1])
+  redis.call('EXPIRE', KEYS[1], ARGV[3])
 end
-if ARGV[3] ~= '' then
-  redis.call('RPUSH', KEYS[2], ARGV[3])
-  redis.call('EXPIRE', KEYS[2], ARGV[4])
+if ARGV[2] ~= '' then
+  redis.call('RPUSH', KEYS[2], ARGV[2])
+  redis.call('EXPIRE', KEYS[2], ARGV[3])
 end
 return 1
 `)
 
-func (s *RedisStateStore) RecordWriteAndApplyOverlay(ctx context.Context, in Invocation, source string) error {
-	return s.write(ctx, in.Execution, in.Args, writeIntent(in, source))
+func (s *RedisStateStore) RecordWriteAndApplyOverlay(ctx context.Context, in Invocation, source, namespace string) error {
+	return s.write(ctx, in.Execution, namespace, in.Args, writeIntent(in, source))
 }
 
 func (s *RedisStateStore) Record(ctx context.Context, in Invocation, source string) error {
-	return s.write(ctx, in.Execution, nil, writeIntent(in, source))
+	return s.write(ctx, in.Execution, "", nil, writeIntent(in, source))
 }
 
-func (s *RedisStateStore) ApplyWrite(ctx context.Context, id, _ string, args json.RawMessage) error {
-	return s.write(ctx, id, args, nil)
+func (s *RedisStateStore) ApplyWrite(ctx context.Context, id, namespace string, args json.RawMessage) error {
+	return s.write(ctx, id, namespace, args, nil)
 }
 
-func (s *RedisStateStore) write(ctx context.Context, id string, args json.RawMessage, intent *protocol.WriteIntent) error {
-	var field, raw string
+func (s *RedisStateStore) write(ctx context.Context, id, namespace string, args json.RawMessage, intent *protocol.WriteIntent) error {
+	var entry string
 	var fields patch
 	if len(args) > 0 && json.Unmarshal(args, &fields) == nil && len(fields) > 0 {
-		field, raw = entityKey(fields), string(args)
+		entry = scopedKey(namespace, entityKey(fields)) + "\n" + string(args)
 	}
-	if raw == "" && intent == nil {
+	if entry == "" && intent == nil {
 		return nil
 	}
 	var row string
@@ -75,31 +68,36 @@ func (s *RedisStateStore) write(ctx context.Context, id string, args json.RawMes
 		row = string(encoded)
 	}
 	keys := []string{overlayKey(id), auditKey(id)}
-	return writeStateScript.Run(ctx, s.client, keys, field, raw, row, max(1, int(s.ttl/time.Second))).Err()
+	return writeStateScript.Run(ctx, s.client, keys, entry, row, max(1, int(s.ttl/time.Second))).Err()
 }
 
-func (s *RedisStateStore) OverlayRead(ctx context.Context, id, _ string, args json.RawMessage, base []byte) ([]byte, bool, error) {
+func (s *RedisStateStore) OverlayRead(ctx context.Context, id, namespace string, args json.RawMessage, base []byte) ([]byte, bool, error) {
 	var fields patch
 	if json.Unmarshal(args, &fields) != nil {
 		return nil, false, nil
 	}
-	names := []string{"*"}
-	if key := entityKey(fields); key != "*" {
-		names = append(names, key)
-	}
-	values, err := s.client.HMGet(ctx, overlayKey(id), names...).Result()
+	commonKey, specificKey := scopedKey(namespace, "*"), scopedKey(namespace, entityKey(fields))
+	entries, err := s.client.LRange(ctx, overlayKey(id), 0, -1).Result()
 	if err != nil {
 		return nil, false, err
 	}
-	var patches [2]patch
-	for i, v := range values {
-		if v != nil {
-			if err := json.Unmarshal([]byte(v.(string)), &patches[i]); err != nil {
-				return nil, false, err
-			}
+	var common, specific patch
+	for _, entry := range entries {
+		field, raw, _ := strings.Cut(entry, "\n")
+		var target *patch
+		switch field {
+		case commonKey:
+			target = &common
+		case specificKey:
+			target = &specific
+		default:
+			continue
+		}
+		if err := json.Unmarshal([]byte(raw), target); err != nil {
+			return nil, false, err
 		}
 	}
-	body, ok := mergeOverlay(base, patches[0], patches[1])
+	body, ok := mergeOverlay(base, common, specific)
 	return body, ok, nil
 }
 

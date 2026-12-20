@@ -58,7 +58,6 @@ Shared across all services that connect to infrastructure backends:
 | `MODELS_CONFIG_FILE` | `""` *(required unless `MODELS_CONFIG` is set)* | Path to a JSON array of `model.Spec` entries (mounted at `/etc/evohelix/*.json` in Compose and K8s; see Section 3) |
 | `MODELS_CONFIG` | `""` *(overrides `MODELS_CONFIG_FILE`)* | Optional inline JSON array of `model.Spec` entries taking precedence over `MODELS_CONFIG_FILE` (useful for temporary overrides and benchmark sweeps) |
 | `MODEL_BASE_URL` | `""` | Optional fallback OpenAI-compatible provider base URL for `model.Spec` entries omitting `base_url` |
-| `REPLY_SYNC_PARTITIONS` / `REPLY_EVAL_PARTITIONS` | `2` / `2` | Positive partition counts for `llm.reply.events` (`[0, sync)` synchronous HTTP replies, `[sync, sync+eval)` async worker Judge replies; keep Kafka topic partition count and KEDA `partitionLimitation` aligned if changed) |
 
 ### `cmd/replay-proxy`
 
@@ -112,7 +111,6 @@ Shared across all services that connect to infrastructure backends:
 | `MODEL_TOTAL_SLOTS` | `100` | Maximum concurrent in-flight upstream HTTP calls per model pool |
 | `MODEL_ONLINE_MAX_SLOTS` | `90` | Upper concurrency cap for `online` lane; `MODEL_TOTAL_SLOTS - MODEL_ONLINE_MAX_SLOTS` (`10`) is guaranteed floor for `eval` |
 | `MODELS_CONFIG_FILE` / `MODELS_CONFIG` | `""` *(required)* | Model registry JSON file or inline JSON (see Section 3 below) |
-| `REPLY_SYNC_PARTITIONS` / `REPLY_EVAL_PARTITIONS` | `2` / `2` | Must match `cmd/inference-proxy` and `cmd/worker` partition layout on `llm.reply.events` |
 
 ### `cmd/release-controller`
 
@@ -215,7 +213,7 @@ To connect real OpenAI-compatible providers (OpenAI, DeepSeek, OpenRouter, vLLM,
 
 **Field semantics (`internal/model/registry.go`):**
 
-- `id`: Kafka-safe internal model identifier (`^[A-Za-z0-9._-]+$`) used for `llm.req.eval.<id>`, Redis quotas, and metrics. `kafka-init` automatically extracts every `id` from `MODELS_CONFIG_FILE` and provisions `llm.req.eval.<id>` plus `llm.reply.events` (`REPLY_SYNC_PARTITIONS + REPLY_EVAL_PARTITIONS`).
+- `id`: Kafka-safe internal model identifier (`^[A-Za-z0-9._-]+$`) used for `llm.req.eval.<id>`, Redis quotas, and metrics. `kafka-init` automatically extracts every `id` from `MODELS_CONFIG_FILE` and provisions `llm.req.eval.<id>` plus `llm.reply.sync` and `llm.reply.eval`.
 - `upstream_model`: Optional provider model name sent in upstream `/v1/chat/completions` and `/v1/embeddings` requests (defaults to `id`; use when upstream model IDs contain `/`).
 - `api_key_env`: Environment variable name holding the provider secret. For non-`mock` providers, startup fails fast if the referenced variable is empty.
 - `first_delay` / `chunk_delay`: Optional mock latency timings accepting Go duration strings (e.g., `"20ms"`) or integer nanoseconds.

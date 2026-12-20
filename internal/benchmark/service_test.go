@@ -239,3 +239,10 @@ func TestOnlineMetrics(t *testing.T) {
 		t.Fatal(metrics)
 	}
 }
+
+func TestPeriodicScanVersion(t *testing.T) {
+	req := periodicMineRequest(time.Minute, "p", "s")
+	if _, err := time.Parse("auto-20060102T150405Z", req.DatasetVersion); err != nil {
+		t.Fatal(err)
+	}
+}

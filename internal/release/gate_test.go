@@ -114,7 +114,14 @@ func TestEvaluateSealedGate(t *testing.T) {
 	}
 	for _, bad := range [][]protocol.EvalResult{base[:1], {base[0], {CaseID: secret, TrialIdx: 1, ExecutionError: "private-trajectory"}}} {
 		g := EvaluateSealedGate(protocol.GateResult{}, base, bad, []string{secret}, 2, 0)
-		if g.Status != "SEALED_GATE_PENDING" || g.Reason == "" || strings.Contains(g.Reason, secret) || strings.Contains(g.Reason, "private-trajectory") {
+		want := "SEALED_GATE_PENDING"
+		if len(bad) == 2 {
+			want = "GATE_REJECTED"
+			if g.Reason != "sealed evaluation execution failed" {
+				t.Fatal(g.Reason)
+			}
+		}
+		if g.Status != want || g.Reason == "" || strings.Contains(g.Reason, secret) || strings.Contains(g.Reason, "private-trajectory") {
 			t.Fatalf("incomplete sealed verdict: %+v", g)
 		}
 	}
@@ -147,7 +154,8 @@ func TestEvaluateGateMetrics(t *testing.T) {
 		{"latency tied", "p99_latency_ms", false, 10, 2, 1000, 100, "p99_latency_ms"},
 		{"tokens plus 9.9 percent", "pass_rate", true, 10, 2, 1099, 100, ""},
 		{"tokens plus 10 percent", "pass_rate", true, 10, 2, 1100, 100, "avg_agent_tokens"},
-		{"secondary latency loss", "pass_rate", true, 10, 2, 1000, 101, "p99_latency_ms"},
+		{"secondary latency bound", "pass_rate", true, 10, 2, 1000, 110, ""},
+		{"secondary latency loss", "pass_rate", true, 10, 2, 1000, 111, "p99_latency_ms"},
 		{"secondary tool loss", "avg_agent_tokens", false, 10, 3, 900, 100, "tool_error_rate"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -197,6 +205,10 @@ func TestGateEvidence(t *testing.T) {
 				if gate.Status != "READY_FOR_CANARY" || len(gate.Checks) != 3 {
 					t.Fatalf("gate = %+v", gate)
 				}
+			} else if tc.name == "execution error" {
+				if gate.Status != "GATE_REJECTED" || !strings.Contains(gate.Reason, tc.reason) {
+					t.Fatal(gate)
+				}
 			} else if gate.Status != "GATE_PENDING" || !strings.Contains(gate.Reason, tc.reason) {
 				t.Fatalf("gate = %+v", gate)
 			}
@@ -219,7 +231,7 @@ func TestGateJudgeScores(t *testing.T) {
 			cand := base
 			cand.Passed, cand.JudgeScore = true, tc.score
 			got := EvaluateGate("pass_rate", []protocol.EvalResult{base}, []protocol.EvalResult{cand}, []string{"a"}, false)
-			if tc.valid && got.Status != "READY_FOR_CANARY" || !tc.valid && (got.Status != "GATE_PENDING" || !strings.Contains(got.Reason, "judge score")) {
+			if tc.valid && got.Status != "READY_FOR_CANARY" || !tc.valid && (got.Status != "GATE_REJECTED" || !strings.Contains(got.Reason, "judge score")) {
 				t.Fatalf("status=%s reason=%q", got.Status, got.Reason)
 			}
 		})
@@ -244,10 +256,11 @@ func TestStatisticalGateModesAndP99(t *testing.T) {
 	ids, a, b := statisticalRows(20)
 	opts := Options{}
 	run := func(metric string) protocol.GateResult { return EvaluateGateWithOptions(metric, a, b, ids, true, opts) }
-	b[0].LatencyMS = 105
+	b[0].LatencyMS = 111
 	if g := run("pass_rate"); g.Status != "GATE_REJECTED" || !g.Significance.Significant {
 		t.Fatal(g)
 	}
+	b[0].LatencyMS = 110
 	opts.SignificanceAlpha = .05
 	g := run("pass_rate")
 	c := g.Significance.SecondaryChecks["p99_latency_ms"]
@@ -288,7 +301,7 @@ func TestSealedStatisticalGapAndRedaction(t *testing.T) {
 	ids, a, b := statisticalRows(20)
 	v := protocol.GateResult{Candidate: protocol.GateTotals{PassRate: 1}}
 	opts := Options{SignificanceAlpha: .05}
-	run := func() protocol.SealedGateResult { return EvaluateSealedGateWithOptions(v, a, b, ids, opts) }
+	run := func() protocol.SealedGateResult { return EvaluateSealedGateWithOptions("", v, nil, a, b, ids, opts) }
 	for i := range b {
 		b[i].Passed = i < 16
 	}
@@ -314,7 +327,7 @@ func TestSealedStatisticalGapAndRedaction(t *testing.T) {
 		t.Fatal(g)
 	}
 	opts.LowPowerPolicy = "fallback_deterministic"
-	if g := run(); g.Reason != "sealed pass_rate regressed below baseline" {
+	if g := run(); g.Reason != "pass_rate regressed on sealed dataset" {
 		t.Fatal(g)
 	}
 	b[0].SafetyVeto = true
@@ -330,7 +343,7 @@ func TestInvalidStatisticalOptions(t *testing.T) {
 		if alpha == .05 {
 			o.LowPowerPolicy = "unknown"
 		}
-		_, err := (Controller{}).CreateWithSealed(context.Background(), "", "", "", "", "", o)
+		_, err := (Controller{}).CreateWithSealed(context.Background(), "", "", "", "", "", "", "", o)
 		if _, ok := err.(invalidInput); !ok {
 			t.Fatal(err)
 		}
@@ -342,6 +355,42 @@ func TestGateEarlyPairCounts(t *testing.T) {
 	b[0].SafetyVeto = true
 	g := EvaluateGate("pass_rate", a, b, ids, true)
 	if g.Wins != 2 || g.Significance != nil || g.Status != "REJECTED_SAFETY" {
+		t.Fatal(g)
+	}
+}
+
+func TestSealedRegression(t *testing.T) {
+	ids, base, cand := statisticalRows(20)
+	for i := range base {
+		base[i].CostMicros = 100
+		cand[i].CostMicros = 100
+	}
+	for _, metric := range []string{"cost_micros", "p99_latency_ms", "avg_agent_tokens"} {
+		rows := append([]protocol.EvalResult(nil), cand...)
+		primary := DefaultMetric
+		for i := range rows {
+			switch metric {
+			case "cost_micros":
+				rows[i].CostMicros = 111
+			case "p99_latency_ms":
+				rows[i].LatencyMS = 111
+			case "avg_agent_tokens":
+				primary = metric
+				rows[i].TokenUsage = 111
+			}
+		}
+		for _, alpha := range []float64{0, .05} {
+			g := EvaluateSealedGateWithOptions(primary, protocol.GateResult{}, nil, base, rows, ids, Options{SignificanceAlpha: alpha})
+			if g.Status != "GATE_REJECTED" || g.Reason != metric+" regressed on sealed dataset" || g.SealedSignificance.Metric != primary {
+				t.Fatal(g)
+			}
+		}
+	}
+	a := []protocol.EvalResult{{CaseID: "a", Passed: true}, {CaseID: "a", TrialIdx: 1, Passed: true}, {CaseID: "b"}, {CaseID: "b", TrialIdx: 1}}
+	b := append([]protocol.EvalResult(nil), a...)
+	b[1].Passed, b[2].Passed = false, true
+	g := EvaluateSealedGate(protocol.GateResult{}, a, b, []string{"a", "b"}, 2, .15)
+	if g.Status != "GATE_REJECTED" || g.Reason != "pass_pow_k regressed on sealed dataset" {
 		t.Fatal(g)
 	}
 }

@@ -41,20 +41,20 @@ func Handler(h http.Handler) http.Handler {
 	}))
 }
 
-var pooledTransport = sync.OnceValue(func() *otelhttp.Transport {
+var pooledTransport = sync.OnceValues(func() (*otelhttp.Transport, *http.Transport) {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.MaxIdleConns = 4096
 	base.MaxIdleConnsPerHost = 2048
-	base.ResponseHeaderTimeout = 60 * time.Second
 	base.IdleConnTimeout = 90 * time.Second
-	return otelhttp.NewTransport(base)
+	return otelhttp.NewTransport(base), base
 })
 
 // Client returns a pooled HTTP client instrumented with OpenTelemetry trace propagation.
 func Client(timeout time.Duration) *http.Client {
+	transport, _ := pooledTransport()
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: pooledTransport(),
+		Transport: transport,
 	}
 }
 

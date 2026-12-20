@@ -529,7 +529,7 @@ func (trials trialResults) recordCandidates(ctx context.Context, endpoint string
 		if gate.Status != "READY_FOR_CANARY" {
 			return fmt.Errorf("%s visible gate: %+v", tc.id, gate)
 		}
-		heldOut := release.EvaluateSealedGate(gate, []protocol.EvalResult{base.sealed}, []protocol.EvalResult{candidate.sealed}, []string{base.sealed.CaseID}, 1, .1)
+		heldOut := release.EvaluateSealedGateWithOptions("pass_rate", gate, []protocol.EvalResult{candidate.visible}, []protocol.EvalResult{base.sealed}, []protocol.EvalResult{candidate.sealed}, []string{base.sealed.CaseID}, release.Options{TrialsPerCase: 1, MaxOverfitGap: .1})
 		if heldOut.Status != tc.gateStatus {
 			return fmt.Errorf("%s sealed gate: %+v", tc.id, heldOut)
 		}

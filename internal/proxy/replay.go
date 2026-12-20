@@ -354,11 +354,11 @@ func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, 
 		return resp, tier, err
 	}
 	if !policy.ReadOnly {
-		err = s.recordWrite(ctx, in, source)
+		err = s.recordWrite(ctx, in, source, policy.OverlayNamespace)
 	} else if s.Overlay != nil {
 		var body []byte
 		var ok bool
-		body, ok, err = s.Overlay.OverlayRead(ctx, in.Execution, in.Tool, in.Args, resp.Body)
+		body, ok, err = s.Overlay.OverlayRead(ctx, in.Execution, policy.OverlayNamespace, in.Args, resp.Body)
 		if ok {
 			resp.Body = body
 		}
@@ -369,9 +369,9 @@ func (s *Service) replay(ctx context.Context, in Invocation, row recordedEntry, 
 	return resp, tier, nil
 }
 
-func (s *Service) recordWrite(ctx context.Context, in Invocation, source string) error {
+func (s *Service) recordWrite(ctx context.Context, in Invocation, source, namespace string) error {
 	if state, ok := s.Overlay.(*RedisStateStore); ok && s.Audit == state {
-		return state.RecordWriteAndApplyOverlay(ctx, in, source)
+		return state.RecordWriteAndApplyOverlay(ctx, in, source, namespace)
 	}
 	if s.Audit != nil {
 		if err := s.Audit.Record(ctx, in, source); err != nil {
@@ -379,7 +379,7 @@ func (s *Service) recordWrite(ctx context.Context, in Invocation, source string)
 		}
 	}
 	if s.Overlay != nil {
-		return s.Overlay.ApplyWrite(ctx, in.Execution, in.Tool, in.Args)
+		return s.Overlay.ApplyWrite(ctx, in.Execution, namespace, in.Args)
 	}
 	return nil
 }

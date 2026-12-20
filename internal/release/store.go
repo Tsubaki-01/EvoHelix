@@ -1,6 +1,7 @@
 package release
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,27 +41,45 @@ func scanRelease(row pgx.Row) (Release, error) {
 	return r, err
 }
 
-func insertJobPair(ctx context.Context, tx pgx.Tx, dataset, parent, candidate string, caseCount, trials int, sealed bool) (string, string, error) {
+func insertJobPair(ctx context.Context, tx pgx.Tx, dataset, parent, candidate string, caseCount int, opts Options, sealed bool) (string, string, error) {
 	baseJobID, candJobID := uuid.NewString(), uuid.NewString()
+	abort := cmp.Or(opts.EarlyAbort, &protocol.EarlyAbortPolicy{})
 	for _, pair := range []struct{ id, ver string }{{baseJobID, parent}, {candJobID, candidate}} {
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO eval_jobs (job_id, dataset_version, config_version, case_count, trials_per_case, is_sealed)
-			 VALUES ($1, $2, $3, $4, $5, $6)`,
-			pair.id, dataset, pair.ver, caseCount, trials, sealed); err != nil {
+			`INSERT INTO eval_jobs (job_id, dataset_version, config_version, case_count, trials_per_case, is_sealed, early_abort)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			pair.id, dataset, pair.ver, caseCount, opts.TrialsPerCase, sealed, abort); err != nil {
 			return "", "", err
 		}
 	}
 	return baseJobID, candJobID, nil
 }
 
-func (s releaseStore) createReleaseWithJobs(ctx context.Context, dataset, sealedDataset, parent, candidate, metric string, caseCount int, opts Options, instances []string) (string, error) {
+func (s releaseStore) createReleaseWithJobs(ctx context.Context, dataset, sealedDataset, parent, candidate, metric, baseJobID, candJobID string, caseCount int, opts Options, instances []string) (string, error) {
 	releaseID := uuid.NewString()
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		baseJobID, candJobID, err := insertJobPair(ctx, tx, dataset, parent, candidate, caseCount, opts.TrialsPerCase, false)
-		if err != nil {
-			return err
+		if baseJobID == "" {
+			var err error
+			baseJobID, candJobID, err = insertJobPair(ctx, tx, dataset, parent, candidate, caseCount, opts, false)
+			if err != nil {
+				return err
+			}
+		} else {
+			var matched int
+			err := tx.QueryRow(ctx, `
+				SELECT count(*) FROM eval_jobs
+				WHERE NOT is_sealed AND status IN ('PENDING', 'RUNNING', 'COMPLETED')
+				  AND dataset_version = $1 AND trials_per_case = $6
+				  AND ((job_id = $2 AND config_version = $3) OR (job_id = $4 AND config_version = $5))`,
+				dataset, baseJobID, parent, candJobID, candidate, opts.TrialsPerCase).Scan(&matched)
+			if err != nil {
+				return err
+			}
+			if matched != 2 {
+				return invalidInput("visible job pair does not match release")
+			}
 		}
-		_, err = tx.Exec(ctx, `
+		_, err := tx.Exec(ctx, `
 			INSERT INTO config_releases (
 				release_id, parent_version, config_version, dataset_version, primary_metric,
 				status, baseline_job_id, candidate_job_id, options, gateway_instances, sealed_dataset_version
@@ -133,13 +152,13 @@ func lockSealedGate(ctx context.Context, tx pgx.Tx, id string) (Release, protoco
 	var rel Release
 	var visible protocol.GateResult
 	err := tx.QueryRow(ctx, `
-			SELECT release_id, sealed_dataset_version, sealed_baseline_job_id, sealed_candidate_job_id, options, gate_result`+pendingSealedGate+`
-			AND release_id = $1 FOR UPDATE SKIP LOCKED`, id).Scan(&rel.ID, &rel.SealedDataset, &rel.SealedBaselineJob, &rel.SealedCandidateJob, &rel.Options, &visible)
+			SELECT release_id, sealed_dataset_version, sealed_baseline_job_id, sealed_candidate_job_id, options, gate_result, primary_metric, candidate_job_id`+pendingSealedGate+`
+			AND release_id = $1 FOR UPDATE SKIP LOCKED`, id).Scan(&rel.ID, &rel.SealedDataset, &rel.SealedBaselineJob, &rel.SealedCandidateJob, &rel.Options, &visible, &rel.Primary, &rel.CandidateJob)
 	return rel, visible, err
 }
 
 func startSealedGate(ctx context.Context, tx pgx.Tx, rel Release, gate protocol.GateResult, caseCount int) error {
-	baseID, candID, err := insertJobPair(ctx, tx, rel.SealedDataset, rel.Parent, rel.Candidate, caseCount, rel.Options.TrialsPerCase, true)
+	baseID, candID, err := insertJobPair(ctx, tx, rel.SealedDataset, rel.Parent, rel.Candidate, caseCount, rel.Options, true)
 	if err != nil {
 		return err
 	}

@@ -20,13 +20,13 @@ type testOverlay struct {
 	reads  []string
 }
 
-func (o *testOverlay) ApplyWrite(_ context.Context, id, tool string, args json.RawMessage) error {
-	o.writes = append(o.writes, id+"/"+tool+"/"+string(args))
+func (o *testOverlay) ApplyWrite(_ context.Context, id, namespace string, args json.RawMessage) error {
+	o.writes = append(o.writes, id+"/"+namespace+"/"+string(args))
 	return nil
 }
 
-func (o *testOverlay) OverlayRead(_ context.Context, id, tool string, args json.RawMessage, base []byte) ([]byte, bool, error) {
-	o.reads = append(o.reads, id+"/"+tool+"/"+string(args)+"/"+string(base))
+func (o *testOverlay) OverlayRead(_ context.Context, id, namespace string, args json.RawMessage, base []byte) ([]byte, bool, error) {
+	o.reads = append(o.reads, id+"/"+namespace+"/"+string(args)+"/"+string(base))
 	if id != "run-1" {
 		return nil, false, nil
 	}
@@ -91,7 +91,13 @@ func TestWriteIntentHTTP(t *testing.T) {
 
 func TestOverlayStore(t *testing.T) {
 	ctx := context.Background()
-	svc := NewService(memoryObjects{}, nil, nil, testPolicies())
+	policies := testPolicies()
+	for _, name := range []string{"read", "write"} {
+		p := policies.policies[name]
+		p.OverlayNamespace = "orders"
+		policies.policies[name] = p
+	}
+	svc := NewService(memoryObjects{}, nil, nil, policies)
 	overlay := &testOverlay{}
 	svc.Overlay = overlay
 	in := Invocation{Mode: "record", Set: "s", Case: "c", Execution: "run-1", Args: json.RawMessage(`{"id":"42","query":"red shoes"}`)}
@@ -125,7 +131,7 @@ func TestOverlayStore(t *testing.T) {
 			t.Fatalf("%+v: body=%s source=%s err=%v", tc, resp.Body, resp.Source, err)
 		}
 	}
-	if len(overlay.writes) != 2 || overlay.writes[1] != `run-1/write/{"id":"43"}` || len(overlay.reads) != 5 {
+	if len(overlay.writes) != 2 || overlay.writes[1] != `run-1/orders/{"id":"43"}` || len(overlay.reads) != 5 || !strings.HasPrefix(overlay.reads[0], "run-1/orders/") {
 		t.Fatalf("overlay=%+v", overlay)
 	}
 	if len(auditRows(t, svc.Audit, "")) != 0 || len(auditRows(t, svc.Audit, "run-1")) != 2 {
