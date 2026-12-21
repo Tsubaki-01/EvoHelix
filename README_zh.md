@@ -11,7 +11,7 @@
 **高并发分布式 Agent 确定性流量回放与在线自进化平台**
 
 [![Go Version](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC-blue.svg)](./LICENSE)
 [![Kubernetes](https://img.shields.io/badge/Kubernetes-K3s%20%2B%20KEDA-326CE5?logo=kubernetes&logoColor=white)](./docs/getting-started/installation.md)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-M0--M8%20Verified-brightgreen)](./docs/benchmarks/overview.md)
 
@@ -163,4 +163,4 @@ curl -s http://localhost:8089/internal/executions/demo-task/1/usage
 
 ## 开源协议
 
-本项目基于 [MIT License](./LICENSE) 开源。
+本项目基于 [MITNC-1.0](./LICENSE) 授权。

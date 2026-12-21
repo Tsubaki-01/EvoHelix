@@ -11,7 +11,7 @@
 **High-Concurrency Distributed Agent Deterministic Replay & Self-Evolution Platform**
 
 [![Go Version](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC-blue.svg)](./LICENSE)
 [![Kubernetes](https://img.shields.io/badge/Kubernetes-K3s%20%2B%20KEDA-326CE5?logo=kubernetes&logoColor=white)](./docs/getting-started/installation.md)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-M0--M8%20Verified-brightgreen)](./docs/benchmarks/overview.md)
 
@@ -161,4 +161,4 @@ Every metric below is audited from full-scale runs of `python bench/run.py --sui
 
 ## License
 
-EvoHelix is released under the [MIT License](./LICENSE).
+EvoHelix is released under the [MITNC-1.0](./LICENSE).
